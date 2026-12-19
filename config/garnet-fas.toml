@@ -1,0 +1,138 @@
+# Garnet FAS Master Configuration
+# Target Device: POCO X6 5G (garnet) | SoC: Snapdragon 7s Gen 2 | GPU: Adreno 710
+
+[general]
+# operating_mode: "disabled" | "monitoring_only" | "adaptive"
+# Safe default: starts in monitoring_only until user authorizes adaptive control.
+operating_mode = "monitoring_only"
+# profile: "balanced" | "gaming" | "competitive" | "custom"
+profile = "gaming"
+log_level = "info"
+# 750ms polling captures ~90 frames/poll inside SurfaceFlinger's 127-frame ring (zero frame loss, low CPU).
+poll_interval_ms = 750
+ipc_socket_path = "/data/adb/garnet-fas/run/fas.sock"
+ipc_tcp_bind = "127.0.0.1:47621"
+ipc_token_path = "/data/adb/garnet-fas/run/ipc.token"
+diagnostics_dir = "/data/adb/garnet-fas/diagnostics"
+record_sessions = true
+# Explicit two-axis v3.0.0 activation & profile controls:
+# activation_tier: "monitor_only" (safe default) | "controlled" | "autonomous"
+activation_tier = "monitor_only"
+# system_profile_mode: "auto" | "gaming" | "balanced" | "eco" | "disabled"
+# Setting system_profile_mode = "auto" NEVER promotes activation_tier automatically.
+system_profile_mode = "auto"
+disable_all_tweaks = false
+enable_profile_notifications = false
+daemon_little_affinity = false
+daemon_nice_10 = false
+control_mode = "adpf_pid"
+
+[observer]
+# Primary ground-truth presentation timing via SurfaceFlinger --latency
+use_surfaceflinger = true
+# Dual-plane non-CO-RE eBPF uprobe with automatic 1500ms watchdog fallback to SurfaceFlinger
+use_ebpf_uprobe = true
+frame_window_size = 120
+idle_gap_threshold_ms = 250.0
+missed_deadline_tolerance_pct = 12.0
+
+[azenith]
+enabled = true
+config_dir = "/data/adb/.config/AZenith"
+respect_azenith_profile = true
+# ThermalCore & vendor thermal deference is always enforced and cannot be disabled.
+fallback_foreground_poll = true
+
+[thermal]
+# Never disable or override system thermal protection.
+# Trigger THERMAL_LIMITED when any sensor exceeds warn_temp_c or cooling devices engage.
+cpu_warn_temp_c = 78.0
+cpu_critical_temp_c = 86.0
+gpu_warn_temp_c = 74.0
+gpu_critical_temp_c = 82.0
+skin_warn_temp_c = 46.5
+battery_warn_temp_c = 44.5
+recovery_hysteresis_c = 3.0
+taper_margin_c = 3.5
+thermal_lookahead_s = 4.0
+
+[hardware]
+# Resource ownership policy:
+# Garnet FAS uses per-task uclamp & core_ctl min_cpus (unclaimed by AZenith).
+# CPUFreq scaling_max_freq and scaling_governor remain owned by AZenith / PowerHAL.
+allow_task_uclamp = true
+allow_cgroup_uclamp = false
+allow_core_ctl_min_cpus = true
+# Disabled by default when AZenith/PowerHAL manages kgsl-3d0/devfreq/min_freq
+allow_gpu_min_freq = false
+single_core_saturation_pct = 88.0
+top_app_uclamp_cap = 0
+enable_anti_bounce_hold = true
+placement_hold_ms = 8000
+
+[threads]
+tier1_weight = 1.00
+tier2_weight = 0.75
+tier3_weight = 0.40
+tier1_patterns = ["UnityMain", "RenderThread"]
+tier2_patterns = ["UnityGfxDeviceW"]
+tier3_patterns = ["Job.Worker"]
+enable_experimental_engines = false
+auto_discover_hot_tids = true
+
+[macro_orch]
+# All standalone AZenith-replacement orchestration features are opt-in and require
+# OwnershipMode::Standalone + ActivationTier >= Controlled.
+enable_walt_tuning = false
+enable_ufs_tuning = false
+enable_game_preload = false
+enable_thread_priority = false
+enable_bg_contention_mgmt = false
+# Global launch-time HWUI override (debug.hwui.renderer; NOT per-app)
+enable_hwui_renderer_override = false
+hwui_renderer = "default"
+# Display Saturation Override (custom global multiplier; locked unless read-back verified)
+enable_saturation_override = false
+saturation_multiplier = 1.00
+# Smart Charge Guard remains strictly locked until physical-device validated
+charge_hold_enabled = false
+
+[profiles.balanced]
+target_fps = 120
+trigger_windows = 3
+recover_windows = 6
+cooldown_ms = 1200
+max_uclamp_min = 384
+max_big_min_cpus = 3
+max_gpu_floor_hz = 500000000
+sensitivity = 0.45
+
+[profiles.gaming]
+target_fps = 120
+trigger_windows = 2
+recover_windows = 5
+cooldown_ms = 750
+max_uclamp_min = 640
+max_big_min_cpus = 4
+max_gpu_floor_hz = 650000000
+sensitivity = 0.70
+
+[profiles.competitive]
+target_fps = 120
+trigger_windows = 2
+recover_windows = 8
+cooldown_ms = 500
+max_uclamp_min = 768
+max_big_min_cpus = 4
+max_gpu_floor_hz = 734000000
+sensitivity = 0.88
+
+[profiles.custom]
+target_fps = 120
+trigger_windows = 2
+recover_windows = 5
+cooldown_ms = 750
+max_uclamp_min = 640
+max_big_min_cpus = 4
+max_gpu_floor_hz = 650000000
+sensitivity = 0.70

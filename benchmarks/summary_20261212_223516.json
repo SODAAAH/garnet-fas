@@ -1,0 +1,185 @@
+{
+  "summaries": {
+    "A_AZENITH_ONLY": {
+      "condition": "A_AZENITH_ONLY",
+      "run_count": 2,
+      "total_samples": 54,
+      "target_fps": 120,
+      "azenith_profile": "performance",
+      "avg_fps": 119.82021237685024,
+      "low_1pct_fps": 114.49279473952228,
+      "low_0_1pct_fps": 114.49279473952228,
+      "p50_ms": 8.333517462962963,
+      "p95_ms": 8.34548324074074,
+      "p99_ms": 8.517375518518518,
+      "variance_ms2": 0.1015101042609861,
+      "missed_deadline_pct": 0.14934289127837513,
+      "jank_rate_per_window": 0.09259259259259259,
+      "avg_cpu_little_pct": 33.0963497910983,
+      "avg_cpu_big_pct": 49.807156643817926,
+      "avg_gpu_util_pct": 27.141213318319153,
+      "avg_cpu_temp_c": 63.724074074074075,
+      "max_cpu_temp_c": 70.9,
+      "avg_gpu_temp_c": 57.55925925925925,
+      "avg_battery_current_ma": 1245.0185185185185,
+      "avg_daemon_rss_kb": 0.0,
+      "avg_daemon_cpu_pct": 0.0
+    },
+    "B_MONITORING_ONLY": {
+      "condition": "B_MONITORING_ONLY",
+      "run_count": 2,
+      "total_samples": 96,
+      "target_fps": 120,
+      "azenith_profile": "performance",
+      "avg_fps": 119.86029852956138,
+      "low_1pct_fps": 113.56325628326074,
+      "low_0_1pct_fps": 110.49700440286483,
+      "p50_ms": 8.3335616875,
+      "p95_ms": 8.346532177083333,
+      "p99_ms": 8.385839822916665,
+      "variance_ms2": 0.07872289900769532,
+      "missed_deadline_pct": 0.11379551820728293,
+      "jank_rate_per_window": 0.13541666666666666,
+      "avg_cpu_little_pct": 25.563520002656986,
+      "avg_cpu_big_pct": 49.59554730156926,
+      "avg_gpu_util_pct": 70.22916666666667,
+      "avg_cpu_temp_c": 63.94895833333334,
+      "max_cpu_temp_c": 68.6,
+      "avg_gpu_temp_c": 58.99270833333333,
+      "avg_battery_current_ma": 1239.9583333333333,
+      "avg_daemon_rss_kb": 5344.625,
+      "avg_daemon_cpu_pct": 5.876013042198885
+    },
+    "C_ADAPTIVE_CPU": {
+      "condition": "C_ADAPTIVE_CPU",
+      "run_count": 2,
+      "total_samples": 94,
+      "target_fps": 120,
+      "azenith_profile": "performance",
+      "avg_fps": 119.82641675799924,
+      "low_1pct_fps": 113.40096337076643,
+      "low_0_1pct_fps": 111.15091292270637,
+      "p50_ms": 8.333649712765958,
+      "p95_ms": 8.346214542553192,
+      "p99_ms": 8.64172974468085,
+      "variance_ms2": 0.09822579585276536,
+      "missed_deadline_pct": 0.14303593777936707,
+      "jank_rate_per_window": 0.1702127659574468,
+      "avg_cpu_little_pct": 24.02946415108566,
+      "avg_cpu_big_pct": 48.80571707950799,
+      "avg_gpu_util_pct": 68.90425531914893,
+      "avg_cpu_temp_c": 63.479787234042554,
+      "max_cpu_temp_c": 69.9,
+      "avg_gpu_temp_c": 59.152127659574454,
+      "avg_battery_current_ma": 1215.840425531915,
+      "avg_daemon_rss_kb": 5341.31914893617,
+      "avg_daemon_cpu_pct": 6.010405190413036
+    },
+    "D_COORDINATED": {
+      "condition": "D_COORDINATED",
+      "run_count": 2,
+      "total_samples": 95,
+      "target_fps": 120,
+      "azenith_profile": "performance",
+      "avg_fps": 119.85967887966486,
+      "low_1pct_fps": 113.84539411691925,
+      "low_0_1pct_fps": 111.57820700204711,
+      "p50_ms": 8.333575736842104,
+      "p95_ms": 8.34773905263158,
+      "p99_ms": 8.566509305263159,
+      "variance_ms2": 0.08046534278082158,
+      "missed_deadline_pct": 0.11499336576735958,
+      "jank_rate_per_window": 0.1368421052631579,
+      "avg_cpu_little_pct": 24.998694508770956,
+      "avg_cpu_big_pct": 49.9699985491744,
+      "avg_gpu_util_pct": 65.77466145872913,
+      "avg_cpu_temp_c": 63.657894736842096,
+      "max_cpu_temp_c": 70.3,
+      "avg_gpu_temp_c": 58.73052631578948,
+      "avg_battery_current_ma": 1208.7473684210527,
+      "avg_daemon_rss_kb": 5338.484210526316,
+      "avg_daemon_cpu_pct": 6.1690670645476935
+    }
+  },
+  "comparisons": [
+    {
+      "baseline_condition": "A_AZENITH_ONLY",
+      "candidate_condition": "B_MONITORING_ONLY",
+      "verdict": "NO MEANINGFUL CHANGE",
+      "comparable": true,
+      "comparability_warnings": [],
+      "findings": [
+        "Monitoring introduced measurable overhead (daemon CPU 5.9%, RSS 5344.625 KB).",
+        "GPU utilization increased without improving frame pacing."
+      ],
+      "deltas": {
+        "avg_fps_delta": 0.040086152711140244,
+        "low_1pct_delta": -0.9295384562615396,
+        "p95_ms_delta": 0.001048936342591844,
+        "p99_ms_delta": -0.13153569560185296,
+        "missed_pct_delta": -0.03554737307109221,
+        "cpu_temp_c_delta": 0.22488425925926236
+      }
+    },
+    {
+      "baseline_condition": "A_AZENITH_ONLY",
+      "candidate_condition": "C_ADAPTIVE_CPU",
+      "verdict": "NO MEANINGFUL CHANGE",
+      "comparable": true,
+      "comparability_warnings": [],
+      "findings": [
+        "Monitoring introduced measurable overhead (daemon CPU 6.0%, RSS 5341.31914893617 KB).",
+        "GPU utilization increased without improving frame pacing."
+      ],
+      "deltas": {
+        "avg_fps_delta": 0.006204381149004234,
+        "low_1pct_delta": -1.091831368755848,
+        "p95_ms_delta": 0.0007313018124506243,
+        "p99_ms_delta": 0.12435422616233183,
+        "missed_pct_delta": -0.006306953499008061,
+        "cpu_temp_c_delta": -0.24428684003152057
+      }
+    },
+    {
+      "baseline_condition": "A_AZENITH_ONLY",
+      "candidate_condition": "D_COORDINATED",
+      "verdict": "NO MEANINGFUL CHANGE",
+      "comparable": true,
+      "comparability_warnings": [],
+      "findings": [
+        "Monitoring introduced measurable overhead (daemon CPU 6.2%, RSS 5338.484210526316 KB).",
+        "GPU utilization increased without improving frame pacing."
+      ],
+      "deltas": {
+        "avg_fps_delta": 0.039466502814619275,
+        "low_1pct_delta": -0.6474006226030298,
+        "p95_ms_delta": 0.002255811890838899,
+        "p99_ms_delta": 0.04913378674464042,
+        "missed_pct_delta": -0.034349525511015555,
+        "cpu_temp_c_delta": -0.06617933723197922
+      }
+    },
+    {
+      "baseline_condition": "C_ADAPTIVE_CPU",
+      "candidate_condition": "D_COORDINATED",
+      "verdict": "NO MEANINGFUL CHANGE",
+      "comparable": true,
+      "comparability_warnings": [],
+      "findings": [
+        "Monitoring introduced measurable overhead (daemon CPU 6.2%, RSS 5338.484210526316 KB)."
+      ],
+      "deltas": {
+        "avg_fps_delta": 0.03326212166561504,
+        "low_1pct_delta": 0.4444307461528183,
+        "p95_ms_delta": 0.0015245100783882748,
+        "p99_ms_delta": -0.07522043941769141,
+        "missed_pct_delta": -0.028042572012007494,
+        "cpu_temp_c_delta": 0.17810750279954135
+      }
+    }
+  ],
+  "perfetto_refs": [
+    "C:\\Users\\jahnm\\Downloads\\Compressed\\Fast_Charging_v1\\garnet-fas\\benchmarks\\garnet_mlbb_ft_20261212_223516.pftrace (Binary Perfetto trace (1653213 bytes) referenced. Export SQL/JSON FrameTimeline slices via Perfetto UI or trace_processor_shell (`expected_frame_timeline_slice` / `actual_frame_timeline_slice`) for direct timeline parsing.)"
+  ],
+  "html_report": "C:\\Users\\jahnm\\Downloads\\Compressed\\Fast_Charging_v1\\garnet-fas\\benchmarks\\comparison_report_20261212_223516.html"
+}

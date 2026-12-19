@@ -1,0 +1,570 @@
+use crate::types::{
+    ActivationTier, ControlLawMode, FasProfile, GlDriverMode, HwuiRendererMode, OperatingMode,
+    SystemProfileMode,
+};
+use serde::{Deserialize, Serialize};
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FasConfig {
+    pub general: GeneralConfig,
+    pub observer: ObserverConfig,
+    pub azenith: AzenithConfig,
+    pub thermal: ThermalConfig,
+    pub hardware: HardwareConfig,
+    #[serde(default)]
+    pub threads: ThreadClassificationConfig,
+    #[serde(default)]
+    pub macro_orch: MacroConfig,
+    pub profiles: ProfilesConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MacroConfig {
+    #[serde(default)]
+    pub enable_walt_tuning: bool,
+    #[serde(default)]
+    pub enable_ufs_tuning: bool,
+    #[serde(default)]
+    pub enable_game_preload: bool,
+    #[serde(default)]
+    pub enable_thread_priority: bool,
+    #[serde(default)]
+    pub enable_bg_contention_mgmt: bool,
+    #[serde(default)]
+    pub enable_hwui_renderer_override: bool,
+    #[serde(default)]
+    pub hwui_renderer: HwuiRendererMode,
+    #[serde(default)]
+    pub enable_saturation_override: bool,
+    #[serde(default = "default_saturation_one")]
+    pub saturation_multiplier: f32,
+    #[serde(default)]
+    pub charge_hold_enabled: bool,
+}
+
+fn default_saturation_one() -> f32 {
+    1.0
+}
+
+impl Default for MacroConfig {
+    fn default() -> Self {
+        Self {
+            enable_walt_tuning: false,
+            enable_ufs_tuning: false,
+            enable_game_preload: false,
+            enable_thread_priority: false,
+            enable_bg_contention_mgmt: false,
+            enable_hwui_renderer_override: false,
+            hwui_renderer: HwuiRendererMode::Default,
+            enable_saturation_override: false,
+            saturation_multiplier: 1.0,
+            charge_hold_enabled: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GeneralConfig {
+    pub operating_mode: OperatingMode,
+    pub profile: FasProfile,
+    pub log_level: String,
+    pub poll_interval_ms: u64,
+    pub ipc_socket_path: String,
+    pub ipc_tcp_bind: String,
+    pub ipc_token_path: String,
+    pub diagnostics_dir: String,
+    pub record_sessions: bool,
+    #[serde(default)]
+    pub daemon_little_affinity: bool,
+    #[serde(default)]
+    pub daemon_nice_10: bool,
+    #[serde(default)]
+    pub control_mode: ControlLawMode,
+    #[serde(default)]
+    pub activation_tier: ActivationTier,
+    #[serde(default)]
+    pub system_profile_mode: SystemProfileMode,
+    #[serde(default)]
+    pub disable_all_tweaks: bool,
+    #[serde(default)]
+    pub enable_profile_notifications: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ObserverConfig {
+    pub use_surfaceflinger: bool,
+    pub use_ebpf_uprobe: bool,
+    pub frame_window_size: usize,
+    pub idle_gap_threshold_ms: f64,
+    pub missed_deadline_tolerance_pct: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AzenithConfig {
+    pub enabled: bool,
+    pub config_dir: String,
+    pub respect_azenith_profile: bool,
+    #[serde(default = "default_true")]
+    pub respect_thermalcore: bool,
+    pub fallback_foreground_poll: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThermalConfig {
+    pub cpu_warn_temp_c: f64,
+    pub cpu_critical_temp_c: f64,
+    pub gpu_warn_temp_c: f64,
+    pub gpu_critical_temp_c: f64,
+    pub skin_warn_temp_c: f64,
+    pub battery_warn_temp_c: f64,
+    pub recovery_hysteresis_c: f64,
+    #[serde(default = "default_taper_margin_c")]
+    pub taper_margin_c: f64,
+    #[serde(default = "default_thermal_lookahead_s")]
+    pub thermal_lookahead_s: f32,
+}
+
+fn default_taper_margin_c() -> f64 {
+    3.5
+}
+
+fn default_thermal_lookahead_s() -> f32 {
+    4.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HardwareConfig {
+    pub allow_task_uclamp: bool,
+    #[serde(default)]
+    pub allow_cgroup_uclamp: bool,
+    pub allow_core_ctl_min_cpus: bool,
+    pub allow_gpu_min_freq: bool,
+    #[serde(default = "default_single_core_sat_pct")]
+    pub single_core_saturation_pct: f64,
+    #[serde(default)]
+    pub top_app_uclamp_cap: u32,
+    #[serde(default)]
+    pub enable_anti_bounce_hold: bool,
+    #[serde(default = "default_placement_hold_ms")]
+    pub placement_hold_ms: u64,
+}
+
+fn default_single_core_sat_pct() -> f64 {
+    88.0
+}
+
+fn default_placement_hold_ms() -> u64 {
+    8000
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThreadClassificationConfig {
+    #[serde(default = "default_tier1_weight")]
+    pub tier1_weight: f64,
+    #[serde(default = "default_tier2_weight")]
+    pub tier2_weight: f64,
+    #[serde(default = "default_tier3_weight")]
+    pub tier3_weight: f64,
+    #[serde(default = "default_tier1_patterns")]
+    pub tier1_patterns: Vec<String>,
+    #[serde(default = "default_tier2_patterns")]
+    pub tier2_patterns: Vec<String>,
+    #[serde(default = "default_tier3_patterns")]
+    pub tier3_patterns: Vec<String>,
+    #[serde(default)]
+    pub enable_experimental_engines: bool,
+    #[serde(default = "default_true")]
+    pub auto_discover_hot_tids: bool,
+}
+
+fn default_tier1_weight() -> f64 {
+    1.00
+}
+fn default_tier2_weight() -> f64 {
+    0.75
+}
+fn default_tier3_weight() -> f64 {
+    0.40
+}
+fn default_tier1_patterns() -> Vec<String> {
+    vec!["UnityMain".to_string(), "RenderThread".to_string()]
+}
+fn default_tier2_patterns() -> Vec<String> {
+    vec!["UnityGfxDeviceW".to_string()]
+}
+fn default_tier3_patterns() -> Vec<String> {
+    vec!["Job.Worker".to_string()]
+}
+
+impl Default for ThreadClassificationConfig {
+    fn default() -> Self {
+        Self {
+            tier1_weight: default_tier1_weight(),
+            tier2_weight: default_tier2_weight(),
+            tier3_weight: default_tier3_weight(),
+            tier1_patterns: default_tier1_patterns(),
+            tier2_patterns: default_tier2_patterns(),
+            tier3_patterns: default_tier3_patterns(),
+            enable_experimental_engines: false,
+            auto_discover_hot_tids: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProfileTuning {
+    pub target_fps: u32,
+    pub trigger_windows: u32,
+    pub recover_windows: u32,
+    pub cooldown_ms: u64,
+    pub max_uclamp_min: u32,
+    pub max_big_min_cpus: u32,
+    pub max_gpu_floor_hz: u64,
+    pub sensitivity: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProfilesConfig {
+    pub balanced: ProfileTuning,
+    pub gaming: ProfileTuning,
+    pub competitive: ProfileTuning,
+    pub custom: ProfileTuning,
+}
+
+impl ProfilesConfig {
+    pub fn for_profile(&self, profile: FasProfile) -> &ProfileTuning {
+        match profile {
+            FasProfile::Balanced => &self.balanced,
+            FasProfile::Gaming => &self.gaming,
+            FasProfile::Competitive => &self.competitive,
+            FasProfile::Custom => &self.custom,
+        }
+    }
+
+    pub fn for_profile_mut(&mut self, profile: FasProfile) -> &mut ProfileTuning {
+        match profile {
+            FasProfile::Balanced => &mut self.balanced,
+            FasProfile::Gaming => &mut self.gaming,
+            FasProfile::Competitive => &mut self.competitive,
+            FasProfile::Custom => &mut self.custom,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GameProfileEntry {
+    pub package: String,
+    pub display_name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub target_fps: u32,
+    pub profile: FasProfile,
+    #[serde(default)]
+    pub monitoring_only: bool,
+    #[serde(default)]
+    pub renderer_hint: String,
+    #[serde(default)]
+    pub critical_threads: Vec<String>,
+    #[serde(default)]
+    pub last_benchmark_avg_fps: f64,
+    #[serde(default)]
+    pub last_benchmark_1pct_low: f64,
+    #[serde(default)]
+    pub gl_driver: GlDriverMode,
+    #[serde(default)]
+    pub lite_mode: bool,
+    #[serde(default)]
+    pub dnd_during_game: bool,
+    #[serde(default)]
+    pub display_refresh_override_hz: Option<u32>,
+    #[serde(default)]
+    pub gamemanager_downscale: Option<f32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct GamesConfig {
+    #[serde(default)]
+    pub games: Vec<GameProfileEntry>,
+}
+
+impl Default for FasConfig {
+    fn default() -> Self {
+        Self {
+            general: GeneralConfig {
+                operating_mode: OperatingMode::MonitoringOnly,
+                profile: FasProfile::Gaming,
+                log_level: "info".to_string(),
+                poll_interval_ms: 750,
+                ipc_socket_path: "/data/adb/garnet-fas/run/fas.sock".to_string(),
+                ipc_tcp_bind: "127.0.0.1:47621".to_string(),
+                ipc_token_path: "/data/adb/garnet-fas/run/ipc.token".to_string(),
+                diagnostics_dir: "/data/adb/garnet-fas/diagnostics".to_string(),
+                record_sessions: true,
+                daemon_little_affinity: false,
+                daemon_nice_10: false,
+                control_mode: ControlLawMode::AdpfPid,
+                activation_tier: ActivationTier::MonitorOnly,
+                system_profile_mode: SystemProfileMode::Auto,
+                disable_all_tweaks: false,
+                enable_profile_notifications: false,
+            },
+            observer: ObserverConfig {
+                use_surfaceflinger: true,
+                use_ebpf_uprobe: true,
+                frame_window_size: 120,
+                idle_gap_threshold_ms: 250.0,
+                missed_deadline_tolerance_pct: 12.0,
+            },
+            azenith: AzenithConfig {
+                enabled: true,
+                config_dir: "/data/adb/.config/AZenith".to_string(),
+                respect_azenith_profile: true,
+                respect_thermalcore: true,
+                fallback_foreground_poll: true,
+            },
+            thermal: ThermalConfig {
+                cpu_warn_temp_c: 78.0,
+                cpu_critical_temp_c: 86.0,
+                gpu_warn_temp_c: 74.0,
+                gpu_critical_temp_c: 82.0,
+                skin_warn_temp_c: 46.5,
+                battery_warn_temp_c: 44.5,
+                recovery_hysteresis_c: 3.0,
+                taper_margin_c: 3.5,
+                thermal_lookahead_s: 4.0,
+            },
+            hardware: HardwareConfig {
+                allow_task_uclamp: true,
+                allow_cgroup_uclamp: false,
+                allow_core_ctl_min_cpus: true,
+                allow_gpu_min_freq: false,
+                single_core_saturation_pct: 88.0,
+                top_app_uclamp_cap: 0,
+                enable_anti_bounce_hold: true,
+                placement_hold_ms: 8000,
+            },
+            threads: ThreadClassificationConfig::default(),
+            macro_orch: MacroConfig::default(),
+            profiles: ProfilesConfig {
+                balanced: ProfileTuning {
+                    target_fps: 120,
+                    trigger_windows: 3,
+                    recover_windows: 6,
+                    cooldown_ms: 1200,
+                    max_uclamp_min: 384,
+                    max_big_min_cpus: 3,
+                    max_gpu_floor_hz: 500_000_000,
+                    sensitivity: 0.45,
+                },
+                gaming: ProfileTuning {
+                    target_fps: 120,
+                    trigger_windows: 2,
+                    recover_windows: 5,
+                    cooldown_ms: 750,
+                    max_uclamp_min: 640,
+                    max_big_min_cpus: 4,
+                    max_gpu_floor_hz: 650_000_000,
+                    sensitivity: 0.70,
+                },
+                competitive: ProfileTuning {
+                    target_fps: 120,
+                    trigger_windows: 2,
+                    recover_windows: 8,
+                    cooldown_ms: 500,
+                    max_uclamp_min: 768,
+                    max_big_min_cpus: 4,
+                    max_gpu_floor_hz: 734_000_000,
+                    sensitivity: 0.88,
+                },
+                custom: ProfileTuning {
+                    target_fps: 120,
+                    trigger_windows: 2,
+                    recover_windows: 5,
+                    cooldown_ms: 750,
+                    max_uclamp_min: 640,
+                    max_big_min_cpus: 4,
+                    max_gpu_floor_hz: 650_000_000,
+                    sensitivity: 0.70,
+                },
+            },
+        }
+    }
+}
+
+pub fn load_config(path: &Path) -> Result<FasConfig, String> {
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("Failed reading config {}: {}", path.display(), e))?;
+    toml::from_str(&raw).map_err(|e| format!("Failed parsing TOML {}: {}", path.display(), e))
+}
+
+pub fn save_config_atomic(path: &Path, cfg: &FasConfig) -> Result<(), String> {
+    let serialized =
+        toml::to_string_pretty(cfg).map_err(|e| format!("Failed serializing config: {}", e))?;
+    write_atomic(path, serialized.as_bytes())
+}
+
+pub fn load_games(path: &Path) -> Result<GamesConfig, String> {
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("Failed reading games {}: {}", path.display(), e))?;
+    toml::from_str(&raw).map_err(|e| format!("Failed parsing games {}: {}", path.display(), e))
+}
+
+pub fn save_games_atomic(path: &Path, games: &GamesConfig) -> Result<(), String> {
+    let serialized =
+        toml::to_string_pretty(games).map_err(|e| format!("Failed serializing games: {}", e))?;
+    write_atomic(path, serialized.as_bytes())
+}
+
+pub fn write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed creating dir {}: {}", parent.display(), e))?;
+    }
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_name = format!(
+        "{}.tmp.{}.{}",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
+        pid,
+        nanos
+    );
+    let tmp = path.with_file_name(tmp_name);
+    {
+        let mut f = File::create(&tmp)
+            .map_err(|e| format!("Failed creating temp {}: {}", tmp.display(), e))?;
+        f.write_all(data)
+            .map_err(|e| format!("Failed writing {}: {}", tmp.display(), e))?;
+        f.sync_all()
+            .map_err(|e| format!("Failed syncing {}: {}", tmp.display(), e))?;
+    }
+    fs::rename(&tmp, path).map_err(|e| format!("Failed renaming {}: {}", path.display(), e))?;
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    Ok(())
+}
+
+/// Deep-merges `user_val` on top of `default_val`: preserves explicit user keys while adding new defaults.
+fn merge_toml_values(default_val: &mut toml::Value, user_val: toml::Value) {
+    if let (toml::Value::Table(def_tbl), toml::Value::Table(user_tbl)) = (default_val, user_val) {
+        for (k, v) in user_tbl {
+            if let Some(existing) = def_tbl.get_mut(&k) {
+                if existing.is_table() && v.is_table() {
+                    merge_toml_values(existing, v);
+                } else {
+                    *existing = v;
+                }
+            } else {
+                def_tbl.insert(k, v);
+            }
+        }
+    }
+}
+
+/// Migrates and merges an existing `garnet-fas.toml` with shipped defaults, preserving explicit user values.
+/// Backs up the existing file prior to atomic replacement; never overwrites a valid file on error.
+pub fn merge_config_file(
+    user_cfg_path: &Path,
+    defaults_cfg_path: Option<&Path>,
+) -> Result<FasConfig, String> {
+    let default_cfg = match defaults_cfg_path {
+        Some(p) if p.exists() => load_config(p)?,
+        _ => FasConfig::default(),
+    };
+    if !user_cfg_path.exists() {
+        save_config_atomic(user_cfg_path, &default_cfg)?;
+        return Ok(default_cfg);
+    }
+
+    let raw_user = fs::read_to_string(user_cfg_path).map_err(|e| {
+        format!(
+            "Failed reading existing config {}: {}",
+            user_cfg_path.display(),
+            e
+        )
+    })?;
+    let user_val: toml::Value = toml::from_str(&raw_user)
+        .map_err(|e| format!("Invalid TOML in {}: {}", user_cfg_path.display(), e))?;
+
+    let mut merged_val = toml::Value::try_from(&default_cfg)
+        .map_err(|e| format!("Failed encoding default config: {}", e))?;
+    merge_toml_values(&mut merged_val, user_val);
+
+    // Enforce non-disableable thermal deference even in migrated v1.0/v1.1 configs
+    if let Some(az_tbl) = merged_val.get_mut("azenith").and_then(|v| v.as_table_mut()) {
+        az_tbl.insert(
+            "respect_thermalcore".to_string(),
+            toml::Value::Boolean(true),
+        );
+    }
+
+    let mut merged_cfg: FasConfig = merged_val
+        .try_into()
+        .map_err(|e| format!("Merged config failed schema validation: {}", e))?;
+    merged_cfg.azenith.respect_thermalcore = true;
+
+    let backup_path = backup_path_for(user_cfg_path);
+    write_atomic(&backup_path, raw_user.as_bytes())?;
+    save_config_atomic(user_cfg_path, &merged_cfg)?;
+    Ok(merged_cfg)
+}
+
+/// Merges existing `games.toml` with shipped defaults, preserving all user-configured games and settings.
+pub fn merge_games_file(
+    user_games_path: &Path,
+    defaults_games_path: Option<&Path>,
+) -> Result<GamesConfig, String> {
+    let default_games = match defaults_games_path {
+        Some(p) if p.exists() => load_games(p)?,
+        _ => GamesConfig::default(),
+    };
+    if !user_games_path.exists() {
+        save_games_atomic(user_games_path, &default_games)?;
+        return Ok(default_games);
+    }
+
+    let raw_user = fs::read_to_string(user_games_path).map_err(|e| {
+        format!(
+            "Failed reading existing games {}: {}",
+            user_games_path.display(),
+            e
+        )
+    })?;
+    let mut merged = load_games(user_games_path)?;
+    for def_entry in default_games.games {
+        if !merged.games.iter().any(|g| g.package == def_entry.package) {
+            merged.games.push(def_entry);
+        }
+    }
+
+    let backup_path = backup_path_for(user_games_path);
+    write_atomic(&backup_path, raw_user.as_bytes())?;
+    save_games_atomic(user_games_path, &merged)?;
+    Ok(merged)
+}
+
+fn backup_path_for(path: &Path) -> std::path::PathBuf {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let fname = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "config".to_string());
+    path.with_file_name(format!("{}.bak.{}", fname, ts))
+}

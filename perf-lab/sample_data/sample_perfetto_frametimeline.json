@@ -1,0 +1,35 @@
+{
+  "note": "Synthetic Perfetto FrameTimeline test fixture",
+  "frame_timeline": [
+    {
+      "token": 1001,
+      "layer": "SurfaceView[com.mobile.legends]",
+      "expected_start_ns": 1000000000,
+      "expected_end_ns": 1008333333,
+      "actual_start_ns": 1000100000,
+      "actual_end_ns": 1007900000,
+      "present_type": "On time",
+      "jank_type": "None"
+    },
+    {
+      "token": 1002,
+      "layer": "SurfaceView[com.mobile.legends]",
+      "expected_start_ns": 1008333333,
+      "expected_end_ns": 1016666666,
+      "actual_start_ns": 1008500000,
+      "actual_end_ns": 1020200000,
+      "present_type": "Late",
+      "jank_type": "AppDeadlineMissed"
+    },
+    {
+      "token": 1003,
+      "layer": "SurfaceView[com.mobile.legends]",
+      "expected_start_ns": 1016666666,
+      "expected_end_ns": 1025000000,
+      "actual_start_ns": 1016700000,
+      "actual_end_ns": 1024800000,
+      "present_type": "On time",
+      "jank_type": "None"
+    }
+  ]
+}

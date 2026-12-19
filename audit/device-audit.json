@@ -1,0 +1,150 @@
+{
+  "schema_version": "1.0.0",
+  "audit_timestamp_utc": "2026-12-12T12:25:00Z",
+  "audit_mode": "READ_ONLY",
+  "device": {
+    "marketing_name": "POCO X6 5G",
+    "model": "23122PCD1G",
+    "codename": "garnet",
+    "board": "parrot",
+    "platform": "parrot",
+    "hardware": "qcom",
+    "soc_family": "Qualcomm Snapdragon 7s Gen 2",
+    "ram_kb": 7478076,
+    "android_version": "16",
+    "sdk_version": 36,
+    "rom": "LunarisAOSP",
+    "rom_version": "3.13",
+    "rom_android_version": "16.0",
+    "build_fingerprint_redacted": "google/bluejay_beta/bluejay:CANARY/ZP11.260918.007/16484274:user/release-keys",
+    "kernel": "Linux 5.10.272-gki-gdac2fc1bc2d1 #2 SMP PREEMPT",
+    "arch": "aarch64",
+    "selinux": "Enforcing",
+    "root": {
+      "provider": "KernelSU Next",
+      "uid_context": "u:r:ksu:s0",
+      "modules_present": [
+        "AZenith",
+        "Fast_Charging",
+        "MiuiCameraGarnet",
+        "deepdoze_enforcer",
+        "hma_oss_zygisk",
+        "nomount",
+        "rezygisk",
+        "susfs4ksu",
+        "zygisk-detach",
+        "zygisk_vector"
+      ]
+    }
+  },
+  "cpu": {
+    "status": "VERIFIED",
+    "clusters": [
+      {
+        "policy": "policy0",
+        "cpus": [0, 1, 2, 3],
+        "implementer": "0x41",
+        "part": "0xd05",
+        "microarchitecture": "Cortex-A55",
+        "governor": "walt",
+        "available_governors": ["walt", "conservative", "powersave", "performance", "schedutil"],
+        "available_frequencies_khz": [691200, 806400, 940800, 1113600, 1324800, 1497600, 1651200, 1804800, 1958400],
+        "core_ctl": {"min_cpus": 1, "max_cpus": 4, "active_cpus": 4}
+      },
+      {
+        "policy": "policy4",
+        "cpus": [4, 5, 6, 7],
+        "implementer": "0x41",
+        "part": "0xd41",
+        "microarchitecture": "Cortex-A78",
+        "governor": "walt",
+        "available_governors": ["walt", "conservative", "powersave", "performance", "schedutil"],
+        "available_frequencies_khz": [691200, 960000, 1190400, 1344000, 1497600, 1651200, 1900800, 2054400, 2112000, 2208000, 2304000, 2400000],
+        "core_ctl": {"min_cpus": 2, "max_cpus": 4, "active_cpus": 2}
+      }
+    ],
+    "uclamp": {
+      "kernel_supported": true,
+      "buckets": 20,
+      "global_min": 1024,
+      "global_max": 1024,
+      "top_app_min": "0.00",
+      "top_app_max": "max",
+      "top_app_latency_sensitive": 0
+    }
+  },
+  "gpu": {
+    "status": "VERIFIED",
+    "model": "Adreno710v1",
+    "sysfs_base": "/sys/class/kgsl/kgsl-3d0",
+    "devfreq_governor": "msm-adreno-tz",
+    "available_frequencies_hz": [940000000, 875000000, 816000000, 734000000, 650000000, 600000000, 500000000, 345000000, 295000000],
+    "num_pwrlevels": 9,
+    "min_pwrlevel": 8,
+    "max_pwrlevel": 0,
+    "adrenoboost_present": false
+  },
+  "thermal": {
+    "status": "VERIFIED",
+    "thermal_zone_count": 76,
+    "cooling_device_count": 58,
+    "key_zones": {
+      "cpuss": ["cpuss-0", "cpuss-1"],
+      "cpu_big": ["cpu-1-0", "cpu-1-1", "cpu-1-2", "cpu-1-3", "cpu-1-4", "cpu-1-5", "cpu-1-6", "cpu-1-7"],
+      "cpu_little": ["cpu-0-0", "cpu-0-1", "cpu-0-2", "cpu-0-3"],
+      "gpu": ["gpuss-0", "gpuss-1"],
+      "skin_proxy": ["quiet_therm", "xo-therm"],
+      "battery": ["batt_therm", "battery"]
+    },
+    "active_daemons": ["android.hardware.thermal-service.qti", "mi_thermald"]
+  },
+  "kernel_bpf": {
+    "status": "PARTIALLY_VERIFIED",
+    "bpf_syscall": true,
+    "bpf_jit": true,
+    "bpf_jit_always_on": true,
+    "unprivileged_bpf_disabled": 0,
+    "uprobes": true,
+    "uprobe_events": true,
+    "bpf_events": true,
+    "perf_events": true,
+    "debug_info_btf": false,
+    "sys_kernel_btf_exists": false,
+    "tracefs": "/sys/kernel/tracing",
+    "bpffs": "/sys/fs/bpf"
+  },
+  "graphics": {
+    "status": "VERIFIED",
+    "resolution": "1220x2712",
+    "supported_refresh_rates_hz": [60.000004, 90.0, 120.00001],
+    "active_refresh_hz": 120.00001,
+    "vsync_period_ns": 8333333,
+    "surfaceflinger_latency_supported": true,
+    "perfetto_frametimeline_available": true,
+    "uprobe_symbol_candidates": {
+      "libgui": "_ZN7android7Surface11queueBufferERKNS_2spINS_13GraphicBufferEEERKNS1_INS_5FenceEEEPNS_24SurfaceQueueBufferOutputE",
+      "libgui_bqp": "_ZN7android19BufferQueueProducer11queueBufferEiRKNS_22IGraphicBufferProducer16QueueBufferInputEPNS1_17QueueBufferOutputE",
+      "libvulkan": "vkQueuePresentKHR",
+      "libEGL": "eglSwapBuffers"
+    }
+  },
+  "target_game": {
+    "package": "com.mobile.legends",
+    "version_name": "2.2.25.12357",
+    "version_code": 211812357,
+    "abi": "arm64-v8a",
+    "azenith_configured_renderer": "skiavkthreaded"
+  },
+  "azenith": {
+    "status": "VERIFIED",
+    "package": "zx.azenith",
+    "version_name": "5.3 (2049-56aa3446-Stellars-Beta)",
+    "version_code": 2049,
+    "module_path": "/data/adb/modules/AZenith",
+    "config_path": "/data/adb/.config/AZenith",
+    "running_processes": ["sys.azenith-service --run", "sys.azenith-appmonitoring", "zx.azenith"],
+    "thermalcore_enabled": false,
+    "walt_tunes_enabled": true,
+    "ai_auto_mode_enabled": true
+  }
+}

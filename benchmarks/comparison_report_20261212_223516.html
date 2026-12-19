@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<title>Garnet FAS Benchmark Report</title>
+<style>
+  body { font-family: Segoe UI, sans-serif; background:#0B0D11; color:#ECEFF4; margin:24px; }
+  h1,h2,h3 { color:#ECEFF4; }
+  table { width:100%; border-collapse:collapse; margin:16px 0; font-size:13px; }
+  th,td { border:1px solid #242936; padding:8px 10px; text-align:left; }
+  th { background:#13161D; color:#9BA5B5; }
+  .card { background:#13161D; border:1px solid #242936; padding:14px; margin:12px 0; border-radius:8px; }
+  .verdict { color:#E03E4E; }
+</style>
+</head>
+<body>
+  <h1>Garnet FAS Performance Lab &mdash; Benchmark Report</h1>
+  <p>Target: POCO X6 5G (garnet) | Game: Mobile Legends: Bang Bang</p>
+  <h2>Condition Summary</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>Condition</th><th>Runs (Windows)</th><th>Avg FPS</th><th>1% Low</th><th>0.1% Low</th>
+        <th>P95</th><th>P99</th><th>Missed %</th><th>CPU Avg/Max</th><th>Battery Current</th><th>Daemon CPU / RSS</th>
+      </tr>
+    </thead>
+    <tbody>
+        <tr>
+          <td>A_AZENITH_ONLY</td>
+          <td>2 (54)</td>
+          <td>119.82</td>
+          <td>114.49</td>
+          <td>114.49</td>
+          <td>8.35 ms</td>
+          <td>8.52 ms</td>
+          <td>0.15%</td>
+          <td>63.7 / 70.9 C</td>
+          <td>1245 mA</td>
+          <td>0.0% / 0 KB</td>
+        </tr>
+        <tr>
+          <td>B_MONITORING_ONLY</td>
+          <td>2 (96)</td>
+          <td>119.86</td>
+          <td>113.56</td>
+          <td>110.50</td>
+          <td>8.35 ms</td>
+          <td>8.39 ms</td>
+          <td>0.11%</td>
+          <td>63.9 / 68.6 C</td>
+          <td>1240 mA</td>
+          <td>5.9% / 5345 KB</td>
+        </tr>
+        <tr>
+          <td>C_ADAPTIVE_CPU</td>
+          <td>2 (94)</td>
+          <td>119.83</td>
+          <td>113.40</td>
+          <td>111.15</td>
+          <td>8.35 ms</td>
+          <td>8.64 ms</td>
+          <td>0.14%</td>
+          <td>63.5 / 69.9 C</td>
+          <td>1216 mA</td>
+          <td>6.0% / 5341 KB</td>
+        </tr>
+        <tr>
+          <td>D_COORDINATED</td>
+          <td>2 (95)</td>
+          <td>119.86</td>
+          <td>113.85</td>
+          <td>111.58</td>
+          <td>8.35 ms</td>
+          <td>8.57 ms</td>
+          <td>0.11%</td>
+          <td>63.7 / 70.3 C</td>
+          <td>1209 mA</td>
+          <td>6.2% / 5338 KB</td>
+        </tr></tbody>
+  </table>
+  <h2>Statistical Comparisons &amp; Verdicts</h2>
+  
+        <div class='card'>
+          <h3>B_MONITORING_ONLY vs A_AZENITH_ONLY &mdash; <span class='verdict'>NO MEANINGFUL CHANGE</span></h3>
+          <ul><li>Monitoring introduced measurable overhead (daemon CPU 5.9%, RSS 5344.625 KB).</li><li>GPU utilization increased without improving frame pacing.</li></ul>
+        </div>
+        <div class='card'>
+          <h3>C_ADAPTIVE_CPU vs A_AZENITH_ONLY &mdash; <span class='verdict'>NO MEANINGFUL CHANGE</span></h3>
+          <ul><li>Monitoring introduced measurable overhead (daemon CPU 6.0%, RSS 5341.31914893617 KB).</li><li>GPU utilization increased without improving frame pacing.</li></ul>
+        </div>
+        <div class='card'>
+          <h3>D_COORDINATED vs A_AZENITH_ONLY &mdash; <span class='verdict'>NO MEANINGFUL CHANGE</span></h3>
+          <ul><li>Monitoring introduced measurable overhead (daemon CPU 6.2%, RSS 5338.484210526316 KB).</li><li>GPU utilization increased without improving frame pacing.</li></ul>
+        </div>
+        <div class='card'>
+          <h3>D_COORDINATED vs C_ADAPTIVE_CPU &mdash; <span class='verdict'>NO MEANINGFUL CHANGE</span></h3>
+          <ul><li>Monitoring introduced measurable overhead (daemon CPU 6.2%, RSS 5338.484210526316 KB).</li></ul>
+        </div>
+  <h2>Perfetto Trace References</h2>
+  <ul><li><code>C:\Users\jahnm\Downloads\Compressed\Fast_Charging_v1\garnet-fas\benchmarks\garnet_mlbb_ft_20261212_223516.pftrace (Binary Perfetto trace (1653213 bytes) referenced. Export SQL/JSON FrameTimeline slices via Perfetto UI or trace_processor_shell (`expected_frame_timeline_slice` / `actual_frame_timeline_slice`) for direct timeline parsing.)</code></li></ul>
+</body>
+</html>

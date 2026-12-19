@@ -1,0 +1,28 @@
+# Local tooling & AI agent metadata
+.agents/
+skills/
+v/
+
+# Third-party reference archives
+AZenith-*.zip
+
+# Build outputs & packaged releases (published on GitHub Releases)
+releases/
+engine/target/
+android/local.properties
+android/.gradle/
+android/.kotlin/
+android/build/
+android/app/build/
+perf-lab/.venv/
+perf-lab/build/
+perf-lab/dist/
+*.apk
+*.zip
+
+# Large raw trace captures & caches
+*.pftrace
+.pytest_cache/
+__pycache__/
+*.py[cod]
+CACHEDIR.TAG

@@ -1,0 +1,200 @@
+{
+  "completed_at": "2026-12-19T12:54:59+08:00",
+  "target_duration_s": 3600,
+  "elapsed_total_s": 2259.7,
+  "samples_collected": 2260,
+  "active_gameplay_samples": 2253,
+  "reconnects": 0,
+  "poll_errors": 0,
+  "engine_version": "3.0.3",
+  "daemon_pids_seen": [
+    4603
+  ],
+  "daemon_restarts_detected": 0,
+  "daemon_rss_kb": {
+    "count": 2260,
+    "min": 4696.0,
+    "avg": 4887.766,
+    "max": 5092.0
+  },
+  "daemon_rss_drift_first_to_last_kb": 56.0,
+  "daemon_rss_drift_30s_avg_kb": -26.1,
+  "daemon_cpu_pct": {
+    "count": 2260,
+    "min": 2.165,
+    "avg": 5.955,
+    "max": 15.905
+  },
+  "active_game_pct": {
+    "com.mobile.legends": 100.0
+  },
+  "observer_backend_pct": {
+    "surfaceflinger_latency": 99.82,
+    "surfaceflinger_timestats": 0.18
+  },
+  "controller_state_pct": {
+    "thermal_limited": 98.63,
+    "cpu_request": 0.44,
+    "balanced_request": 0.35,
+    "observing": 0.22,
+    "recovery": 0.18,
+    "stable": 0.09,
+    "gpu_request": 0.09
+  },
+  "bottleneck_pct": {
+    "thermal_limited": 98.63,
+    "stable": 0.49,
+    "cpu_bound": 0.44,
+    "combined_cpu_gpu": 0.35,
+    "gpu_bound": 0.09
+  },
+  "simultaneous_flags_pct": {
+    "hw_thermal_throttled": 85.8,
+    "gpu_saturated": 59.78,
+    "cpu_saturated": 42.21,
+    "single_core_saturated": 18.19,
+    "little_saturated": 4.34,
+    "thermal_warning": 3.72
+  },
+  "vendor_cap_reasons_pct": {
+    "big_max_capped=1497MHz/2400MHz": 71.95,
+    "big_max_capped=1651MHz/2400MHz": 2.96,
+    "big_max_capped=2054MHz/2400MHz": 2.35,
+    "big_max_capped=1900MHz/2400MHz": 2.3,
+    "big_max_capped=2112MHz/2400MHz": 1.86,
+    "big_max_capped=2208MHz/2400MHz": 1.55,
+    "big_max_capped=2304MHz/2400MHz": 1.42,
+    "big_max_capped=1344MHz/2400MHz": 0.62,
+    "big_max_capped=1190MHz/2400MHz": 0.44,
+    "big_max_capped=960MHz/2400MHz": 0.35
+  },
+  "pooled_frame_metrics_overall": {
+    "frames": 146892,
+    "avg_fps": 100.47,
+    "low_1pct_fps": 12.68,
+    "low_0_1pct_fps": 4.33,
+    "avg_ms": 9.953,
+    "p50_ms": 8.338,
+    "p95_ms": 16.678,
+    "p99_ms": 25.011,
+    "max_ms": 249.999
+  },
+  "pooled_frame_metrics_by_game": {
+    "com.mobile.legends": {
+      "frames": 146892,
+      "avg_fps": 100.47,
+      "low_1pct_fps": 12.68,
+      "low_0_1pct_fps": 4.33,
+      "avg_ms": 9.953,
+      "p50_ms": 8.338,
+      "p95_ms": 16.678,
+      "p99_ms": 25.011,
+      "max_ms": 249.999
+    }
+  },
+  "actuation_active_pct": {
+    "applied_uclamp_gt_0": 1.07,
+    "clamped_tids_gt_0": 1.07,
+    "actual_big_min_cpus_gt_2": 0.84,
+    "predictive_taper_active": 0.67,
+    "tdp_conservation_active": 0.09,
+    "anti_bounce_hold_active": 0.0,
+    "power_budget_heuristic_active": 0.09,
+    "gpu_min_freq_set_any_sample": 0.0
+  },
+  "applied_uclamp_min": {
+    "count": 2253,
+    "min": 0.0,
+    "avg": 4.846,
+    "max": 539.0
+  },
+  "thermal_taper_scale": {
+    "count": 2253,
+    "min": 0.35,
+    "avg": 0.597,
+    "max": 0.79
+  },
+  "cpu_max_c": {
+    "count": 2260,
+    "min": 51.2,
+    "avg": 64.379,
+    "max": 80.8
+  },
+  "gpu_max_c": {
+    "count": 2260,
+    "min": 50.9,
+    "avg": 63.201,
+    "max": 77.7
+  },
+  "skin_c": {
+    "count": 2260,
+    "min": 44.06,
+    "avg": 44.937,
+    "max": 45.867
+  },
+  "battery_c": {
+    "count": 2260,
+    "min": 39.9,
+    "avg": 40.415,
+    "max": 40.9
+  },
+  "battery_start_pct": 38,
+  "battery_end_pct": 23,
+  "battery_current_ma": {
+    "count": 2260,
+    "min": 147.0,
+    "avg": 1003.3,
+    "max": 1706.0
+  },
+  "battery_statuses": {
+    "Charging": 2260
+  },
+  "gpu_util_pct_active": {
+    "count": 2253,
+    "min": 0.0,
+    "avg": 76.46,
+    "max": 99.0
+  },
+  "gpu_cur_mhz_active": {
+    "count": 2253,
+    "min": 295.0,
+    "avg": 637.201,
+    "max": 940.0
+  },
+  "cpu_big_util_pct_active": {
+    "count": 2253,
+    "min": 20.926,
+    "avg": 67.575,
+    "max": 99.415
+  },
+  "cpu_little_util_pct_active": {
+    "count": 2253,
+    "min": 13.781,
+    "avg": 42.637,
+    "max": 100.0
+  },
+  "cpu_big_max_khz": {
+    "count": 2260,
+    "min": 960000.0,
+    "avg": 1682217.345,
+    "max": 2400000.0
+  },
+  "journal_error_safe_mode_seen": false,
+  "journal_final": {
+    "total_entries": 0,
+    "owned_count": 0,
+    "recovering_count": 0,
+    "external_override_count": 0,
+    "restored_count": 0,
+    "error_safe_mode": false,
+    "error_safe_reason": null,
+    "boot_id": "7863ce66-044f-4efb-96e8-d3995887745e"
+  },
+  "last_errors_seen": [],
+  "events_count": 22,
+  "daemon_logs_unique_count": 187,
+  "anomalous_log_count": 1,
+  "anomalous_log_sample": [
+    "[1797653262][WARN][ebpf] eBPF watchdog triggered (ebpf_watchdog_zero_events_1500ms); promoting SurfaceFlinger"
+  ]
+}

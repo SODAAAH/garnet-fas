@@ -1,0 +1,626 @@
+use crate::config::{FasConfig, ThermalConfig};
+use crate::types::{MetricConfidence, ThermalStage, ThermalTelemetry};
+use std::fs;
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const SLOPE_EMA_ALPHA: f32 = 0.35;
+const SLOPE_CLAMP_C_PER_S: f32 = 5.0;
+
+const STALE_MIN_DURATION_MS: u64 = 120_000;
+const STALE_CPU_SWING_C: f64 = 8.0;
+const STALE_POWER_SWING_W: f32 = 3.0;
+
+#[derive(Default, Debug, Clone)]
+struct DomainSlope {
+    prev_temp_c: Option<f64>,
+    prev_ms: u64,
+    rate_c_per_s: f32,
+    unchanged_since_ms: u64,
+    unchanged_count: u32,
+    unchanged_ref_cpu_c: Option<f64>,
+    unchanged_ref_watts: Option<f32>,
+}
+
+impl DomainSlope {
+    fn update_with_context(
+        &mut self,
+        valid: bool,
+        temp_c: f64,
+        now_ms: u64,
+        concurrent_cpu_c: Option<f64>,
+        concurrent_watts: Option<f32>,
+    ) -> (f32, bool) {
+        if !valid || !temp_c.is_finite() {
+            return (0.0, false);
+        }
+        let mut stale = false;
+        if let Some(prev_t) = self.prev_temp_c {
+            if (temp_c - prev_t).abs() < 1e-4 {
+                self.unchanged_count = self.unchanged_count.saturating_add(1);
+                if self.unchanged_since_ms == 0 {
+                    self.unchanged_since_ms = self.prev_ms;
+                    self.unchanged_ref_cpu_c = concurrent_cpu_c;
+                    self.unchanged_ref_watts = concurrent_watts;
+                }
+                let cpu_swing = match (self.unchanged_ref_cpu_c, concurrent_cpu_c) {
+                    (Some(r), Some(c)) => (c - r).abs() >= STALE_CPU_SWING_C,
+                    _ => false,
+                };
+                let power_swing = match (self.unchanged_ref_watts, concurrent_watts) {
+                    (Some(r), Some(w)) => (w - r).abs() >= STALE_POWER_SWING_W,
+                    _ => false,
+                };
+                // Quantized sensors (quiet_therm, battery) legitimately hold constant during steady
+                // load; only mark stale after >= 120s AND a concurrent CPU-temp or power swing.
+                if now_ms.saturating_sub(self.unchanged_since_ms) >= STALE_MIN_DURATION_MS
+                    && (cpu_swing || power_swing)
+                {
+                    stale = true;
+                }
+            } else {
+                self.unchanged_count = 0;
+                self.unchanged_since_ms = now_ms;
+                self.unchanged_ref_cpu_c = concurrent_cpu_c;
+                self.unchanged_ref_watts = concurrent_watts;
+            }
+            let dt_ms = now_ms.saturating_sub(self.prev_ms);
+            if (50..=60_000).contains(&dt_ms) {
+                let raw_rate = ((temp_c - prev_t) / (dt_ms as f64 / 1000.0)) as f32;
+                let clamped = raw_rate.clamp(-SLOPE_CLAMP_C_PER_S, SLOPE_CLAMP_C_PER_S);
+                self.rate_c_per_s =
+                    SLOPE_EMA_ALPHA * clamped + (1.0 - SLOPE_EMA_ALPHA) * self.rate_c_per_s;
+            } else if dt_ms > 60_000 {
+                self.rate_c_per_s = 0.0;
+            }
+        } else {
+            self.unchanged_since_ms = now_ms;
+            self.unchanged_ref_cpu_c = concurrent_cpu_c;
+            self.unchanged_ref_watts = concurrent_watts;
+        }
+        self.prev_temp_c = Some(temp_c);
+        self.prev_ms = now_ms;
+        (self.rate_c_per_s, stale)
+    }
+}
+
+#[derive(Default, Debug, Clone)]
+struct ThermalSlopeTracker {
+    cpu: DomainSlope,
+    gpu: DomainSlope,
+    skin: DomainSlope,
+    battery: DomainSlope,
+    current_is_ua: bool,
+    last_battery_pct: Option<u32>,
+    pct_drop_streak: u32,
+}
+
+impl ThermalSlopeTracker {
+    fn observe_battery_pct(&mut self, pct: Option<u32>) -> bool {
+        if let Some(p) = pct {
+            if let Some(prev) = self.last_battery_pct {
+                if p < prev {
+                    self.pct_drop_streak = self.pct_drop_streak.saturating_add(1);
+                } else if p > prev {
+                    self.pct_drop_streak = 0;
+                }
+            }
+            self.last_battery_pct = Some(p);
+        }
+        self.pct_drop_streak > 0
+    }
+
+    fn observe_current_unit(&mut self, current_raw: Option<i64>) -> bool {
+        if let Some(c) = current_raw {
+            if c.unsigned_abs() > 20_000 {
+                self.current_is_ua = true;
+            }
+        }
+        self.current_is_ua
+    }
+}
+
+/// Computes battery discharge power in Watts using sticky unit scaling (`µA` once any sample
+/// exceeds `20_000`) and net-drain detection when USB is attached during heavy load.
+pub fn compute_battery_watts_with_context(
+    status: &str,
+    current_raw: Option<i64>,
+    voltage_raw: Option<i64>,
+    pct_dropping: bool,
+    sticky_ua: bool,
+) -> f32 {
+    let status_lower = status.to_ascii_lowercase();
+    if status_lower.contains("full") {
+        return 0.0;
+    }
+    let (Some(curr), Some(volt)) = (current_raw, voltage_raw) else {
+        return 0.0;
+    };
+    if curr == 0 || volt <= 0 {
+        return 0.0;
+    }
+    let is_charging_label =
+        status_lower.contains("charging") && !status_lower.contains("discharging");
+    // When OS reports "Charging", return 0.0 W unless battery is clearly experiencing net discharge
+    // (either negative signed current indicating outflow or battery % actively dropping).
+    if is_charging_label && !pct_dropping && curr > 0 {
+        return 0.0;
+    }
+    let abs_v = volt.unsigned_abs() as f64;
+    let volts = if abs_v > 100_000.0 {
+        abs_v / 1_000_000.0 // uV -> V
+    } else if abs_v > 100.0 {
+        abs_v / 1_000.0 // mV -> V
+    } else {
+        abs_v
+    };
+    let abs_c = curr.unsigned_abs() as f64;
+    let amps = if sticky_ua || abs_c > 10_000.0 {
+        abs_c / 1_000_000.0 // uA -> A (sticky once > 20,000 observed)
+    } else {
+        abs_c / 1_000.0 // mA -> A
+    };
+    let watts = (volts * amps) as f32;
+    if watts.is_finite() && (0.0..=45.0).contains(&watts) {
+        watts
+    } else {
+        0.0
+    }
+}
+
+pub fn compute_battery_watts(
+    status: &str,
+    current_raw: Option<i64>,
+    voltage_raw: Option<i64>,
+) -> f32 {
+    compute_battery_watts_with_context(status, current_raw, voltage_raw, false, false)
+}
+
+pub fn should_include_thermal_zone(kind: &str, mode: Option<&str>) -> bool {
+    if mode
+        .map(|m| m.trim().eq_ignore_ascii_case("disabled"))
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    (kind.starts_with("cpu") && kind != "cpu_therm")
+        || kind.starts_with("gpuss")
+        || kind == "quiet_therm"
+        || kind == "battery"
+        || kind == "batt_therm"
+}
+
+pub fn should_include_cooling_device(kind: &str) -> bool {
+    matches!(
+        kind,
+        "thermal-cpufreq-0"
+            | "thermal-cpufreq-1"
+            | "thermal-devfreq-0"
+            | "gpu"
+            | "ddr-cdev"
+            | "display-fps"
+            | "cpu-cluster0"
+            | "cpu-cluster1"
+            | "pause-cpu5"
+            | "pause-cpu6"
+            | "pause-cpu7"
+            | "cpu-hotplug5"
+            | "cpu-hotplug6"
+            | "cpu-hotplug7"
+    )
+}
+
+pub struct ThermalMonitor {
+    zones: Vec<(String, String)>,           // filtered (temp_path, type)
+    cooling_devices: Vec<(String, String)>, // filtered (cur_state_path, type)
+    slopes: Mutex<ThermalSlopeTracker>,
+}
+
+impl Default for ThermalMonitor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ThermalMonitor {
+    pub fn new() -> Self {
+        Self::from_base_dir(Path::new("/sys/class/thermal"))
+    }
+
+    pub fn from_base_dir(base: &Path) -> Self {
+        let mut zones = Vec::new();
+        let mut cooling_devices = Vec::new();
+        if let Ok(entries) = fs::read_dir(base) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with("thermal_zone") {
+                    let type_path = entry.path().join("type");
+                    let mode_path = entry.path().join("mode");
+                    let temp_path = entry.path().join("temp");
+                    if let Ok(kind_raw) = fs::read_to_string(&type_path) {
+                        let kind = kind_raw.trim();
+                        let mode = fs::read_to_string(&mode_path).ok();
+                        if should_include_thermal_zone(kind, mode.as_deref()) {
+                            zones.push((temp_path.to_string_lossy().to_string(), kind.to_string()));
+                        }
+                    }
+                } else if name.starts_with("cooling_device") {
+                    let type_path = entry.path().join("type");
+                    let state_path = entry.path().join("cur_state");
+                    if let Ok(kind_raw) = fs::read_to_string(&type_path) {
+                        let kind = kind_raw.trim();
+                        if should_include_cooling_device(kind) {
+                            cooling_devices
+                                .push((state_path.to_string_lossy().to_string(), kind.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+        Self {
+            zones,
+            cooling_devices,
+            slopes: Mutex::new(ThermalSlopeTracker::default()),
+        }
+    }
+
+    pub fn zone_types(&self) -> Vec<&str> {
+        self.zones.iter().map(|(_, k)| k.as_str()).collect()
+    }
+
+    pub fn cooling_device_types(&self) -> Vec<&str> {
+        self.cooling_devices
+            .iter()
+            .map(|(_, k)| k.as_str())
+            .collect()
+    }
+
+    pub fn read(&self, gpu_thermal_pwrlevel: u32) -> ThermalTelemetry {
+        let default_therm = FasConfig::default().thermal;
+        self.read_with_config(gpu_thermal_pwrlevel, &default_therm)
+    }
+
+    pub fn read_with_config(
+        &self,
+        gpu_thermal_pwrlevel: u32,
+        thermal_cfg: &ThermalConfig,
+    ) -> ThermalTelemetry {
+        self.read_with_battery_temp_path_and_config(
+            gpu_thermal_pwrlevel,
+            Some(Path::new("/sys/class/power_supply/battery/temp")),
+            thermal_cfg,
+        )
+    }
+
+    pub fn read_with_battery_temp_path(
+        &self,
+        gpu_thermal_pwrlevel: u32,
+        battery_temp_path: Option<&Path>,
+    ) -> ThermalTelemetry {
+        let default_therm = FasConfig::default().thermal;
+        self.read_with_battery_temp_path_and_config(
+            gpu_thermal_pwrlevel,
+            battery_temp_path,
+            &default_therm,
+        )
+    }
+
+    pub fn read_with_battery_temp_path_and_config(
+        &self,
+        gpu_thermal_pwrlevel: u32,
+        battery_temp_path: Option<&Path>,
+        thermal_cfg: &ThermalConfig,
+    ) -> ThermalTelemetry {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        self.read_with_battery_temp_path_and_config_at_ms(
+            gpu_thermal_pwrlevel,
+            battery_temp_path,
+            thermal_cfg,
+            now_ms,
+        )
+    }
+
+    pub fn read_with_config_at_ms(
+        &self,
+        gpu_thermal_pwrlevel: u32,
+        thermal_cfg: &ThermalConfig,
+        now_ms: u64,
+    ) -> ThermalTelemetry {
+        self.read_with_battery_temp_path_and_config_at_ms(
+            gpu_thermal_pwrlevel,
+            Some(Path::new("/sys/class/power_supply/battery/temp")),
+            thermal_cfg,
+            now_ms,
+        )
+    }
+
+    pub fn read_with_battery_temp_path_and_config_at_ms(
+        &self,
+        gpu_thermal_pwrlevel: u32,
+        battery_temp_path: Option<&Path>,
+        thermal_cfg: &ThermalConfig,
+        now_ms: u64,
+    ) -> ThermalTelemetry {
+        let mut cpu_max_c = 0.0_f64;
+        let mut cpu_valid = false;
+        let mut cpu_max_sensor = String::new();
+        let mut gpu_max_c = 0.0_f64;
+        let mut gpu_valid = false;
+        let mut skin_c = 0.0_f64;
+        let mut skin_valid = false;
+        let mut battery_c = 0.0_f64;
+        let mut battery_valid = false;
+        let mut invalid_sensor_count: u32 = 0;
+
+        for (path, kind) in &self.zones {
+            let Ok(raw) = fs::read_to_string(path) else {
+                invalid_sensor_count += 1;
+                continue;
+            };
+            let Ok(val) = raw.trim().parse::<i64>() else {
+                invalid_sensor_count += 1;
+                continue;
+            };
+            if val <= -100_000 || val > 200_000 || val <= 0 {
+                invalid_sensor_count += 1;
+                continue;
+            }
+            let c = val as f64 / 1000.0;
+            if kind.starts_with("cpu") && kind != "cpu_therm" {
+                if c <= 0.0 || c >= 130.0 {
+                    invalid_sensor_count += 1;
+                    continue;
+                }
+                cpu_valid = true;
+                if c > cpu_max_c {
+                    cpu_max_c = c;
+                    cpu_max_sensor = kind.clone();
+                }
+            } else if kind.starts_with("gpuss") {
+                if c <= 0.0 || c >= 130.0 {
+                    invalid_sensor_count += 1;
+                    continue;
+                }
+                gpu_valid = true;
+                gpu_max_c = gpu_max_c.max(c);
+            } else if kind == "quiet_therm" {
+                if c <= 0.0 || c >= 85.0 {
+                    invalid_sensor_count += 1;
+                    continue;
+                }
+                skin_valid = true;
+                // quiet_therm tracks board/skin temperature without xo-therm/batt_therm bias
+                skin_c = skin_c.max(c);
+            } else if kind == "battery" || kind == "batt_therm" {
+                if c <= 0.0 || c >= 85.0 {
+                    invalid_sensor_count += 1;
+                    continue;
+                }
+                battery_valid = true;
+                battery_c = battery_c.max(c);
+            }
+        }
+
+        // Prefer battery fuel-gauge temp (/sys/class/power_supply/battery/temp, tenths of C)
+        if let Some(batt_path) = battery_temp_path {
+            if let Ok(raw) = fs::read_to_string(batt_path) {
+                if let Ok(t) = raw.trim().parse::<i64>() {
+                    if t > 0 && t < 1000 {
+                        battery_valid = true;
+                        battery_c = t as f64 / 10.0;
+                    }
+                }
+            }
+        }
+
+        let mut missing_critical_domains = Vec::new();
+        if !cpu_valid {
+            missing_critical_domains.push("cpu".to_string());
+        }
+        if !gpu_valid {
+            missing_critical_domains.push("gpu".to_string());
+        }
+        if !skin_valid {
+            missing_critical_domains.push("skin".to_string());
+        }
+        if !battery_valid {
+            missing_critical_domains.push("battery".to_string());
+        }
+
+        let battery_level_pct = fs::read_to_string("/sys/class/power_supply/battery/capacity")
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok());
+        let battery_status = fs::read_to_string("/sys/class/power_supply/battery/status")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let battery_current_ua = fs::read_to_string("/sys/class/power_supply/battery/current_now")
+            .ok()
+            .and_then(|s| s.trim().parse::<i64>().ok());
+        let battery_voltage_uv = fs::read_to_string("/sys/class/power_supply/battery/voltage_now")
+            .ok()
+            .and_then(|s| s.trim().parse::<i64>().ok());
+        let (pct_dropping, sticky_ua) = if let Ok(mut sl) = self.slopes.lock() {
+            (
+                sl.observe_battery_pct(battery_level_pct),
+                sl.observe_current_unit(battery_current_ua),
+            )
+        } else {
+            (false, false)
+        };
+        let battery_watts = compute_battery_watts_with_context(
+            &battery_status,
+            battery_current_ua,
+            battery_voltage_uv,
+            pct_dropping,
+            sticky_ua,
+        );
+        let ctx_cpu = if cpu_valid { Some(cpu_max_c) } else { None };
+        let ctx_watts = if battery_watts > 0.0 {
+            Some(battery_watts)
+        } else {
+            None
+        };
+        let (cpu_rate, gpu_rate, skin_rate, batt_rate, stale_sensor_count) =
+            if let Ok(mut sl) = self.slopes.lock() {
+                let (cr, cs) = sl
+                    .cpu
+                    .update_with_context(cpu_valid, cpu_max_c, now_ms, ctx_cpu, ctx_watts);
+                let (gr, gs) = sl
+                    .gpu
+                    .update_with_context(gpu_valid, gpu_max_c, now_ms, ctx_cpu, ctx_watts);
+                let (sr, ss) = sl
+                    .skin
+                    .update_with_context(skin_valid, skin_c, now_ms, ctx_cpu, ctx_watts);
+                let (br, bs) = sl.battery.update_with_context(
+                    battery_valid,
+                    battery_c,
+                    now_ms,
+                    ctx_cpu,
+                    ctx_watts,
+                );
+                let stale = (cs as u32) + (gs as u32) + (ss as u32) + (bs as u32);
+                (cr, gr, sr, br, stale)
+            } else {
+                (0.0, 0.0, 0.0, 0.0, 0)
+            };
+        let sensor_confidence = if !cpu_valid && !gpu_valid {
+            MetricConfidence::Unavailable
+        } else if !missing_critical_domains.is_empty()
+            || invalid_sensor_count > 0
+            || stale_sensor_count > 0
+        {
+            MetricConfidence::Estimated
+        } else {
+            MetricConfidence::Measured
+        };
+        let max_heating_rate_c_per_s = [cpu_rate, gpu_rate, skin_rate, batt_rate]
+            .into_iter()
+            .fold(0.0_f32, f32::max);
+
+        let lookahead_s = thermal_cfg.thermal_lookahead_s.clamp(0.0, 15.0) as f64;
+        let margin = thermal_cfg.taper_margin_c.max(0.5);
+        let mut max_p_actual = 0.0_f64;
+        let mut max_p_pred = 0.0_f64;
+        for (valid, temp, rate, warn) in [
+            (cpu_valid, cpu_max_c, cpu_rate, thermal_cfg.cpu_warn_temp_c),
+            (gpu_valid, gpu_max_c, gpu_rate, thermal_cfg.gpu_warn_temp_c),
+            (skin_valid, skin_c, skin_rate, thermal_cfg.skin_warn_temp_c),
+            (
+                battery_valid,
+                battery_c,
+                batt_rate,
+                thermal_cfg.battery_warn_temp_c,
+            ),
+        ] {
+            if valid {
+                let p_actual = ((temp - (warn - margin)) / margin).clamp(0.0, 1.0);
+                let t_pred = temp + lookahead_s * (rate.max(0.0) as f64);
+                let p_pred = ((t_pred - (warn - margin)) / margin).clamp(0.0, 1.0);
+                max_p_actual = max_p_actual.max(p_actual);
+                max_p_pred = max_p_pred.max(p_pred);
+            }
+        }
+        let predictive_taper_active = max_p_pred > max_p_actual + 0.01 && max_p_pred > 0.0;
+        let mut thermal_taper_scale = (1.0 - (0.65 * max_p_pred)).clamp(0.35, 1.0);
+        // Conservative policy for missing/invalid sensors: never treat missing as cool
+        match sensor_confidence {
+            MetricConfidence::Unavailable => thermal_taper_scale = 0.35,
+            MetricConfidence::Estimated => thermal_taper_scale = thermal_taper_scale.min(0.75),
+            MetricConfidence::Measured => {}
+        }
+
+        let mut cooling_reasons = Vec::new();
+        for (cdev, label) in &self.cooling_devices {
+            if let Ok(raw) = fs::read_to_string(cdev) {
+                if let Ok(state) = raw.trim().parse::<u32>() {
+                    if state > 0 {
+                        cooling_reasons.push(format!("{}={}", label, state));
+                    }
+                }
+            }
+        }
+
+        if gpu_thermal_pwrlevel > 0 {
+            cooling_reasons.push(format!("kgsl_thermal_pwrlevel={}", gpu_thermal_pwrlevel));
+        }
+
+        // Informational check: record when policy0/policy4 scaling_max_freq sits below hardware max
+        // (either AZenith Balanced cap or userspace mi_thermald throttling). Never triggers ThermalLimited alone.
+        let mut vendor_cap_reasons = Vec::new();
+        for (policy, label) in [("policy0", "little"), ("policy4", "big")] {
+            let info_p = format!(
+                "/sys/devices/system/cpu/cpufreq/{}/cpuinfo_max_freq",
+                policy
+            );
+            let scal_p = format!(
+                "/sys/devices/system/cpu/cpufreq/{}/scaling_max_freq",
+                policy
+            );
+            if let (Ok(info_s), Ok(scal_s)) =
+                (fs::read_to_string(info_p), fs::read_to_string(scal_p))
+            {
+                if let (Ok(info_khz), Ok(scal_khz)) =
+                    (info_s.trim().parse::<u64>(), scal_s.trim().parse::<u64>())
+                {
+                    if info_khz > 0 && scal_khz > 0 && scal_khz < info_khz {
+                        vendor_cap_reasons.push(format!(
+                            "{}_max_capped={}MHz/{}MHz",
+                            label,
+                            scal_khz / 1000,
+                            info_khz / 1000
+                        ));
+                    }
+                }
+            }
+        }
+
+        let usb_online = fs::read_to_string("/sys/class/power_supply/usb/online")
+            .ok()
+            .and_then(|s| s.trim().parse::<u8>().ok())
+            .map(|v| v == 1);
+
+        let hard_thermal_warn = !cooling_reasons.is_empty()
+            || gpu_thermal_pwrlevel > 0
+            || (cpu_valid && cpu_max_c >= thermal_cfg.cpu_warn_temp_c)
+            || (gpu_valid && gpu_max_c >= thermal_cfg.gpu_warn_temp_c)
+            || (skin_valid && skin_c >= thermal_cfg.skin_warn_temp_c)
+            || (battery_valid && battery_c >= thermal_cfg.battery_warn_temp_c);
+        let thermal_stage = if hard_thermal_warn {
+            ThermalStage::HardThermalLimited
+        } else if predictive_taper_active || thermal_taper_scale < 0.99 {
+            ThermalStage::PredictiveSoftTaper
+        } else {
+            ThermalStage::Nominal
+        };
+
+        ThermalTelemetry {
+            cpu_max_c,
+            cpu_max_sensor,
+            gpu_max_c,
+            skin_c,
+            battery_c,
+            battery_level_pct,
+            battery_status,
+            battery_current_ua,
+            usb_online,
+            thermal_throttling_active: !cooling_reasons.is_empty(),
+            active_cooling_reasons: cooling_reasons,
+            vendor_cap_reasons,
+            sensor_confidence,
+            invalid_sensor_count,
+            missing_critical_domains,
+            thermal_taper_scale,
+            max_heating_rate_c_per_s,
+            predictive_taper_active,
+            battery_voltage_uv,
+            battery_watts,
+            thermal_stage,
+            stage2_supported: false,
+            stale_sensor_count,
+        }
+    }
+}

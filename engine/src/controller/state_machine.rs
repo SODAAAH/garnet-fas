@@ -1,0 +1,1070 @@
+use crate::config::{HardwareConfig, ProfileTuning, ThermalConfig};
+use crate::controller::classifier::evaluate_bottleneck_signals_with_threshold;
+use crate::cpu::core_ctl::SiliconOppCalibration;
+use crate::types::{
+    ActuationPlan, AzProfile, AzState, BottleneckClass, BottleneckSignals, ControlLawMode,
+    ControllerState, CpuTelemetry, FasProfile, FrameMetrics, GpuTelemetry, MetricConfidence,
+    OperatingMode, OwnershipMode, ThermalStage, ThermalTelemetry,
+};
+
+#[derive(Debug, Clone)]
+pub struct ControllerDecision {
+    pub state: ControllerState,
+    pub bottleneck: BottleneckClass,
+    pub bottleneck_signals: BottleneckSignals,
+    pub actuation: ActuationPlan,
+}
+
+/// Asymmetric ADPF-grade PID controller with deadband, conditional anti-windup,
+/// decoupled Teamfight Jank Surge, and SM7435 OPP capacity snapping.
+#[derive(Debug, Clone, Default)]
+pub struct AdpfPidController {
+    pub integral: f32,
+    pub prev_error: f32,
+    pub jank_surge: f32,
+    pub last_snapped_uclamp: u32,
+    severe_drop_streak: u32,
+}
+
+impl AdpfPidController {
+    pub fn reset(&mut self) {
+        self.integral = 0.0;
+        self.prev_error = 0.0;
+        self.jank_surge = 0.0;
+        self.last_snapped_uclamp = 0;
+        self.severe_drop_streak = 0;
+    }
+
+    /// Freeze positive integral accumulation without wiping existing baseline.
+    pub fn freeze_positive_integral(&mut self) {
+        if self.prev_error > 0.0 {
+            self.prev_error = 0.0;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn step(
+        &mut self,
+        frame_ms: f64,
+        budget_ms: f64,
+        fast_missed_ratio: f64,
+        fast_p99_ms: f64,
+        miss_threshold: f64,
+        sensitivity: f64,
+        effective_max_uclamp: u32,
+        max_uclamp_for_tier: u32,
+        good_streak: u32,
+        recover_windows: u32,
+        gpu_bound: bool,
+        opp: &SiliconOppCalibration,
+    ) -> (u32, u32, u32) {
+        let safe_budget = budget_ms.max(1.0);
+        let sens = sensitivity.clamp(0.1, 1.0) as f32;
+        let max_u = effective_max_uclamp.min(1024);
+
+        // 1. Deadbanded normalized error (0.35 ms silence band)
+        let diff = frame_ms - safe_budget;
+        let e_k = if diff.abs() <= 0.35 {
+            0.0_f32
+        } else {
+            (diff / safe_budget) as f32
+        };
+
+        // 2. Asymmetric gains: fast attack on late frames, gentle bleed on early frames
+        let k_po = 340.0 * sens;
+        let k_io = 140.0 * sens;
+        let k_do = 90.0 * sens;
+        let (kp, ki, kd) = if e_k > 0.0 {
+            (k_po, k_io, k_do)
+        } else {
+            (k_po / 3.5, k_io / 4.0, k_do / 3.0)
+        };
+
+        let d_err = e_k - self.prev_error;
+        self.prev_error = e_k;
+
+        // 3. Conditional anti-windup + smooth deadband decay
+        if e_k == 0.0 && good_streak >= recover_windows {
+            self.integral *= 0.90;
+            if self.integral < 24.0 {
+                self.integral = 0.0;
+            }
+        } else {
+            let at_ceiling = max_u > 0 && self.last_snapped_uclamp >= max_u;
+            let delta_i = ki * e_k;
+            if !(delta_i > 0.0 && (at_ceiling || gpu_bound)) {
+                self.integral = (self.integral + delta_i).clamp(0.0, max_u as f32);
+            }
+        }
+
+        // 4. Decoupled heuristic teamfight jank surge (outside integral; suppressed when GPU-bound)
+        let severe_drop =
+            fast_missed_ratio >= (miss_threshold * 2.5) || fast_p99_ms >= (safe_budget * 1.35);
+        if severe_drop && !gpu_bound {
+            self.severe_drop_streak = self.severe_drop_streak.saturating_add(1);
+            if self.severe_drop_streak >= 2 {
+                self.jank_surge = (self.jank_surge + 180.0 * sens).min(240.0);
+            }
+        } else {
+            self.severe_drop_streak = 0;
+            self.jank_surge *= 0.85;
+            if self.jank_surge < 12.0 {
+                self.jank_surge = 0.0;
+            }
+        }
+
+        let p = kp * e_k;
+        let d = kd * d_err;
+        let raw = (self.integral + p + d + self.jank_surge)
+            .clamp(0.0, max_u as f32)
+            .round() as u32;
+        let snapped = opp.snap_to_opp(raw, self.last_snapped_uclamp, max_u);
+        self.last_snapped_uclamp = snapped;
+
+        let derived_tier = if snapped == 0 {
+            0
+        } else {
+            (((snapped as f32 / max_uclamp_for_tier.max(1) as f32) * 4.0).ceil() as u32).clamp(1, 4)
+        };
+        (snapped, raw, derived_tier)
+    }
+}
+
+pub struct FasController {
+    state: ControllerState,
+    bad_streak: u32,
+    good_streak: u32,
+    last_step_ms: u64,
+    uclamp_tier: u32, // 0..4
+    gpu_opp_boost_steps: usize,
+    big_min_cpus: u32,
+    in_error_safe_mode: bool,
+    respect_azenith_profile: bool,
+    single_core_sat_pct: f64,
+    enable_anti_bounce_hold: bool,
+    placement_hold_ms: u64,
+    anti_bounce_until_ms: u64,
+    effective_profile: FasProfile,
+    per_game_override_active: bool,
+    control_mode: ControlLawMode,
+    pid: AdpfPidController,
+    had_active_boost: bool,
+    opp_calibration: SiliconOppCalibration,
+    lite_mode: bool,
+    coupled_gpu_eligible: bool,
+    ownership_mode: OwnershipMode,
+    kgsl_floor_available: bool,
+    discovered_gpu_opps_hz: Vec<u64>,
+}
+
+impl Default for FasController {
+    fn default() -> Self {
+        Self {
+            state: ControllerState::Idle,
+            bad_streak: 0,
+            good_streak: 0,
+            last_step_ms: 0,
+            uclamp_tier: 0,
+            gpu_opp_boost_steps: 0,
+            big_min_cpus: 2,
+            in_error_safe_mode: false,
+            respect_azenith_profile: true,
+            single_core_sat_pct: 88.0,
+            enable_anti_bounce_hold: true,
+            placement_hold_ms: 8000,
+            anti_bounce_until_ms: 0,
+            effective_profile: FasProfile::Gaming,
+            per_game_override_active: false,
+            control_mode: ControlLawMode::AdpfPid,
+            pid: AdpfPidController::default(),
+            had_active_boost: false,
+            opp_calibration: SiliconOppCalibration::default(),
+            lite_mode: false,
+            coupled_gpu_eligible: false,
+            ownership_mode: OwnershipMode::UnknownOwnership,
+            kgsl_floor_available: false,
+            discovered_gpu_opps_hz: Vec::new(),
+        }
+    }
+}
+
+impl FasController {
+    pub fn set_respect_azenith_profile(&mut self, respect: bool) {
+        self.respect_azenith_profile = respect;
+    }
+
+    pub fn set_single_core_sat_pct(&mut self, pct: f64) {
+        self.single_core_sat_pct = pct.clamp(50.0, 100.0);
+    }
+
+    pub fn set_anti_bounce_hold(&mut self, enabled: bool) {
+        self.enable_anti_bounce_hold = enabled;
+        if !enabled {
+            self.anti_bounce_until_ms = 0;
+        }
+    }
+
+    pub fn set_placement_hold_ms(&mut self, ms: u64) {
+        self.placement_hold_ms = ms.clamp(1000, 30_000);
+    }
+
+    pub fn set_control_mode(&mut self, mode: ControlLawMode) {
+        if self.control_mode != mode {
+            self.control_mode = mode;
+            self.pid.reset();
+        }
+    }
+
+    pub fn set_opp_calibration(&mut self, opp: SiliconOppCalibration) {
+        self.opp_calibration = opp;
+    }
+
+    pub fn set_lite_mode(&mut self, lite: bool) {
+        self.lite_mode = lite;
+    }
+
+    pub fn set_coupled_gpu_context(
+        &mut self,
+        eligible: bool,
+        ownership: OwnershipMode,
+        kgsl_floor_available: bool,
+        discovered_opps_hz: Vec<u64>,
+    ) {
+        self.coupled_gpu_eligible = eligible;
+        self.ownership_mode = ownership;
+        self.kgsl_floor_available = kgsl_floor_available;
+        self.discovered_gpu_opps_hz = discovered_opps_hz;
+    }
+
+    pub fn pid_state(&self) -> &AdpfPidController {
+        &self.pid
+    }
+
+    pub fn set_effective_context(&mut self, profile: FasProfile, per_game_override_active: bool) {
+        self.effective_profile = profile;
+        self.per_game_override_active = per_game_override_active;
+    }
+
+    pub fn set_error_safe_mode(&mut self, active: bool) {
+        self.in_error_safe_mode = active;
+        if active {
+            self.reset_actuation();
+            self.anti_bounce_until_ms = 0;
+            self.state = ControllerState::ErrorSafeMode;
+        }
+    }
+
+    pub fn reset_to_idle(&mut self) {
+        self.reset_actuation();
+        self.bad_streak = 0;
+        self.good_streak = 0;
+        self.anti_bounce_until_ms = 0;
+        self.state = ControllerState::Idle;
+    }
+
+    fn reset_actuation(&mut self) {
+        self.uclamp_tier = 0;
+        self.gpu_opp_boost_steps = 0;
+        self.big_min_cpus = 2;
+        self.pid.reset();
+        self.had_active_boost = false;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn step(
+        &mut self,
+        now_ms: u64,
+        mode: OperatingMode,
+        game_active: bool,
+        game_monitoring_only: bool,
+        tuning: &ProfileTuning,
+        thermal_cfg: &ThermalConfig,
+        hw_cfg: &HardwareConfig,
+        frame: &FrameMetrics,
+        cpu: &CpuTelemetry,
+        gpu: &GpuTelemetry,
+        thermal: &ThermalTelemetry,
+        azenith: &AzState,
+    ) -> ControllerDecision {
+        let effective_mode = if mode == OperatingMode::Disabled {
+            OperatingMode::Disabled
+        } else if game_monitoring_only {
+            OperatingMode::MonitoringOnly
+        } else {
+            mode
+        };
+
+        if self.in_error_safe_mode {
+            return ControllerDecision {
+                state: ControllerState::ErrorSafeMode,
+                bottleneck: BottleneckClass::Unknown,
+                bottleneck_signals: BottleneckSignals::default(),
+                actuation: ActuationPlan {
+                    reason: "error_safe_mode".to_string(),
+                    explanation: "Error safe mode active; hardware controls restored".to_string(),
+                    effective_mode,
+                    effective_profile: self.effective_profile,
+                    per_game_override_active: self.per_game_override_active,
+                    thermal_taper_scale: thermal.thermal_taper_scale,
+                    ..Default::default()
+                },
+            };
+        }
+
+        if mode == OperatingMode::Disabled || !game_active {
+            self.reset_to_idle();
+            let explanation = if mode == OperatingMode::Disabled {
+                "Garnet FAS is disabled"
+            } else {
+                "No valid foreground game was detected"
+            };
+            return ControllerDecision {
+                state: ControllerState::Idle,
+                bottleneck: BottleneckClass::Unknown,
+                bottleneck_signals: BottleneckSignals::default(),
+                actuation: ActuationPlan {
+                    reason: "idle".to_string(),
+                    explanation: explanation.to_string(),
+                    effective_mode,
+                    effective_profile: self.effective_profile,
+                    per_game_override_active: self.per_game_override_active,
+                    thermal_taper_scale: thermal.thermal_taper_scale,
+                    predictive_taper_active: thermal.predictive_taper_active,
+                    control_mode: self.control_mode,
+                    ..Default::default()
+                },
+            };
+        }
+
+        // Honor Dynamic Target Ladder's effective_target_fps when populated, never exceeding target_fps.
+        let effective_target = if frame.effective_target_fps > 0 && frame.target_fps > 0 {
+            frame.effective_target_fps.min(frame.target_fps)
+        } else if frame.effective_target_fps > 0 {
+            frame.effective_target_fps
+        } else {
+            frame.target_fps.max(1)
+        };
+        let mut frame_for_ctrl = frame.clone();
+        frame_for_ctrl.target_fps = effective_target;
+
+        let (bottleneck, bottleneck_signals) = evaluate_bottleneck_signals_with_threshold(
+            &frame_for_ctrl,
+            cpu,
+            gpu,
+            thermal,
+            thermal_cfg,
+            tuning.sensitivity,
+            self.single_core_sat_pct,
+        );
+
+        if mode == OperatingMode::MonitoringOnly || game_monitoring_only {
+            self.reset_actuation();
+            self.anti_bounce_until_ms = 0;
+            self.state = if bottleneck == BottleneckClass::ThermalLimited {
+                ControllerState::ThermalLimited
+            } else {
+                ControllerState::Observing
+            };
+            let explanation = if game_monitoring_only && mode == OperatingMode::Adaptive {
+                "Game is configured for Monitor Only (per-game override)".to_string()
+            } else {
+                "Global Monitor Only mode active (zero hardware writes)".to_string()
+            };
+            return ControllerDecision {
+                state: self.state,
+                bottleneck,
+                bottleneck_signals,
+                actuation: ActuationPlan {
+                    reason: "monitoring_only".to_string(),
+                    explanation,
+                    effective_mode,
+                    effective_profile: self.effective_profile,
+                    per_game_override_active: self.per_game_override_active,
+                    thermal_taper_scale: thermal.thermal_taper_scale,
+                    ..Default::default()
+                },
+            };
+        }
+
+        // Thermal protection strictly overrides target FPS
+        if bottleneck == BottleneckClass::ThermalLimited {
+            self.reset_actuation();
+            self.bad_streak = 0;
+            self.good_streak = 0;
+            self.anti_bounce_until_ms = 0;
+            self.state = ControllerState::ThermalLimited;
+            return ControllerDecision {
+                state: self.state,
+                bottleneck,
+                bottleneck_signals,
+                actuation: ActuationPlan {
+                    reason: "thermal_limited_release".to_string(),
+                    explanation: if thermal.sensor_confidence == MetricConfidence::Unavailable {
+                        "Thermal sensors unavailable; safety release active".to_string()
+                    } else {
+                        "Thermal protection is active".to_string()
+                    },
+                    effective_mode,
+                    effective_profile: self.effective_profile,
+                    per_game_override_active: self.per_game_override_active,
+                    thermal_taper_scale: thermal.thermal_taper_scale,
+                    ..Default::default()
+                },
+            };
+        }
+
+        // Hysteresis out of ThermalLimited: all four thermal domains + throttling indicators must clear
+        if self.state == ControllerState::ThermalLimited {
+            let hyst = thermal_cfg.recovery_hysteresis_c;
+            let cool_enough = !thermal.thermal_throttling_active
+                && gpu.thermal_pwrlevel == 0
+                && thermal.sensor_confidence != MetricConfidence::Unavailable
+                && thermal.cpu_max_c <= (thermal_cfg.cpu_warn_temp_c - hyst)
+                && thermal.gpu_max_c <= (thermal_cfg.gpu_warn_temp_c - hyst)
+                && thermal.skin_c <= (thermal_cfg.skin_warn_temp_c - hyst)
+                && thermal.battery_c <= (thermal_cfg.battery_warn_temp_c - hyst);
+            if !cool_enough {
+                return ControllerDecision {
+                    state: ControllerState::ThermalLimited,
+                    bottleneck: BottleneckClass::ThermalLimited,
+                    bottleneck_signals,
+                    actuation: ActuationPlan {
+                        reason: "thermal_hysteresis_hold".to_string(),
+                        explanation: "Thermal protection is active (cooling hysteresis hold)"
+                            .to_string(),
+                        effective_mode,
+                        effective_profile: self.effective_profile,
+                        per_game_override_active: self.per_game_override_active,
+                        thermal_taper_scale: thermal.thermal_taper_scale,
+                        ..Default::default()
+                    },
+                };
+            }
+            // Hysteresis cleared: exit ThermalLimited immediately into Observing until streaks trigger.
+            self.state = ControllerState::Observing;
+        }
+
+        // Stale-frame / static session decay (Part 9.3)
+        if frame.static_session || frame.static_screen {
+            self.reset_actuation();
+            self.bad_streak = 0;
+            self.good_streak = 0;
+            self.anti_bounce_until_ms = 0;
+            self.state = ControllerState::Observing;
+            return ControllerDecision {
+                state: self.state,
+                bottleneck: BottleneckClass::Stable,
+                bottleneck_signals,
+                actuation: ActuationPlan {
+                    reason: "static_session_decay".to_string(),
+                    explanation: "Session is static/paused (<3 new frames in 2s); boosts released"
+                        .to_string(),
+                    effective_mode,
+                    effective_profile: self.effective_profile,
+                    per_game_override_active: self.per_game_override_active,
+                    thermal_taper_scale: thermal.thermal_taper_scale,
+                    predictive_taper_active: thermal.predictive_taper_active,
+                    control_mode: self.control_mode,
+                    ..Default::default()
+                },
+            };
+        }
+
+        if bottleneck == BottleneckClass::Unknown {
+            // An unsuccessful/stale observer must never leave elevated boosts pinned.
+            self.reset_actuation();
+            self.bad_streak = 0;
+            self.anti_bounce_until_ms = 0;
+            self.state = ControllerState::Observing;
+            return ControllerDecision {
+                state: self.state,
+                bottleneck,
+                bottleneck_signals,
+                actuation: ActuationPlan {
+                    reason: "observing_frames".to_string(),
+                    explanation: "Frame observer confidence is insufficient".to_string(),
+                    effective_mode,
+                    effective_profile: self.effective_profile,
+                    per_game_override_active: self.per_game_override_active,
+                    thermal_taper_scale: thermal.thermal_taper_scale,
+                    ..Default::default()
+                },
+            };
+        }
+
+        // Compute Cross-Domain SM7435 TDP routing flags
+        let single_core_stall = cpu.single_core_saturated
+            && cpu.big_util_pct < 70.0
+            && !bottleneck_signals.gpu_saturated;
+        let multi_core_stall = cpu.big_util_pct >= 72.0
+            || cpu.total_util_pct >= 75.0
+            || bottleneck == BottleneckClass::CombinedCpuGpu;
+        let gpu_tdp_conserve =
+            bottleneck == BottleneckClass::GpuBound && !cpu.single_core_saturated;
+
+        let eco_active = self.respect_azenith_profile && azenith.profile == AzProfile::Eco;
+        if eco_active || frame.cap_locked {
+            self.anti_bounce_until_ms = 0;
+        }
+        let eco_cap_factor = if eco_active || self.lite_mode {
+            0.5
+        } else {
+            1.0
+        };
+
+        // Cap-locked cadence guard uses DynamicTargetLadder (or effective_target <= 60 fallback)
+        let cadence_cap = if frame.cap_locked || effective_target <= 60 {
+            384
+        } else {
+            tuning.max_uclamp_min
+        };
+        let max_uclamp =
+            ((tuning.max_uclamp_min.min(cadence_cap) as f64) * eco_cap_factor).round() as u32;
+        let taper = thermal.thermal_taper_scale.clamp(0.35, 1.0);
+        let effective_max_uclamp = ((max_uclamp as f64) * taper).round().clamp(0.0, 1024.0) as u32;
+
+        let mut pid_snapped_uclamp: Option<u32> = None;
+        let mut pid_raw_uclamp: Option<u32> = None;
+
+        if self.control_mode == ControlLawMode::AdpfPid {
+            if bottleneck == BottleneckClass::Stable {
+                self.bad_streak = 0;
+                self.good_streak = self.good_streak.saturating_add(1);
+            } else {
+                self.good_streak = 0;
+                self.bad_streak = self.bad_streak.saturating_add(1);
+            }
+
+            let safe_target = effective_target.max(1) as f64;
+            let budget_ms = 1000.0 / safe_target;
+            let sens = tuning.sensitivity.clamp(0.1, 1.0);
+            let miss_threshold = 0.08 - (sens * 0.05);
+            let frame_ms = if frame.fast_sample_count > 0 && frame.fast_p95_frame_time_ms > 0.0 {
+                frame.fast_p95_frame_time_ms
+            } else if frame.avg_frame_time_ms > 0.0 {
+                frame.avg_frame_time_ms
+            } else {
+                budget_ms
+            };
+            let fast_missed = if frame.fast_sample_count > 0 {
+                frame.fast_missed_deadline_ratio
+            } else {
+                frame.missed_deadline_ratio
+            };
+            let fast_p99 = if frame.fast_sample_count > 0 {
+                frame.fast_p99_frame_time_ms
+            } else {
+                frame.p99_frame_time_ms
+            };
+
+            let (snapped, raw, derived_tier) = self.pid.step(
+                frame_ms,
+                budget_ms,
+                fast_missed,
+                fast_p99,
+                miss_threshold,
+                sens,
+                effective_max_uclamp,
+                max_uclamp,
+                self.good_streak,
+                tuning.recover_windows,
+                gpu_tdp_conserve,
+                &self.opp_calibration,
+            );
+            let prev_had_boost = self.had_active_boost;
+            self.uclamp_tier = derived_tier;
+            pid_snapped_uclamp = Some(snapped);
+            pid_raw_uclamp = Some(raw);
+
+            if snapped > 0 {
+                self.had_active_boost = true;
+                self.anti_bounce_until_ms = 0;
+            } else if prev_had_boost
+                && self.enable_anti_bounce_hold
+                && !eco_active
+                && !frame.cap_locked
+            {
+                self.had_active_boost = false;
+                self.anti_bounce_until_ms = now_ms.saturating_add(self.placement_hold_ms);
+            } else {
+                self.had_active_boost = false;
+            }
+
+            // Route big_min_cpus by SM7435 TDP class
+            let cadence_big_cap = if frame.cap_locked || effective_target <= 60 {
+                3.min(tuning.max_big_min_cpus).max(2)
+            } else {
+                tuning.max_big_min_cpus.clamp(2, 4)
+            };
+            if gpu_tdp_conserve || single_core_stall {
+                self.big_min_cpus = 2;
+            } else if multi_core_stall && snapped > 0 {
+                let ratio = snapped as f32 / max_uclamp.max(1) as f32;
+                let desired = if ratio >= 0.78 {
+                    4
+                } else if ratio >= 0.45 {
+                    3
+                } else {
+                    2
+                };
+                self.big_min_cpus = desired.clamp(2, cadence_big_cap);
+            } else if snapped == 0 {
+                self.big_min_cpus = 2;
+            } else {
+                self.big_min_cpus = big_floor_for_tier(derived_tier, cadence_big_cap);
+            }
+
+            self.state = match bottleneck {
+                BottleneckClass::Stable => {
+                    // Smoothly decay GPU boost floor steps on sustained Stable recovery windows
+                    // (matching DiscreteTiers decay behavior instead of pinning at 4).
+                    let rec_win = tuning.recover_windows.max(1);
+                    if self.gpu_opp_boost_steps > 0
+                        && self.good_streak > 0
+                        && self.good_streak.is_multiple_of(rec_win)
+                    {
+                        self.gpu_opp_boost_steps = self.gpu_opp_boost_steps.saturating_sub(1);
+                    }
+                    if snapped == 0 && self.gpu_opp_boost_steps == 0 {
+                        ControllerState::Stable
+                    } else {
+                        ControllerState::Recovery
+                    }
+                }
+                BottleneckClass::GpuBound => {
+                    if self.gpu_opp_boost_steps < 4 {
+                        self.gpu_opp_boost_steps += 1;
+                    }
+                    ControllerState::GpuRequest
+                }
+                BottleneckClass::CombinedCpuGpu => {
+                    if self.gpu_opp_boost_steps < 4 {
+                        self.gpu_opp_boost_steps += 1;
+                    }
+                    ControllerState::BalancedRequest
+                }
+                _ => ControllerState::CpuRequest,
+            };
+        } else {
+            // Legacy DiscreteTiers control law
+            let cooldown_elapsed = now_ms.saturating_sub(self.last_step_ms) >= tuning.cooldown_ms;
+
+            if bottleneck == BottleneckClass::Stable {
+                self.bad_streak = 0;
+                self.good_streak = self.good_streak.saturating_add(1);
+                if self.good_streak >= tuning.recover_windows && cooldown_elapsed {
+                    if self.uclamp_tier > 0 || self.gpu_opp_boost_steps > 0 || self.big_min_cpus > 2
+                    {
+                        let prev_tier = self.uclamp_tier;
+                        self.uclamp_tier = self.uclamp_tier.saturating_sub(1);
+                        self.gpu_opp_boost_steps = self.gpu_opp_boost_steps.saturating_sub(1);
+                        self.big_min_cpus = self.big_min_cpus.min(big_floor_for_tier(
+                            self.uclamp_tier,
+                            tuning.max_big_min_cpus,
+                        ));
+                        self.last_step_ms = now_ms;
+                        self.good_streak = 0;
+                        if self.uclamp_tier == 0
+                            && self.gpu_opp_boost_steps == 0
+                            && self.big_min_cpus <= 2
+                        {
+                            self.state = ControllerState::Stable;
+                            if self.enable_anti_bounce_hold
+                                && prev_tier == 1
+                                && !eco_active
+                                && !frame.cap_locked
+                            {
+                                self.anti_bounce_until_ms =
+                                    now_ms.saturating_add(self.placement_hold_ms);
+                            }
+                        } else {
+                            self.state = ControllerState::Recovery;
+                        }
+                    } else {
+                        self.state = ControllerState::Stable;
+                    }
+                } else if self.uclamp_tier == 0
+                    && self.gpu_opp_boost_steps == 0
+                    && self.big_min_cpus <= 2
+                {
+                    self.state = ControllerState::Stable;
+                }
+            } else {
+                self.good_streak = 0;
+                self.bad_streak = self.bad_streak.saturating_add(1);
+                self.anti_bounce_until_ms = 0;
+
+                if self.bad_streak >= tuning.trigger_windows && cooldown_elapsed {
+                    self.bad_streak = 0;
+                    self.last_step_ms = now_ms;
+
+                    let safe_target = effective_target.max(1) as f64;
+                    let budget_ms = 1000.0 / safe_target;
+                    let sens = tuning.sensitivity.clamp(0.1, 1.0);
+                    let miss_threshold = 0.08 - (sens * 0.05);
+                    let fast_missed = if frame.fast_sample_count > 0 {
+                        frame.fast_missed_deadline_ratio
+                    } else {
+                        frame.missed_deadline_ratio
+                    };
+                    let fast_p99 = if frame.fast_sample_count > 0 {
+                        frame.fast_p99_frame_time_ms
+                    } else {
+                        frame.p99_frame_time_ms
+                    };
+                    let severe_drop =
+                        fast_missed >= (miss_threshold * 2.5) || fast_p99 >= (budget_ms * 1.6);
+                    let allow_two_tier = severe_drop
+                        && thermal.thermal_taper_scale >= 0.70
+                        && frame.confidence == MetricConfidence::Measured;
+                    let tier_step = if allow_two_tier { 2 } else { 1 };
+
+                    match bottleneck {
+                        BottleneckClass::CpuBound | BottleneckClass::MemoryOrBandwidthLimited => {
+                            self.uclamp_tier = (self.uclamp_tier + tier_step).min(4);
+                            if single_core_stall {
+                                self.big_min_cpus = 2;
+                            } else if self.uclamp_tier >= 2 {
+                                let target_floor =
+                                    big_floor_for_tier(self.uclamp_tier, tuning.max_big_min_cpus);
+                                self.big_min_cpus = self.big_min_cpus.max(target_floor);
+                            }
+                            self.state = ControllerState::CpuRequest;
+                        }
+                        BottleneckClass::GpuBound => {
+                            if self.gpu_opp_boost_steps < 4 {
+                                self.gpu_opp_boost_steps += 1;
+                            }
+                            if self.uclamp_tier == 0 {
+                                self.uclamp_tier = 1;
+                            }
+                            if gpu_tdp_conserve {
+                                self.big_min_cpus = 2;
+                            }
+                            self.state = ControllerState::GpuRequest;
+                        }
+                        BottleneckClass::CombinedCpuGpu => {
+                            self.uclamp_tier = (self.uclamp_tier + tier_step).min(4);
+                            if self.gpu_opp_boost_steps < 4 {
+                                self.gpu_opp_boost_steps += 1;
+                            }
+                            let target_floor =
+                                big_floor_for_tier(self.uclamp_tier, tuning.max_big_min_cpus)
+                                    .max((self.big_min_cpus + 1).min(tuning.max_big_min_cpus));
+                            self.big_min_cpus = self.big_min_cpus.max(target_floor);
+                            self.state = ControllerState::BalancedRequest;
+                        }
+                        BottleneckClass::Stable
+                        | BottleneckClass::ThermalLimited
+                        | BottleneckClass::Unknown => {}
+                    }
+                }
+            }
+        }
+
+        let reason = format!(
+            "{:?}_tier{}_gpu{}_big{}",
+            self.state, self.uclamp_tier, self.gpu_opp_boost_steps, self.big_min_cpus
+        );
+        let actuation = self.build_plan(
+            now_ms,
+            tuning,
+            effective_target,
+            hw_cfg,
+            thermal,
+            azenith,
+            effective_mode,
+            bottleneck,
+            &reason,
+            frame.cap_locked,
+            pid_snapped_uclamp,
+            pid_raw_uclamp,
+            single_core_stall,
+            gpu_tdp_conserve,
+        );
+        ControllerDecision {
+            state: self.state,
+            bottleneck,
+            bottleneck_signals,
+            actuation,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_plan(
+        &mut self,
+        now_ms: u64,
+        tuning: &ProfileTuning,
+        effective_target: u32,
+        hw_cfg: &HardwareConfig,
+        thermal: &ThermalTelemetry,
+        azenith: &AzState,
+        effective_mode: OperatingMode,
+        bottleneck: BottleneckClass,
+        reason: &str,
+        cap_locked: bool,
+        pid_snapped_uclamp: Option<u32>,
+        pid_raw_uclamp: Option<u32>,
+        single_core_stall: bool,
+        gpu_tdp_conserve: bool,
+    ) -> ActuationPlan {
+        // Respect AZenith Eco mode by capping adaptive boost gently when respect_azenith_profile is enabled
+        let eco_active = self.respect_azenith_profile && azenith.profile == AzProfile::Eco;
+        if eco_active || cap_locked {
+            self.anti_bounce_until_ms = 0;
+        }
+        let eco_cap_factor = if eco_active || self.lite_mode {
+            0.5
+        } else {
+            1.0
+        };
+
+        let cadence_cap = if cap_locked || effective_target <= 60 {
+            384
+        } else {
+            tuning.max_uclamp_min
+        };
+        let max_uclamp =
+            ((tuning.max_uclamp_min.min(cadence_cap) as f64) * eco_cap_factor).round() as u32;
+        let taper = thermal.thermal_taper_scale.clamp(0.35, 1.0);
+        let effective_max_uclamp = ((max_uclamp as f64) * taper).round().clamp(0.0, 1024.0) as u32;
+        let migration_floor = self
+            .opp_calibration
+            .big_migration_floor
+            .min(effective_max_uclamp);
+
+        let allow_uclamp = hw_cfg.allow_task_uclamp || hw_cfg.allow_cgroup_uclamp;
+        let mut applied_uclamp_min = if allow_uclamp {
+            if let Some(snapped) = pid_snapped_uclamp {
+                snapped
+            } else {
+                let raw_tier = (max_uclamp * self.uclamp_tier) / 4;
+                if raw_tier > 0 {
+                    ((raw_tier as f64) * taper).round().clamp(1.0, 1024.0) as u32
+                } else {
+                    0
+                }
+            }
+        } else {
+            0
+        };
+        let mut requested_uclamp_min = if allow_uclamp {
+            if let Some(raw) = pid_raw_uclamp {
+                // Report pre-taper desired target based on post-OPP-snap value so `app <= req` holds.
+                let desired = applied_uclamp_min.max(raw);
+                if taper < 0.99 && desired > 0 {
+                    (((desired as f64) / taper)
+                        .round()
+                        .clamp(desired as f64, max_uclamp.max(desired) as f64))
+                        as u32
+                } else {
+                    desired
+                }
+            } else {
+                ((max_uclamp * self.uclamp_tier) / 4).max(applied_uclamp_min)
+            }
+        } else {
+            0
+        };
+
+        let mut tier2_uclamp_cap: Option<u32> = None;
+        let mut tier3_uclamp_cap: Option<u32> = None;
+        let mut tdp_conservation_active = false;
+        let mut anti_bounce_hold_active = false;
+
+        // Cross-Domain SM7435 TDP routing
+        if allow_uclamp && gpu_tdp_conserve && applied_uclamp_min > 0 {
+            // Pure GPU stall: cap Tier 1 to submission-only migration floor, silence Tier 2/3, keep big_min_cpus=2
+            applied_uclamp_min = applied_uclamp_min.min(migration_floor);
+            requested_uclamp_min = requested_uclamp_min.min(migration_floor);
+            tier2_uclamp_cap = Some(0);
+            tier3_uclamp_cap = Some(0);
+            tdp_conservation_active = true;
+        } else if allow_uclamp && single_core_stall && applied_uclamp_min > 0 {
+            // Single-core stall: concentrate power on active A78 cores, keep Tier 3 workers on A55
+            tier3_uclamp_cap = Some(self.opp_calibration.big_migration_floor.saturating_sub(16));
+        }
+
+        // Anti-Bounce Placement Hold: maintain placement-only floor on Tier 1 threads after active boost decays
+        if allow_uclamp
+            && self.enable_anti_bounce_hold
+            && applied_uclamp_min == 0
+            && now_ms < self.anti_bounce_until_ms
+            && !eco_active
+            && !cap_locked
+        {
+            applied_uclamp_min = migration_floor;
+            requested_uclamp_min = migration_floor;
+            tier2_uclamp_cap = Some(0);
+            tier3_uclamp_cap = Some(0);
+            anti_bounce_hold_active = applied_uclamp_min > 0;
+        } else if now_ms >= self.anti_bounce_until_ms {
+            self.anti_bounce_until_ms = 0;
+        }
+
+        // Guarantee invariant: applied_uclamp_min <= requested_uclamp_min
+        requested_uclamp_min = requested_uclamp_min.max(applied_uclamp_min);
+
+        let opp_snapped_uclamp_min = applied_uclamp_min;
+        let cadence_big_cap = if cap_locked || effective_target <= 60 {
+            3.min(tuning.max_big_min_cpus)
+        } else {
+            tuning.max_big_min_cpus
+        };
+        let big_min_cpus = if hw_cfg.allow_core_ctl_min_cpus
+            && !eco_active
+            && !self.lite_mode
+            && !gpu_tdp_conserve
+            && !anti_bounce_hold_active
+        {
+            self.big_min_cpus.clamp(2, cadence_big_cap.max(2))
+        } else {
+            2
+        };
+
+        // Coupled GPU Floor Lifting: strictly gated on Autonomous + Standalone + discovered OPPs
+        // + ThermalStage::Nominal + healthy sensors + gpu_max_c < 70.0 + !lite_mode + !eco_active
+        let gpu_min_freq_hz = if hw_cfg.allow_gpu_min_freq
+            && self.coupled_gpu_eligible
+            && self.ownership_mode == OwnershipMode::Standalone
+            && self.kgsl_floor_available
+            && !self.discovered_gpu_opps_hz.is_empty()
+            && thermal.thermal_stage == ThermalStage::Nominal
+            && thermal.sensor_confidence == MetricConfidence::Measured
+            && thermal.gpu_max_c < 70.0
+            && !azenith.running
+            && self.gpu_opp_boost_steps > 0
+            && !eco_active
+            && !self.lite_mode
+            && !cap_locked
+        {
+            let idx = self
+                .gpu_opp_boost_steps
+                .min(self.discovered_gpu_opps_hz.len() - 1);
+            Some(self.discovered_gpu_opps_hz[idx].min(tuning.max_gpu_floor_hz))
+        } else {
+            None
+        };
+
+        let explanation = if applied_uclamp_min == 0 {
+            "Frame pacing is currently stable".to_string()
+        } else if tdp_conservation_active {
+            format!(
+                "GPU TDP Conservation: Tier 1 capped at {} for Adreno headroom",
+                applied_uclamp_min
+            )
+        } else if eco_active && taper < 0.99 {
+            format!(
+                "AZenith Eco & thermal taper ({:.0}%) limit Tier {} boost",
+                taper * 100.0,
+                self.uclamp_tier
+            )
+        } else if eco_active {
+            format!(
+                "AZenith Eco restricts performance (Tier {})",
+                self.uclamp_tier
+            )
+        } else if thermal.predictive_taper_active {
+            format!(
+                "Predictive thermal taper ({:.0}%) limits uclamp to {}",
+                taper * 100.0,
+                applied_uclamp_min
+            )
+        } else if taper < 0.99 {
+            format!(
+                "Thermal taper ({:.0}%) limits Tier {} boost",
+                taper * 100.0,
+                self.uclamp_tier
+            )
+        } else if anti_bounce_hold_active {
+            format!(
+                "Anti-bounce placement hold ({}) on Tier 1",
+                applied_uclamp_min
+            )
+        } else if self.control_mode == ControlLawMode::AdpfPid {
+            format!(
+                "ADPF PID uclamp {} (Tier {}, {:?})",
+                applied_uclamp_min, self.uclamp_tier, bottleneck
+            )
+        } else {
+            format!("Boosting Tier {} ({:?})", self.uclamp_tier, bottleneck)
+        };
+
+        ActuationPlan {
+            target_uclamp_min: applied_uclamp_min,
+            target_uclamp_max: 1024,
+            latency_sensitive: applied_uclamp_min > 0,
+            big_min_cpus,
+            gpu_min_freq_hz,
+            reason: reason.to_string(),
+            uclamp_tier: self.uclamp_tier,
+            requested_uclamp_min,
+            applied_uclamp_min,
+            thermal_taper_scale: taper,
+            effective_mode,
+            effective_profile: self.effective_profile,
+            per_game_override_active: self.per_game_override_active,
+            anti_bounce_hold_active,
+            explanation,
+            opp_snapped_uclamp_min,
+            predictive_taper_active: thermal.predictive_taper_active,
+            power_budget_heuristic_active: tdp_conservation_active,
+            tdp_conservation_active,
+            control_mode: self.control_mode,
+            tier2_uclamp_cap,
+            tier3_uclamp_cap,
+            ..Default::default()
+        }
+    }
+}
+
+fn big_floor_for_tier(tier: u32, max_big_min_cpus: u32) -> u32 {
+    let max_cap = max_big_min_cpus.clamp(2, 4);
+    match tier {
+        4.. => max_cap,
+        2 | 3 => 3.min(max_cap).max(2),
+        _ => 2,
+    }
+}
+
+pub const CONTROLLER_LOG_HEARTBEAT_MS: u64 = 60_000;
+
+/// Deduplicates controller state-retention INFO logs so long thermal holds
+/// (including alternating `thermal_limited_release` / `thermal_hysteresis_hold`)
+/// emit on entry and at most once per heartbeat interval while unchanged.
+#[derive(Debug, Clone, Default)]
+pub struct ControllerLogDeduplicator {
+    last_state: Option<ControllerState>,
+    last_reason: String,
+    last_logged_ms: u64,
+}
+
+impl ControllerLogDeduplicator {
+    pub fn reset(&mut self) {
+        self.last_state = None;
+        self.last_reason.clear();
+        self.last_logged_ms = 0;
+    }
+
+    pub fn should_log(&mut self, state: ControllerState, reason: &str, now_ms: u64) -> bool {
+        let same_state = self.last_state == Some(state);
+        let is_thermal_retention = same_state
+            && state == ControllerState::ThermalLimited
+            && matches!(
+                reason,
+                "thermal_limited_release" | "thermal_hysteresis_hold"
+            )
+            && matches!(
+                self.last_reason.as_str(),
+                "thermal_limited_release" | "thermal_hysteresis_hold"
+            );
+        let unchanged = same_state && (self.last_reason == reason || is_thermal_retention);
+        if unchanged && now_ms.saturating_sub(self.last_logged_ms) < CONTROLLER_LOG_HEARTBEAT_MS {
+            return false;
+        }
+        self.last_state = Some(state);
+        self.last_reason = reason.to_string();
+        self.last_logged_ms = now_ms;
+        true
+    }
+}

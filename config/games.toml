@@ -1,0 +1,14 @@
+# Per-Game Profiles for Garnet FAS
+# Verified package identifiers only.
+
+[[games]]
+package = "com.mobile.legends"
+display_name = "Mobile Legends: Bang Bang"
+enabled = true
+target_fps = 120
+profile = "gaming"
+monitoring_only = true
+renderer_hint = "skiavkthreaded"
+critical_threads = ["UnityMain", "UnityGfxDeviceW", "RenderThread", "Job.Worker"]
+last_benchmark_avg_fps = 0.0
+last_benchmark_1pct_low = 0.0

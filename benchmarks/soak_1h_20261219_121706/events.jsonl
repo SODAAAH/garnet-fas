@@ -1,0 +1,22 @@
+{"wall_iso": "2026-12-19T12:17:07+08:00", "elapsed_s": 0.0, "type": "start", "daemon_pid": 4603, "engine_version": "3.0.3"}
+{"wall_iso": "2026-12-19T12:25:49+08:00", "elapsed_s": 522.17, "type": "state_change", "changes": {"active_pid": {"from": 23155, "to": 23154}}}
+{"wall_iso": "2026-12-19T12:25:51+08:00", "elapsed_s": 524.16, "type": "state_change", "changes": {"active_pid": {"from": 23154, "to": 23155}}}
+{"wall_iso": "2026-12-19T12:28:18+08:00", "elapsed_s": 671.21, "type": "state_change", "changes": {"active_pid": {"from": 23155, "to": 18083}}}
+{"wall_iso": "2026-12-19T12:28:23+08:00", "elapsed_s": 676.21, "type": "state_change", "changes": {"observer_backend": {"from": "surfaceflinger_latency", "to": "surfaceflinger_timestats"}}}
+{"wall_iso": "2026-12-19T12:28:24+08:00", "elapsed_s": 677.21, "type": "state_change", "changes": {"observer_backend": {"from": "surfaceflinger_timestats", "to": "surfaceflinger_latency"}}}
+{"wall_iso": "2026-12-19T12:28:45+08:00", "elapsed_s": 698.22, "type": "state_change", "changes": {"active_pid": {"from": 18083, "to": 23155}}}
+{"wall_iso": "2026-12-19T12:48:05+08:00", "elapsed_s": 1858.59, "type": "state_change", "changes": {"active_pid": {"from": 23155, "to": 23154}, "controller_state": {"from": "thermal_limited", "to": "observing"}, "bottleneck": {"from": "thermal_limited", "to": "stable"}, "screen_state": {"from": "on", "to": "off"}}}
+{"wall_iso": "2026-12-19T12:48:06+08:00", "elapsed_s": 1859.59, "type": "state_change", "changes": {"controller_state": {"from": "observing", "to": "stable"}, "screen_state": {"from": "off", "to": "on"}}}
+{"wall_iso": "2026-12-19T12:48:08+08:00", "elapsed_s": 1861.59, "type": "state_change", "changes": {"controller_state": {"from": "stable", "to": "observing"}}}
+{"wall_iso": "2026-12-19T12:48:09+08:00", "elapsed_s": 1862.59, "type": "state_change", "changes": {"observer_backend": {"from": "surfaceflinger_latency", "to": "surfaceflinger_timestats"}}}
+{"wall_iso": "2026-12-19T12:48:10+08:00", "elapsed_s": 1863.59, "type": "state_change", "changes": {"active_pid": {"from": 23154, "to": 23155}}}
+{"wall_iso": "2026-12-19T12:48:12+08:00", "elapsed_s": 1865.59, "type": "state_change", "changes": {"controller_state": {"from": "observing", "to": "cpu_request"}, "bottleneck": {"from": "stable", "to": "cpu_bound"}, "observer_backend": {"from": "surfaceflinger_timestats", "to": "surfaceflinger_latency"}}}
+{"wall_iso": "2026-12-19T12:48:20+08:00", "elapsed_s": 1873.59, "type": "state_change", "changes": {"controller_state": {"from": "cpu_request", "to": "balanced_request"}, "bottleneck": {"from": "cpu_bound", "to": "combined_cpu_gpu"}}}
+{"wall_iso": "2026-12-19T12:48:22+08:00", "elapsed_s": 1875.59, "type": "state_change", "changes": {"controller_state": {"from": "balanced_request", "to": "cpu_request"}, "bottleneck": {"from": "combined_cpu_gpu", "to": "cpu_bound"}}}
+{"wall_iso": "2026-12-19T12:48:24+08:00", "elapsed_s": 1877.59, "type": "state_change", "changes": {"controller_state": {"from": "cpu_request", "to": "recovery"}, "bottleneck": {"from": "cpu_bound", "to": "stable"}}}
+{"wall_iso": "2026-12-19T12:48:27+08:00", "elapsed_s": 1880.6, "type": "state_change", "changes": {"controller_state": {"from": "recovery", "to": "balanced_request"}, "bottleneck": {"from": "stable", "to": "combined_cpu_gpu"}}}
+{"wall_iso": "2026-12-19T12:48:28+08:00", "elapsed_s": 1881.6, "type": "state_change", "changes": {"controller_state": {"from": "balanced_request", "to": "recovery"}, "bottleneck": {"from": "combined_cpu_gpu", "to": "stable"}}}
+{"wall_iso": "2026-12-19T12:48:29+08:00", "elapsed_s": 1882.6, "type": "state_change", "changes": {"controller_state": {"from": "recovery", "to": "balanced_request"}, "bottleneck": {"from": "stable", "to": "combined_cpu_gpu"}}}
+{"wall_iso": "2026-12-19T12:48:32+08:00", "elapsed_s": 1885.6, "type": "state_change", "changes": {"controller_state": {"from": "balanced_request", "to": "gpu_request"}, "bottleneck": {"from": "combined_cpu_gpu", "to": "gpu_bound"}}}
+{"wall_iso": "2026-12-19T12:48:34+08:00", "elapsed_s": 1887.6, "type": "state_change", "changes": {"controller_state": {"from": "gpu_request", "to": "balanced_request"}, "bottleneck": {"from": "gpu_bound", "to": "combined_cpu_gpu"}}}
+{"wall_iso": "2026-12-19T12:48:36+08:00", "elapsed_s": 1889.6, "type": "state_change", "changes": {"controller_state": {"from": "balanced_request", "to": "thermal_limited"}, "bottleneck": {"from": "combined_cpu_gpu", "to": "thermal_limited"}}}

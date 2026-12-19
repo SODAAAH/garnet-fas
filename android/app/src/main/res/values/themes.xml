@@ -1,0 +1,7 @@
+<resources>
+    <style name="Theme.GarnetFASManager" parent="android:Theme.Material.NoActionBar">
+        <item name="android:statusBarColor">#0C0E12</item>
+        <item name="android:navigationBarColor">#0C0E12</item>
+        <item name="android:windowBackground">#0C0E12</item>
+    </style>
+</resources>

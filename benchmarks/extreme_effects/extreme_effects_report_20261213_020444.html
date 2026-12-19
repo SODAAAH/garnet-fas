@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<title>Garnet FAS Benchmark Report</title>
+<style>
+  body { font-family: Segoe UI, sans-serif; background:#0B0D11; color:#ECEFF4; margin:24px; }
+  h1,h2,h3 { color:#ECEFF4; }
+  table { width:100%; border-collapse:collapse; margin:16px 0; font-size:13px; }
+  th,td { border:1px solid #242936; padding:8px 10px; text-align:left; }
+  th { background:#13161D; color:#9BA5B5; }
+  .card { background:#13161D; border:1px solid #242936; padding:14px; margin:12px 0; border-radius:8px; }
+  .verdict { color:#E03E4E; }
+</style>
+</head>
+<body>
+  <h1>Garnet FAS Performance Lab &mdash; Benchmark Report</h1>
+  <p>Target: POCO X6 5G (garnet) | Game: Mobile Legends: Bang Bang</p>
+  <p style='color:#9BA5B5; font-size:12px;'>Statistical methodology: each independent gameplay run is treated as one experimental unit (mean +/- SD and Welch t across runs, not correlated within-run frames).</p>
+  <h2>Condition Summary</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>Condition</th><th>Runs (Windows)</th><th>Avg FPS</th><th>1% Low</th><th>0.1% Low</th>
+        <th>P95</th><th>P99</th><th>Missed %</th><th>CPU Avg/Max</th><th>Battery Current</th><th>Daemon CPU / RSS</th>
+      </tr>
+    </thead>
+    <tbody>
+        <tr>
+          <td>A_AZENITH_BALANCED</td>
+          <td>2 (97)</td>
+          <td>52.43 (+/-0.99)</td>
+          <td>39.00 (+/-1.17)</td>
+          <td>39.00</td>
+          <td>25.26 ms</td>
+          <td>25.45 (+/-0.52) ms</td>
+          <td>99.96%</td>
+          <td>70.8 / 75.7 C</td>
+          <td>1461 mA</td>
+          <td>0.00% / 0 KB (Adapt 0% | GPU 99% @ 940MHz)</td>
+        </tr>
+        <tr>
+          <td>B_BALANCED_MONITORING</td>
+          <td>2 (369)</td>
+          <td>52.50 (+/-0.91)</td>
+          <td>38.78 (+/-0.63)</td>
+          <td>38.43</td>
+          <td>25.08 ms</td>
+          <td>25.28 (+/-0.26) ms</td>
+          <td>100.00%</td>
+          <td>68.1 / 75.4 C</td>
+          <td>1396 mA</td>
+          <td>1.30% / 4384 KB (Adapt 0% | GPU 99% @ 940MHz)</td>
+        </tr>
+        <tr>
+          <td>C_ADAPTIVE_GAMING</td>
+          <td>2 (370)</td>
+          <td>52.82 (+/-0.41)</td>
+          <td>39.03 (+/-0.03)</td>
+          <td>38.74</td>
+          <td>25.08 ms</td>
+          <td>25.10 (+/-0.00) ms</td>
+          <td>99.99%</td>
+          <td>67.5 / 74.3 C</td>
+          <td>1347 mA</td>
+          <td>1.29% / 4314 KB (Adapt 0% | GPU 99% @ 940MHz)</td>
+        </tr>
+        <tr>
+          <td>D_ADAPTIVE_COMPETITIVE</td>
+          <td>2 (366)</td>
+          <td>52.60 (+/-0.71)</td>
+          <td>38.93 (+/-0.10)</td>
+          <td>38.61</td>
+          <td>25.08 ms</td>
+          <td>25.14 (+/-0.07) ms</td>
+          <td>99.99%</td>
+          <td>68.0 / 71.6 C</td>
+          <td>1385 mA</td>
+          <td>1.28% / 4380 KB (Adapt 0% | GPU 99% @ 940MHz)</td>
+        </tr></tbody>
+  </table>
+  <h2>Per-Run Breakdown &amp; Thermal Progression</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>Run ID</th><th>Condition</th><th>Avg / 1% Low FPS</th><th>P95 / P99 (Missed %)</th>
+        <th>CPU A55 / A78</th><th>GPU Util @ Freq</th><th>Start &rarr; End Temps</th>
+        <th>Controller &amp; Actuation</th><th>Bottleneck Split</th>
+      </tr>
+    </thead>
+    <tbody>
+        <tr>
+          <td>extreme_A_AZENITH_BALANCED_r1_1797099092363</td>
+          <td>A_AZENITH_BALANCED</td>
+          <td>51.73 / 38.18</td>
+          <td>25.44 / 25.82 ms (99.96%)</td>
+          <td>31% / 76% (cap 1498MHz)</td>
+          <td>98% @ 940MHz</td>
+          <td>CPU 71.3->73.3C | Skin 45.6->46.1C | Batt 40.7->41.0C</td>
+          <td>Adapt 0.0% (Uclamp>0: 0.0%, CoreCtl: 0.0%)</td>
+          <td>CPU:0% GPU:0% Comb:0% Therm:100%</td>
+        </tr>
+        <tr>
+          <td>extreme_A_AZENITH_BALANCED_r2_1797099706001</td>
+          <td>A_AZENITH_BALANCED</td>
+          <td>53.12 / 39.83</td>
+          <td>25.08 / 25.08 ms (99.97%)</td>
+          <td>31% / 34% (cap 2145MHz)</td>
+          <td>99% @ 940MHz</td>
+          <td>CPU 72.6->67.2C | Skin 45.0->45.4C | Batt 40.5->40.5C</td>
+          <td>Adapt 0.0% (Uclamp>0: 0.0%, CoreCtl: 0.0%)</td>
+          <td>CPU:0% GPU:2% Comb:0% Therm:98%</td>
+        </tr>
+        <tr>
+          <td>extreme_B_BALANCED_MONITORING_r1_1797098687048</td>
+          <td>B_BALANCED_MONITORING</td>
+          <td>51.86 / 38.33</td>
+          <td>25.08 / 25.46 ms (100.00%)</td>
+          <td>13% / 75% (cap 1498MHz)</td>
+          <td>99% @ 940MHz</td>
+          <td>CPU 69.9->69.9C | Skin 45.1->45.7C | Batt 40.0->40.7C</td>
+          <td>Adapt 0.0% (Uclamp>0: 0.0%, CoreCtl: 0.0%)</td>
+          <td>CPU:0% GPU:0% Comb:0% Therm:100%</td>
+        </tr>
+        <tr>
+          <td>extreme_B_BALANCED_MONITORING_r2_1797100116649</td>
+          <td>B_BALANCED_MONITORING</td>
+          <td>53.15 / 39.22</td>
+          <td>25.08 / 25.09 ms (100.00%)</td>
+          <td>9% / 34% (cap 2400MHz)</td>
+          <td>99% @ 940MHz</td>
+          <td>CPU 65.2->66.2C | Skin 44.9->44.9C | Batt 40.4->40.3C</td>
+          <td>Adapt 0.0% (Uclamp>0: 0.0%, CoreCtl: 0.0%)</td>
+          <td>CPU:0% GPU:0% Comb:0% Therm:100%</td>
+        </tr>
+        <tr>
+          <td>extreme_C_ADAPTIVE_GAMING_r1_1797099300125</td>
+          <td>C_ADAPTIVE_GAMING</td>
+          <td>52.54 / 39.01</td>
+          <td>25.08 / 25.10 ms (100.00%)</td>
+          <td>20% / 53% (cap 1390MHz)</td>
+          <td>99% @ 940MHz</td>
+          <td>CPU 70.3->65.5C | Skin 46.3->45.7C | Batt 41.1->41.2C</td>
+          <td>Adapt 0.0% (Uclamp>0: 0.0%, CoreCtl: 0.0%)</td>
+          <td>CPU:0% GPU:0% Comb:0% Therm:100%</td>
+        </tr>
+        <tr>
+          <td>extreme_C_ADAPTIVE_GAMING_r2_1797099502827</td>
+          <td>C_ADAPTIVE_GAMING</td>
+          <td>53.11 / 39.06</td>
+          <td>25.08 / 25.10 ms (99.99%)</td>
+          <td>14% / 35% (cap 2176MHz)</td>
+          <td>99% @ 940MHz</td>
+          <td>CPU 65.5->66.2C | Skin 45.5->45.1C | Batt 40.9->40.6C</td>
+          <td>Adapt 0.0% (Uclamp>0: 0.0%, CoreCtl: 0.0%)</td>
+          <td>CPU:0% GPU:1% Comb:0% Therm:100%</td>
+        </tr>
+        <tr>
+          <td>extreme_D_ADAPTIVE_COMPETITIVE_r1_1797098889733</td>
+          <td>D_ADAPTIVE_COMPETITIVE</td>
+          <td>52.09 / 38.86</td>
+          <td>25.08 / 25.19 ms (100.00%)</td>
+          <td>11% / 74% (cap 1498MHz)</td>
+          <td>99% @ 940MHz</td>
+          <td>CPU 69.6->69.9C | Skin 45.6->45.6C | Batt 40.7->40.6C</td>
+          <td>Adapt 0.0% (Uclamp>0: 0.0%, CoreCtl: 0.0%)</td>
+          <td>CPU:0% GPU:0% Comb:0% Therm:100%</td>
+        </tr>
+        <tr>
+          <td>extreme_D_ADAPTIVE_COMPETITIVE_r2_1797099914050</td>
+          <td>D_ADAPTIVE_COMPETITIVE</td>
+          <td>53.10 / 38.99</td>
+          <td>25.08 / 25.10 ms (99.99%)</td>
+          <td>9% / 35% (cap 2306MHz)</td>
+          <td>99% @ 940MHz</td>
+          <td>CPU 65.5->68.9C | Skin 45.2->45.0C | Batt 40.6->40.5C</td>
+          <td>Adapt 0.0% (Uclamp>0: 0.0%, CoreCtl: 0.0%)</td>
+          <td>CPU:0% GPU:0% Comb:0% Therm:100%</td>
+        </tr></tbody>
+  </table>
+  <h2>Statistical Comparisons &amp; Verdicts</h2>
+  
+        <div class='card'>
+          <h3>B_BALANCED_MONITORING vs A_AZENITH_BALANCED &mdash; <span class='verdict'>NO MEANINGFUL CHANGE</span></h3>
+          <ul><li style='color:#E59A2E'>Preliminary stress test notice: N=2 independent runs per condition are suitable for a 30-minute stress test, not a definitive statistical conclusion.</li><li>Daemon overhead remained low (1.30% CPU, 4384 KB RSS).</li></ul>
+        </div>
+        <div class='card'>
+          <h3>C_ADAPTIVE_GAMING vs A_AZENITH_BALANCED &mdash; <span class='verdict'>NO MEANINGFUL CHANGE</span></h3>
+          <ul><li style='color:#E59A2E'>Preliminary stress test notice: N=2 independent runs per condition are suitable for a 30-minute stress test, not a definitive statistical conclusion.</li><li>Daemon overhead remained low (1.29% CPU, 4314 KB RSS).</li><li>Adaptive controller never engaged (0.0% activation): the stress test did not sufficiently challenge the controller.</li></ul>
+        </div>
+        <div class='card'>
+          <h3>D_ADAPTIVE_COMPETITIVE vs A_AZENITH_BALANCED &mdash; <span class='verdict'>NO MEANINGFUL CHANGE</span></h3>
+          <ul><li style='color:#E59A2E'>Preliminary stress test notice: N=2 independent runs per condition are suitable for a 30-minute stress test, not a definitive statistical conclusion.</li><li>Daemon overhead remained low (1.28% CPU, 4380 KB RSS).</li><li>Adaptive controller never engaged (0.0% activation): the stress test did not sufficiently challenge the controller.</li></ul>
+        </div>
+        <div class='card'>
+          <h3>D_ADAPTIVE_COMPETITIVE vs C_ADAPTIVE_GAMING &mdash; <span class='verdict'>NO MEANINGFUL CHANGE</span></h3>
+          <ul><li style='color:#E59A2E'>Preliminary stress test notice: N=2 independent runs per condition are suitable for a 30-minute stress test, not a definitive statistical conclusion.</li><li>Daemon overhead remained low (1.28% CPU, 4380 KB RSS).</li><li>Adaptive controller never engaged (0.0% activation): the stress test did not sufficiently challenge the controller.</li></ul>
+        </div>
+  <h2>Perfetto Trace References</h2>
+  <ul><li><code>EXTREME EFFECTS STRESS TEST (30-min cap, counterbalanced 2x150s): Two independent runs per condition are suitable for a 30-minute preliminary stress test, not a definitive statistical conclusion.</code></li></ul>
+</body>
+</html>
