@@ -3,6 +3,13 @@ package com.garnet.fas.manager.viewmodel
 import android.app.Application
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.drawable.BitmapDrawable
+import android.graphics.drawable.Drawable
+import androidx.compose.runtime.Immutable
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.garnet.fas.manager.data.ActivationTier
@@ -14,12 +21,14 @@ import com.garnet.fas.manager.data.FasProfile
 import com.garnet.fas.manager.data.GameProfileEntry
 import com.garnet.fas.manager.data.HardwareCapabilitiesReport
 import com.garnet.fas.manager.data.IpcClient
+import com.garnet.fas.manager.data.IpcFasRepository
 import com.garnet.fas.manager.data.MacroConfig
 import com.garnet.fas.manager.data.OperatingMode
 import com.garnet.fas.manager.data.ProfileTuning
 import com.garnet.fas.manager.data.SessionScorecard
 import com.garnet.fas.manager.data.SessionSummary
 import com.garnet.fas.manager.data.SystemProfileMode
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -34,48 +43,516 @@ import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
+@Immutable
 data class InstalledGameCandidate(
     val packageName: String,
     val label: String
 )
 
+@Immutable
 data class FasUiState(
-    val connection: ConnectionState = ConnectionState.Disconnected,
-    val snapshot: DaemonSnapshot? = null,
-    val config: FasConfig? = null,
-    val games: List<GameProfileEntry> = emptyList(),
+    val liveTelemetry: LiveTelemetryState = LiveTelemetryState(),
+    val persistedConfig: PersistedConfigState = PersistedConfigState(),
+    val editDraft: EditDraftState = EditDraftState(),
+    val mutation: MutationState = MutationState(),
     val installedCandidates: List<InstalledGameCandidate> = emptyList(),
+    val appIcons: Map<String, ImageBitmap> = emptyMap(),
+    val appLabels: Map<String, String> = emptyMap(),
     val logs: List<String> = emptyList(),
     val sessions: List<SessionSummary> = emptyList(),
     val scorecards: List<SessionScorecard> = emptyList(),
     val hardwareReport: HardwareCapabilitiesReport? = null,
     val statusBanner: String? = null,
     val errorBanner: String? = null,
-    val isBusy: Boolean = false,
     val exportedReportPath: String? = null
-)
+) {
+    val connection: ConnectionState get() = liveTelemetry.connection
+    val snapshot: DaemonSnapshot? get() = liveTelemetry.snapshot
+    val config: FasConfig? get() = persistedConfig.config
+    val games: List<GameProfileEntry> get() = persistedConfig.games
+    val isBusy: Boolean get() = mutation.isPending
+
+    fun effectiveTuneDraft(): TuneDraftState {
+        editDraft.tuneDraft?.let { return it }
+        val cfg = persistedConfig.config
+        val snap = liveTelemetry.snapshot
+        return TuneStateMapper.buildPersistedTuneDraft(
+            operatingMode = cfg?.general?.operating_mode ?: snap?.operating_mode ?: OperatingMode.MONITORING_ONLY,
+            activationTier = cfg?.general?.activation_tier ?: snap?.activation_tier ?: ActivationTier.MONITOR_ONLY,
+            systemProfileMode = cfg?.general?.system_profile_mode ?: snap?.system_profile_mode ?: SystemProfileMode.AUTO,
+            fasProfile = cfg?.general?.profile ?: snap?.profile ?: FasProfile.GAMING,
+            customTuning = cfg?.profiles?.custom ?: ProfileTuning()
+        )
+    }
+}
+
+class FasStateController(
+    private val repository: FasRepository,
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+) {
+    private val _uiState = MutableStateFlow(FasUiState())
+    val uiState: StateFlow<FasUiState> = _uiState.asStateFlow()
+
+    private val mutationEpoch = AtomicLong(0L)
+    private val activeMutations = AtomicInteger(0)
+    private val thermalDebouncer = ThermalStageDebouncer()
+
+    suspend fun refreshSnapshotOnce(fetchSecondaryIfMissing: Boolean = true): Boolean {
+        val reqEpoch = mutationEpoch.get()
+        var needsSecondary = false
+        val snapRes = repository.getSnapshot()
+        snapRes.fold(
+            onSuccess = { snap ->
+                val isStale = mutationEpoch.get() != reqEpoch || activeMutations.get() > 0
+                val now = clockMs()
+                val displayedThermal = thermalDebouncer.update(snap.thermal.thermal_stage, now)
+                _uiState.update { cur ->
+                    needsSecondary = cur.persistedConfig.config == null || cur.hardwareReport == null
+                    val nextLive = cur.liveTelemetry.copy(
+                        connection = ConnectionState.Connected(snap.protocol_version),
+                        snapshot = if (isStale) cur.liveTelemetry.snapshot else snap,
+                        lastReceivedMs = now,
+                        displayedThermalStage = if (isStale) cur.liveTelemetry.displayedThermalStage else displayedThermal
+                    )
+                    // Never overwrite a dirty editDraft on telemetry refresh!
+                    cur.copy(
+                        liveTelemetry = nextLive,
+                        errorBanner = if (cur.liveTelemetry.connection is ConnectionState.Error) null else cur.errorBanner
+                    )
+                }
+            },
+            onFailure = { err ->
+                _uiState.update { cur ->
+                    cur.copy(
+                        liveTelemetry = cur.liveTelemetry.copy(
+                            connection = ConnectionState.Error(err.message ?: "Daemon unreachable")
+                        )
+                    )
+                }
+            }
+        )
+        return fetchSecondaryIfMissing && needsSecondary && activeMutations.get() == 0
+    }
+
+    suspend fun refreshSecondaryData() {
+        val reqEpoch = mutationEpoch.get()
+        val cfg = repository.getConfig().getOrNull()
+        val gms = repository.getGames().getOrNull()
+        val lgs = repository.getLogs(150).getOrNull()
+        val ses = repository.getSessions(25).getOrNull()
+        val cards = repository.getSessionScorecards().getOrNull()
+        val hw = repository.getHardwareReport().getOrNull()
+        val isStale = mutationEpoch.get() != reqEpoch || activeMutations.get() > 0
+        _uiState.update { cur ->
+            val nextPersisted = if (isStale) {
+                cur.persistedConfig
+            } else {
+                cur.persistedConfig.copy(
+                    config = cfg ?: cur.persistedConfig.config,
+                    games = gms ?: cur.persistedConfig.games,
+                    localConfirmedVersion = if (cfg != null || gms != null) {
+                        cur.persistedConfig.localConfirmedVersion + 1L
+                    } else {
+                        cur.persistedConfig.localConfirmedVersion
+                    }
+                )
+            }
+            cur.copy(
+                persistedConfig = nextPersisted,
+                logs = lgs ?: cur.logs,
+                sessions = ses ?: cur.sessions,
+                scorecards = cards ?: cur.scorecards,
+                hardwareReport = hw ?: cur.hardwareReport
+            )
+        }
+    }
+
+    fun updateTuneDraftCustom(tuning: ProfileTuning) {
+        _uiState.update { cur ->
+            val base = cur.effectiveTuneDraft().copy(customTuning = tuning)
+            val persisted = cur.persistedConfig.config?.general
+            val persistedCustom = cur.persistedConfig.config?.profiles?.custom ?: ProfileTuning()
+            val dirty = if (persisted != null) {
+                TuneStateMapper.evaluateTuneDirty(
+                    draft = base,
+                    persistedOperatingMode = persisted.operating_mode,
+                    persistedTier = persisted.activation_tier,
+                    persistedSystemMode = persisted.system_profile_mode,
+                    persistedFasProfile = persisted.profile,
+                    persistedCustom = persistedCustom
+                )
+            } else true
+            cur.copy(editDraft = cur.editDraft.copy(tuneDraft = base.copy(isDirty = dirty)))
+        }
+    }
+
+    fun resetTuneDraft() {
+        _uiState.update { cur ->
+            cur.copy(
+                editDraft = cur.editDraft.copy(tuneDraft = null),
+                mutation = cur.mutation.copy(lastResult = MutationResult.Idle),
+                statusBanner = null,
+                errorBanner = null
+            )
+        }
+    }
+
+    suspend fun selectBoostMode(choice: BoostModeChoice) {
+        val cur = _uiState.value
+        val persistedTier = cur.persistedConfig.config?.general?.activation_tier
+            ?: cur.liveTelemetry.snapshot?.activation_tier
+            ?: ActivationTier.MONITOR_ONLY
+        val commands = TuneStateMapper.planBoostModeCommands(choice, persistedTier)
+        executeSequentialCommands(
+            label = "Boost Mode: ${choice.label}",
+            commands = commands,
+            successMsg = "Boost mode set to ${choice.label}"
+        )
+    }
+
+    suspend fun selectPerformanceProfile(choice: PerformanceProfileChoice) {
+        val cur = _uiState.value
+        val persistedTier = cur.persistedConfig.config?.general?.activation_tier
+            ?: cur.liveTelemetry.snapshot?.activation_tier
+            ?: ActivationTier.MONITOR_ONLY
+        val persistedMode = cur.persistedConfig.config?.general?.operating_mode
+            ?: cur.liveTelemetry.snapshot?.operating_mode
+            ?: OperatingMode.MONITORING_ONLY
+        val commands = TuneStateMapper.planProfileCommands(choice, persistedTier, persistedMode)
+        executeSequentialCommands(
+            label = "Profile: ${choice.label}",
+            commands = commands,
+            successMsg = "Performance profile set to ${choice.label}"
+        )
+    }
+
+    suspend fun setOperatingMode(mode: OperatingMode) {
+        executeSingleCommand("Mode updated") { repository.setOperatingMode(mode) }
+    }
+
+    suspend fun setProfile(profile: FasProfile) {
+        executeSingleCommand("Profile switched") { repository.setProfile(profile) }
+    }
+
+    suspend fun updateProfileTuning(profile: FasProfile, tuning: ProfileTuning) {
+        val ok = executeSingleCommand("Saved $profile tuning") {
+            repository.updateProfileTuning(profile, tuning)
+        }
+        if (ok) {
+            _uiState.update { it.copy(editDraft = it.editDraft.copy(tuneDraft = null)) }
+        }
+    }
+
+    suspend fun setControlMode(mode: ControlLawMode) {
+        val label = if (mode == ControlLawMode.ADPF_PID) "Smart Boost (PID)" else "Simple Steps"
+        executeSingleCommand("Boost style set to $label") { repository.setControlMode(mode) }
+    }
+
+    suspend fun setEbpfEnabled(enabled: Boolean) {
+        val msg = if (enabled) "Fast frame sensor turned on" else "Using standard FPS reader"
+        executeSingleCommand(msg) { repository.setEbpfEnabled(enabled) }
+    }
+
+    suspend fun setActivationTier(tier: ActivationTier) {
+        val label = when (tier) {
+            ActivationTier.MONITOR_ONLY -> "Monitor Only"
+            ActivationTier.CONTROLLED -> "Manual (Fixed)"
+            ActivationTier.AUTONOMOUS -> "Autonomous"
+        }
+        executeSingleCommand("Control tier set to $label") { repository.setActivationTier(tier) }
+    }
+
+    suspend fun setSystemProfileMode(mode: SystemProfileMode) {
+        val label = mode.name.lowercase().replaceFirstChar { it.uppercase() }
+        executeSingleCommand("Power profile set to $label") { repository.setSystemProfileMode(mode) }
+    }
+
+    suspend fun setDisableAllTweaks(disabled: Boolean) {
+        val msg = if (disabled) "All tweaks paused and defaults restored" else "Pause turned off"
+        executeSingleCommand(msg) { repository.setDisableAllTweaks(disabled) }
+    }
+
+    suspend fun setMacroConfig(macroOrch: MacroConfig) {
+        executeSingleCommand("Advanced options saved") { repository.setMacroConfig(macroOrch) }
+    }
+
+    fun openGameDraft(entry: GameProfileEntry) {
+        _uiState.update { cur ->
+            cur.copy(editDraft = cur.editDraft.copy(gameDraft = GameDraftState(original = entry, draft = entry)))
+        }
+    }
+
+    fun updateGameDraft(entry: GameProfileEntry) {
+        _uiState.update { cur ->
+            val current = cur.editDraft.gameDraft ?: GameDraftState(original = entry, draft = entry)
+            cur.copy(editDraft = cur.editDraft.copy(gameDraft = current.copy(draft = entry)))
+        }
+    }
+
+    fun clearGameDraft() {
+        _uiState.update { cur ->
+            cur.copy(editDraft = cur.editDraft.copy(gameDraft = null))
+        }
+    }
+
+    suspend fun upsertGameProfile(entry: GameProfileEntry): Boolean {
+        val ok = executeSingleCommand("Saved settings for ${entry.display_name}") {
+            repository.upsertGame(entry)
+        }
+        if (ok) {
+            _uiState.update { cur ->
+                val clearDraft = cur.editDraft.gameDraft?.draft?.pkg == entry.pkg
+                cur.copy(editDraft = if (clearDraft) cur.editDraft.copy(gameDraft = null) else cur.editDraft)
+            }
+        }
+        return ok
+    }
+
+    suspend fun safeDisableDaemon(): Boolean =
+        executeSingleCommand("Garnet FAS turned off and defaults restored") {
+            repository.safeDisable()
+        }
+
+    suspend fun exportDiagnostics(externalFilesDir: File?) {
+        _uiState.update {
+            it.copy(
+                mutation = it.mutation.copy(inFlightCount = it.mutation.inFlightCount + 1, lastResult = MutationResult.Pending("Exporting report")),
+                errorBanner = null,
+                statusBanner = null
+            )
+        }
+        repository.exportDiagnosticReport().fold(
+            onSuccess = { (daemonPath, jsonPayload) ->
+                val localPath = withContext(ioDispatcher) {
+                    val dir = externalFilesDir ?: return@withContext null
+                    try {
+                        val file = File(dir, "garnet_fas_diagnostic_${clockMs()}.json")
+                        file.writeText(jsonPayload)
+                        file.absolutePath
+                    } catch (_: Exception) {
+                        null
+                    }
+                }
+                val msg = if (localPath != null) {
+                    "Exported to $daemonPath (copy: $localPath)"
+                } else {
+                    "Exported to $daemonPath"
+                }
+                _uiState.update {
+                    it.copy(
+                        exportedReportPath = localPath ?: daemonPath,
+                        statusBanner = msg,
+                        mutation = it.mutation.copy(
+                            inFlightCount = (it.mutation.inFlightCount - 1).coerceAtLeast(0),
+                            lastResult = MutationResult.Succeeded(msg)
+                        )
+                    )
+                }
+            },
+            onFailure = { err ->
+                val msg = err.message ?: "Export failed"
+                _uiState.update {
+                    it.copy(
+                        errorBanner = msg,
+                        mutation = it.mutation.copy(
+                            inFlightCount = (it.mutation.inFlightCount - 1).coerceAtLeast(0),
+                            lastResult = MutationResult.Failed(msg)
+                        )
+                    )
+                }
+            }
+        )
+    }
+
+    fun clearBanners() {
+        _uiState.update { it.copy(statusBanner = null, errorBanner = null) }
+    }
+
+    fun setInstalledMetadata(
+        candidates: List<InstalledGameCandidate>,
+        labels: Map<String, String>,
+        icons: Map<String, ImageBitmap>
+    ) {
+        _uiState.update { cur ->
+            cur.copy(
+                installedCandidates = candidates,
+                appLabels = cur.appLabels + labels,
+                appIcons = cur.appIcons + icons
+            )
+        }
+    }
+
+    /**
+     * Executes sequential IPC commands honestly without claiming atomicity.
+     * Tracks every step, surfaces partial failures, and refreshes persisted config afterward.
+     */
+    private suspend fun executeSequentialCommands(
+        label: String,
+        commands: List<MutationCommand>,
+        successMsg: String
+    ): Boolean {
+        if (commands.isEmpty()) return true
+        val myEpoch = mutationEpoch.incrementAndGet()
+        activeMutations.incrementAndGet()
+        _uiState.update {
+            it.copy(
+                mutation = it.mutation.copy(
+                    activeEpoch = myEpoch,
+                    inFlightCount = activeMutations.get(),
+                    lastResult = MutationResult.Pending(label)
+                ),
+                errorBanner = null,
+                statusBanner = null
+            )
+        }
+
+        val applied = mutableListOf<String>()
+        val failed = mutableListOf<String>()
+        var lastError: String? = null
+
+        for (cmd in commands) {
+            val (stepName, res) = when (cmd) {
+                is MutationCommand.SetActivationTier ->
+                    "tier=${cmd.tier.name.lowercase()}" to repository.setActivationTier(cmd.tier)
+                is MutationCommand.SetOperatingMode ->
+                    "mode=${cmd.mode.name.lowercase()}" to repository.setOperatingMode(cmd.mode)
+                is MutationCommand.SetSystemProfileMode ->
+                    "system_profile=${cmd.mode.name.lowercase()}" to repository.setSystemProfileMode(cmd.mode)
+                is MutationCommand.SetProfile ->
+                    "profile=${cmd.profile.name.lowercase()}" to repository.setProfile(cmd.profile)
+            }
+            res.fold(
+                onSuccess = { applied.add(stepName) },
+                onFailure = { err ->
+                    failed.add(stepName)
+                    lastError = err.message ?: "Command rejected"
+                }
+            )
+            if (res.isFailure) break
+        }
+
+        val remaining = activeMutations.decrementAndGet()
+        val isLatest = mutationEpoch.get() == myEpoch
+        if (isLatest) {
+            val resultState = when {
+                failed.isEmpty() -> MutationResult.Succeeded(successMsg)
+                applied.isNotEmpty() -> MutationResult.PartialFailure(
+                    appliedSteps = applied.toList(),
+                    failedSteps = failed.toList(),
+                    message = "Applied ${applied.joinToString(", ")}; failed ${failed.joinToString(", ")}: $lastError"
+                )
+                else -> MutationResult.Failed(lastError ?: "Command rejected")
+            }
+            _uiState.update {
+                it.copy(
+                    mutation = it.mutation.copy(
+                        inFlightCount = remaining,
+                        lastResult = resultState
+                    ),
+                    statusBanner = if (failed.isEmpty()) successMsg else null,
+                    errorBanner = when (resultState) {
+                        is MutationResult.PartialFailure -> resultState.message
+                        is MutationResult.Failed -> resultState.message
+                        else -> null
+                    }
+                )
+            }
+        } else {
+            _uiState.update {
+                it.copy(mutation = it.mutation.copy(inFlightCount = remaining))
+            }
+        }
+
+        if (remaining == 0) {
+            refreshSnapshotOnce(fetchSecondaryIfMissing = false)
+            refreshSecondaryData()
+        }
+        return failed.isEmpty()
+    }
+
+    private suspend fun executeSingleCommand(
+        successMsg: String,
+        block: suspend () -> Result<String>
+    ): Boolean {
+        val myEpoch = mutationEpoch.incrementAndGet()
+        activeMutations.incrementAndGet()
+        _uiState.update {
+            it.copy(
+                mutation = it.mutation.copy(
+                    activeEpoch = myEpoch,
+                    inFlightCount = activeMutations.get(),
+                    lastResult = MutationResult.Pending(successMsg)
+                ),
+                errorBanner = null,
+                statusBanner = null
+            )
+        }
+        val res = block()
+        val remaining = activeMutations.decrementAndGet()
+        val isLatest = mutationEpoch.get() == myEpoch
+        res.fold(
+            onSuccess = {
+                _uiState.update {
+                    it.copy(
+                        mutation = it.mutation.copy(
+                            inFlightCount = remaining,
+                            lastResult = if (isLatest) MutationResult.Succeeded(successMsg) else it.mutation.lastResult
+                        ),
+                        statusBanner = if (isLatest) successMsg else it.statusBanner
+                    )
+                }
+            },
+            onFailure = { err ->
+                val msg = err.message ?: "Command rejected"
+                _uiState.update {
+                    it.copy(
+                        mutation = it.mutation.copy(
+                            inFlightCount = remaining,
+                            lastResult = if (isLatest) MutationResult.Failed(msg) else it.mutation.lastResult
+                        ),
+                        errorBanner = if (isLatest) msg else it.errorBanner
+                    )
+                }
+            }
+        )
+        if (remaining == 0) {
+            refreshSnapshotOnce(fetchSecondaryIfMissing = false)
+            refreshSecondaryData()
+        }
+        return res.isSuccess
+    }
+}
 
 class FasViewModel(application: Application) : AndroidViewModel(application) {
     private val ipc = IpcClient(application.filesDir)
-    private val _uiState = MutableStateFlow(FasUiState())
-    val uiState: StateFlow<FasUiState> = _uiState.asStateFlow()
+    private val controller = FasStateController(IpcFasRepository(ipc))
+    val uiState: StateFlow<FasUiState> = controller.uiState
+
     private var pollingJob: Job? = null
-    private val mutationEpoch = AtomicLong(0L)
-    private val activeMutations = AtomicInteger(0)
+    private var metadataLoaded = false
+    private val iconCache = mutableMapOf<String, ImageBitmap>()
+    private val labelCache = mutableMapOf<String, String>()
 
     init {
-        loadInstalledApps()
+        loadInstalledAppsOnce()
     }
 
-    /** Lifecycle-aware polling: active only while UI is STARTED/foregrounded. */
+    /** Single authoritative foreground-only polling owner. */
     fun onForegroundChanged(isForeground: Boolean) {
         if (isForeground) {
             if (pollingJob?.isActive == true) return
             pollingJob = viewModelScope.launch {
-                refreshNow()
+                val needSec = controller.refreshSnapshotOnce(fetchSecondaryIfMissing = true)
+                if (needSec || controller.uiState.value.persistedConfig.config == null) {
+                    controller.refreshSecondaryData()
+                }
                 delay(1000L)
                 while (isActive) {
-                    refreshSnapshotOnce()
+                    val fetchSec = controller.refreshSnapshotOnce(fetchSecondaryIfMissing = true)
+                    if (fetchSec) {
+                        controller.refreshSecondaryData()
+                    }
                     delay(1000L)
                 }
             }
@@ -87,330 +564,118 @@ class FasViewModel(application: Application) : AndroidViewModel(application) {
 
     fun refreshNow() {
         viewModelScope.launch {
-            refreshSnapshotOnce(fetchSecondaryIfMissing = false)
-            refreshSecondaryData()
+            controller.refreshSnapshotOnce(fetchSecondaryIfMissing = false)
+            controller.refreshSecondaryData()
         }
-    }
-
-    private suspend fun refreshSnapshotOnce(fetchSecondaryIfMissing: Boolean = true) {
-        val reqEpoch = mutationEpoch.get()
-        val snapRes = ipc.getSnapshot()
-        snapRes.fold(
-            onSuccess = { snap ->
-                val isStale = mutationEpoch.get() != reqEpoch || activeMutations.get() > 0
-                val needsStatic = _uiState.value.config == null || _uiState.value.hardwareReport == null
-                _uiState.update {
-                    it.copy(
-                        connection = ConnectionState.Connected(snap.protocol_version),
-                        snapshot = if (isStale) it.snapshot else snap,
-                        errorBanner = if (it.connection is ConnectionState.Error) null else it.errorBanner
-                    )
-                }
-                if (fetchSecondaryIfMissing && needsStatic && !isStale) {
-                    refreshSecondaryData()
-                }
-            },
-            onFailure = { err ->
-                _uiState.update {
-                    it.copy(
-                        connection = ConnectionState.Error(err.message ?: "Daemon unreachable")
-                    )
-                }
-            }
-        )
     }
 
     fun refreshSecondaryData() {
-        viewModelScope.launch {
-            val reqEpoch = mutationEpoch.get()
-            val cfg = ipc.getConfig().getOrNull()
-            val gms = ipc.getGames().getOrNull()
-            val lgs = ipc.getLogs(150).getOrNull()
-            val ses = ipc.getSessions(25).getOrNull()
-            val cards = ipc.getSessionScorecards().getOrNull()
-            val hw = ipc.getHardwareReport().getOrNull()
-            val isStale = mutationEpoch.get() != reqEpoch || activeMutations.get() > 0
-            _uiState.update { cur ->
-                cur.copy(
-                    config = if (isStale) cur.config else (cfg ?: cur.config),
-                    games = if (isStale) cur.games else (gms ?: cur.games),
-                    logs = lgs ?: cur.logs,
-                    sessions = ses ?: cur.sessions,
-                    scorecards = cards ?: cur.scorecards,
-                    hardwareReport = hw ?: cur.hardwareReport
-                )
-            }
-        }
+        viewModelScope.launch { controller.refreshSecondaryData() }
+    }
+
+    fun selectBoostMode(choice: BoostModeChoice) {
+        viewModelScope.launch { controller.selectBoostMode(choice) }
+    }
+
+    fun selectPerformanceProfile(choice: PerformanceProfileChoice) {
+        viewModelScope.launch { controller.selectPerformanceProfile(choice) }
+    }
+
+    fun updateTuneDraftCustom(tuning: ProfileTuning) {
+        controller.updateTuneDraftCustom(tuning)
+    }
+
+    fun resetTuneDraft() {
+        controller.resetTuneDraft()
     }
 
     fun setOperatingMode(mode: OperatingMode) {
-        executeCommand(
-            successMsg = "Mode updated",
-            optimistic = { cur ->
-                cur.copy(
-                    snapshot = cur.snapshot?.copy(operating_mode = mode),
-                    config = cur.config?.copy(general = cur.config.general.copy(operating_mode = mode))
-                )
-            }
-        ) {
-            ipc.setOperatingMode(mode)
-        }
+        viewModelScope.launch { controller.setOperatingMode(mode) }
     }
 
     fun setProfile(profile: FasProfile) {
-        executeCommand(
-            successMsg = "Profile switched",
-            optimistic = { cur ->
-                cur.copy(
-                    snapshot = cur.snapshot?.copy(profile = profile),
-                    config = cur.config?.copy(general = cur.config.general.copy(profile = profile))
-                )
-            }
-        ) {
-            ipc.setProfile(profile)
-        }
+        viewModelScope.launch { controller.setProfile(profile) }
     }
 
     fun updateProfileTuning(profile: FasProfile, tuning: ProfileTuning) {
-        executeCommand("Saved $profile tuning") {
-            ipc.updateProfileTuning(profile, tuning)
-        }
+        viewModelScope.launch { controller.updateProfileTuning(profile, tuning) }
     }
 
     fun setControlMode(mode: ControlLawMode) {
-        val label = if (mode == ControlLawMode.ADPF_PID) "Smart Boost (PID)" else "Simple Steps"
-        executeCommand(
-            successMsg = "Switched boost style to $label",
-            optimistic = { cur ->
-                cur.copy(
-                    snapshot = cur.snapshot?.copy(
-                        actuation = cur.snapshot.actuation.copy(control_mode = mode)
-                    ),
-                    config = cur.config?.copy(general = cur.config.general.copy(control_mode = mode))
-                )
-            }
-        ) {
-            ipc.setControlMode(mode)
-        }
+        viewModelScope.launch { controller.setControlMode(mode) }
     }
 
     fun setEbpfEnabled(enabled: Boolean) {
-        executeCommand(
-            successMsg = if (enabled) "Fast frame sensor turned on" else "Using standard FPS reader",
-            optimistic = { cur ->
-                cur.copy(
-                    config = cur.config?.copy(observer = cur.config.observer.copy(use_ebpf_uprobe = enabled))
-                )
-            }
-        ) {
-            ipc.setEbpfEnabled(enabled)
-        }
+        viewModelScope.launch { controller.setEbpfEnabled(enabled) }
     }
 
     fun setActivationTier(tier: ActivationTier) {
-        val label = when (tier) {
-            ActivationTier.MONITOR_ONLY -> "Watch Only"
-            ActivationTier.CONTROLLED -> "Manual"
-            ActivationTier.AUTONOMOUS -> "Automatic"
-        }
-        val mirroredMode = if (tier == ActivationTier.MONITOR_ONLY) OperatingMode.MONITORING_ONLY else OperatingMode.ADAPTIVE
-        executeCommand(
-            successMsg = "Control level set to $label",
-            optimistic = { cur ->
-                cur.copy(
-                    snapshot = cur.snapshot?.copy(
-                        activation_tier = tier,
-                        operating_mode = mirroredMode
-                    ),
-                    config = cur.config?.copy(
-                        general = cur.config.general.copy(
-                            activation_tier = tier,
-                            operating_mode = mirroredMode
-                        )
-                    )
-                )
-            }
-        ) {
-            ipc.setActivationTier(tier)
-        }
+        viewModelScope.launch { controller.setActivationTier(tier) }
     }
 
     fun setSystemProfileMode(mode: SystemProfileMode) {
-        val label = mode.name.lowercase().replaceFirstChar { it.uppercase() }
-        executeCommand(
-            successMsg = "Power profile set to $label",
-            optimistic = { cur ->
-                cur.copy(
-                    snapshot = cur.snapshot?.copy(
-                        system_profile_mode = mode,
-                        active_system_profile = mode
-                    ),
-                    config = cur.config?.copy(general = cur.config.general.copy(system_profile_mode = mode))
-                )
-            }
-        ) {
-            ipc.setSystemProfileMode(mode)
-        }
+        viewModelScope.launch { controller.setSystemProfileMode(mode) }
     }
 
     fun setDisableAllTweaks(disabled: Boolean) {
-        executeCommand(
-            successMsg = if (disabled) "All boosts paused and phone defaults restored" else "Pause turned off",
-            optimistic = { cur ->
-                cur.copy(
-                    snapshot = cur.snapshot?.copy(disable_all_tweaks = disabled),
-                    config = cur.config?.copy(general = cur.config.general.copy(disable_all_tweaks = disabled))
-                )
-            }
-        ) {
-            ipc.setDisableAllTweaks(disabled)
-        }
+        viewModelScope.launch { controller.setDisableAllTweaks(disabled) }
     }
 
     fun setMacroConfig(macroOrch: MacroConfig) {
-        executeCommand(
-            successMsg = "Extra game options saved",
-            optimistic = { cur ->
-                cur.copy(config = cur.config?.copy(macro_orch = macroOrch))
-            }
-        ) {
-            ipc.setMacroConfig(macroOrch)
-        }
+        viewModelScope.launch { controller.setMacroConfig(macroOrch) }
     }
 
+    fun openGameDraft(entry: GameProfileEntry) = controller.openGameDraft(entry)
+    fun updateGameDraft(entry: GameProfileEntry) = controller.updateGameDraft(entry)
+    fun clearGameDraft() = controller.clearGameDraft()
+
     fun upsertGameProfile(entry: GameProfileEntry) {
-        executeCommand(
-            successMsg = "Saved settings for ${entry.display_name}",
-            optimistic = { cur ->
-                val exists = cur.games.any { it.pkg == entry.pkg }
-                val updated = if (exists) {
-                    cur.games.map { if (it.pkg == entry.pkg) entry else it }
-                } else {
-                    cur.games + entry
-                }
-                cur.copy(games = updated)
-            }
-        ) {
-            ipc.upsertGame(entry)
-        }
+        viewModelScope.launch { controller.upsertGameProfile(entry) }
     }
 
     fun safeDisableDaemon() {
-        executeCommand(
-            successMsg = "Garnet FAS turned off and defaults restored",
-            optimistic = { cur ->
-                cur.copy(
-                    snapshot = cur.snapshot?.copy(
-                        operating_mode = OperatingMode.DISABLED,
-                        disable_all_tweaks = true
-                    ),
-                    config = cur.config?.copy(
-                        general = cur.config.general.copy(
-                            operating_mode = OperatingMode.DISABLED,
-                            disable_all_tweaks = true
-                        )
-                    )
-                )
-            }
-        ) {
-            ipc.safeDisable()
-        }
+        viewModelScope.launch { controller.safeDisableDaemon() }
     }
 
     fun exportDiagnostics() {
         viewModelScope.launch {
-            _uiState.update { it.copy(isBusy = true, errorBanner = null, statusBanner = null) }
-            ipc.exportDiagnosticReport().fold(
-                onSuccess = { (daemonPath, jsonPayload) ->
-                    // Also save a copy into app-accessible external files dir for easy sharing/pulling
-                    val localPath = withContext(Dispatchers.IO) {
-                        val dir = getApplication<Application>().getExternalFilesDir(null)
-                            ?: return@withContext null
-                        try {
-                            val file = File(dir, "garnet_fas_diagnostic_${System.currentTimeMillis()}.json")
-                            file.writeText(jsonPayload)
-                            file.absolutePath
-                        } catch (_: Exception) {
-                            null
-                        }
-                    }
-                    _uiState.update {
-                        it.copy(
-                            isBusy = false,
-                            exportedReportPath = localPath ?: daemonPath,
-                            statusBanner = if (localPath != null) {
-                                "Exported to $daemonPath (copy: $localPath)"
-                            } else {
-                                "Exported to $daemonPath"
-                            }
-                        )
-                    }
-                },
-                onFailure = { err ->
-                    _uiState.update {
-                        it.copy(isBusy = false, errorBanner = err.message ?: "Export failed")
-                    }
-                }
-            )
+            controller.exportDiagnostics(getApplication<Application>().getExternalFilesDir(null))
         }
     }
 
-    fun clearBanners() {
-        _uiState.update { it.copy(statusBanner = null, errorBanner = null) }
-    }
+    fun clearBanners() = controller.clearBanners()
 
-    private fun executeCommand(
-        successMsg: String,
-        optimistic: ((FasUiState) -> FasUiState)? = null,
-        block: suspend () -> Result<String>
-    ) {
-        val myEpoch = mutationEpoch.incrementAndGet()
-        activeMutations.incrementAndGet()
-        viewModelScope.launch {
-            val prevSnapshot = _uiState.value.snapshot
-            val prevConfig = _uiState.value.config
-            val prevGames = _uiState.value.games
-            // Apply optimistic state immediately so switches & sliding pills glide straight to selection
-            _uiState.update { cur ->
-                val base = if (optimistic != null) optimistic(cur) else cur
-                base.copy(errorBanner = null, statusBanner = null)
+    fun loadIconForPackage(pkg: String) {
+        if (iconCache.containsKey(pkg)) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val pm = getApplication<Application>().packageManager
+            try {
+                val appInfo = pm.getApplicationInfo(pkg, 0)
+                val label = pm.getApplicationLabel(appInfo).toString()
+                val bmp = drawableToImageBitmap(pm.getApplicationIcon(appInfo), 96)
+                synchronized(iconCache) {
+                    labelCache[pkg] = label
+                    iconCache[pkg] = bmp
+                }
+                controller.setInstalledMetadata(
+                    candidates = controller.uiState.value.installedCandidates,
+                    labels = mapOf(pkg to label),
+                    icons = mapOf(pkg to bmp)
+                )
+            } catch (_: Exception) {
+                // Package not installed or icon unavailable; UI falls back to monogram.
             }
-            val result = block()
-            val remaining = activeMutations.decrementAndGet()
-            result.fold(
-                onSuccess = {
-                    if (mutationEpoch.get() == myEpoch) {
-                        _uiState.update { it.copy(statusBanner = successMsg) }
-                    }
-                    if (remaining == 0) {
-                        // Daemon mirrors Set* writes directly into snapshot, so a single refresh is clean.
-                        launch { refreshSnapshotOnce() }
-                        launch { refreshSecondaryData() }
-                    }
-                },
-                onFailure = { err ->
-                    // Revert only if no newer tap superseded this one
-                    if (mutationEpoch.get() == myEpoch) {
-                        _uiState.update {
-                            it.copy(
-                                snapshot = if (optimistic != null) prevSnapshot else it.snapshot,
-                                config = if (optimistic != null) prevConfig else it.config,
-                                games = if (optimistic != null) prevGames else it.games,
-                                errorBanner = err.message ?: "Command rejected"
-                            )
-                        }
-                    } else {
-                        _uiState.update { it.copy(errorBanner = err.message ?: "Command rejected") }
-                    }
-                }
-            )
         }
     }
 
-    private fun loadInstalledApps() {
+    private fun loadInstalledAppsOnce() {
+        if (metadataLoaded) return
+        metadataLoaded = true
         viewModelScope.launch(Dispatchers.IO) {
             val pm = getApplication<Application>().packageManager
             val apps = pm.getInstalledApplications(PackageManager.GET_META_DATA)
+            val labels = mutableMapOf<String, String>()
+            val icons = mutableMapOf<String, ImageBitmap>()
             val candidates = apps
                 .filter { (it.flags and ApplicationInfo.FLAG_SYSTEM) == 0 }
                 .filter {
@@ -419,14 +684,39 @@ class FasViewModel(application: Application) : AndroidViewModel(application) {
                         it.packageName == "com.mobile.legends" ||
                         it.packageName.contains("game", ignoreCase = true)
                 }
-                .map {
-                    InstalledGameCandidate(
-                        packageName = it.packageName,
-                        label = pm.getApplicationLabel(it).toString()
-                    )
+                .map { appInfo ->
+                    val label = pm.getApplicationLabel(appInfo).toString()
+                    labels[appInfo.packageName] = label
+                    try {
+                        icons[appInfo.packageName] = drawableToImageBitmap(pm.getApplicationIcon(appInfo), 96)
+                    } catch (_: Exception) {
+                        // Skip icon if unavailable
+                    }
+                    InstalledGameCandidate(packageName = appInfo.packageName, label = label)
                 }
                 .sortedBy { it.label.lowercase() }
-            _uiState.update { it.copy(installedCandidates = candidates) }
+            synchronized(iconCache) {
+                labelCache.putAll(labels)
+                iconCache.putAll(icons)
+            }
+            controller.setInstalledMetadata(candidates, labels, icons)
         }
+    }
+
+    override fun onCleared() {
+        pollingJob?.cancel()
+        ipc.close()
+        super.onCleared()
+    }
+
+    private fun drawableToImageBitmap(drawable: Drawable, sizePx: Int): ImageBitmap {
+        if (drawable is BitmapDrawable && drawable.bitmap != null) {
+            return Bitmap.createScaledBitmap(drawable.bitmap, sizePx, sizePx, true).asImageBitmap()
+        }
+        val bitmap = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        drawable.setBounds(0, 0, canvas.width, canvas.height)
+        drawable.draw(canvas)
+        return bitmap.asImageBitmap()
     }
 }

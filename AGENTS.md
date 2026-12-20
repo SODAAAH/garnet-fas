@@ -6,3 +6,21 @@
 - Lead with facts, tables, and short bullet points. Avoid filler, hype, or repetition.
 - State exact behavior, verified results, and known limits plainly.
 - Preserve historical benchmark data (`BENCHMARKS.md`) unchanged.
+
+### Automatic GitHub Release Trigger
+
+Whenever the user explicitly says **"Release the update to GitHub"** or an equivalent release command:
+
+1. Read and activate `.agents/skills/github-release/SKILL.md`.
+2. Execute its complete Repository Synchronization and Release Workflow.
+3. Synchronize source, README, FAQ, documentation, changelog, versions, tests, and release artifacts.
+4. Run required validation.
+5. Commit and push the intended changes.
+6. Publish a versioned tag and GitHub Release when ready.
+7. Verify the remote GitHub state.
+
+The trigger is authorization for the complete release workflow, subject to repository permissions and the skill's safety requirements.
+
+Do not merely explain how to release or ask the user to repeat the same instructions.
+
+Never claim a successful release until the remote repository is verified.

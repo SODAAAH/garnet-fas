@@ -7,6 +7,40 @@ use std::path::{Path, PathBuf};
 
 pub const DEFAULT_JOURNAL_PATH: &str = "/data/adb/garnet-fas/run/recovery_journal.json";
 pub const LEGACY_BACKUP_PATH: &str = "/data/adb/garnet-fas/run/overrides_backup.json";
+pub const JOURNAL_SCHEMA_VERSION: u32 = 4;
+pub const JOURNAL_V3_BACKUP_FILENAME: &str = "recovery_journal.v3.bak";
+
+/// Typed semantic state for `gamemanager:<pkg>` journal entries (`schema_version = 4`).
+/// Replaces fragile JSON-vs-`"downscale:<ratio>"` string comparisons.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GameManagerJournalState {
+    pub original: crate::macro_orch::per_app::GameModeConfigSnapshot,
+    pub applied: crate::macro_orch::per_app::GameModeConfigSnapshot,
+    /// Exact integer ratio in hundredths (e.g., `90` for `0.90`) so `Eq`/`PartialEq` stay exact.
+    pub requested_ratio_hundredths: u32,
+}
+
+// ============================================================================
+// MANDATORY v3.2.2 -> v3.3.0 REBASE INVARIANTS (DO NOT REGRESS)
+// 1. Keep `schema_version = 4` typed GameManager semantic snapshot comparison
+//    (atomic `v3` migration with preserved `recovery_journal.v3.bak`, fail-closed
+//    on unknown future versions `> 4`, no JSON-vs-`"downscale:<ratio>"` compare).
+//    Older binaries (`<= v3.2.1`) do not understand `schema_version = 4` and must
+//    not rewrite it; downgrade requires restoring owned settings under `v3.2.2`
+//    (or `--restore-backup`) first.
+// 2. Never re-introduce `"__GAMEMANAGER_SNAP__"` or faked `confirmed_value`
+//    read-back sentinels in `read_real_target()` or `recover_all_real()`.
+// 3. Preserve the single-daemon-lifetime `EphemeralThread` contract using
+//    `boot_id` + `daemon_instance_id`; restrict startup pruning strictly to
+//    `EphemeralThread` with explicit retired-entry diagnostics.
+// 4. Maintain separate Apply vs. Restore transactional read-back classification
+//    (preserve recorded intermediate transaction-progress states as `RestorePending`,
+//    never clear `pending_write` while leaving a stale `Owned` marker, and never
+//    misclassify a failed restore as `ExternalOverride`).
+// 5. Partial-restore failures must retain in-memory snapshots and transition to
+//    `RestorePending` rather than leaving stale `Owned` boost markers that trigger
+//    self-inflicted `ExternalOverride`.
+// ============================================================================
 
 /// Exact value representation distinguishing absent keys from present empty strings
 /// and present non-empty strings.
@@ -55,6 +89,11 @@ impl JournalValue {
 #[serde(rename_all = "snake_case")]
 pub enum JournalKind {
     EphemeralSysfs,
+    /// Single-daemon-lifetime thread scheduling priority entry (`nice` / `ioprio`).
+    /// Cross-restart restoration is neither attempted nor claimed: on startup or recovery,
+    /// entries from a prior `boot_id` or prior `daemon_instance_id` are retired without writes.
+    /// If `garnet-fasd` crashes mid-session, scheduling modifications on surviving game threads
+    /// may persist until those threads exit.
     EphemeralThread,
     EphemeralProp,
     PersistentProp,
@@ -80,6 +119,12 @@ pub enum OwnershipState {
     ExternalOverride,
     Restored,
     Recovering,
+    /// Partial or failed restore retained for safe retry without leaving a stale `Owned` boost
+    /// marker or misclassifying FAS's own partial restore as `ExternalOverride`.
+    RestorePending,
+    /// Live state could not be read or parsed reliably; kept distinct from `ExternalOverride`
+    /// so unreadable ROM output is never treated as user modification or silent success.
+    Unresolved,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,9 +167,13 @@ pub struct JournalEntry {
     pub target: String,
     pub kind: JournalKind,
     pub boot_id: String,
+    #[serde(default)]
+    pub daemon_instance_id: Option<String>,
     pub original_value: String,
     #[serde(default)]
     pub confirmed_value: Option<String>,
+    #[serde(default)]
+    pub last_live_value: Option<String>,
     #[serde(default)]
     pub pending_write: Option<PendingWrite>,
     pub ownership_state: OwnershipState,
@@ -132,6 +181,8 @@ pub struct JournalEntry {
     pub thread_identity: Option<ThreadIdentity>,
     #[serde(default)]
     pub paired: Option<PairedTransaction>,
+    #[serde(default)]
+    pub gamemanager: Option<GameManagerJournalState>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -157,7 +208,7 @@ fn default_schema_version() -> u32 {
 impl Default for RecoveryJournal {
     fn default() -> Self {
         Self {
-            schema_version: 3,
+            schema_version: JOURNAL_SCHEMA_VERSION,
             boot_id: read_current_boot_id(),
             next_generation: 1,
             error_safe_mode: false,
@@ -175,6 +226,18 @@ pub fn read_current_boot_id() -> String {
         .unwrap_or_else(|| "host-nonlinux-boot".to_string())
 }
 
+pub fn generate_daemon_instance_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("pid{}-{}-{}", std::process::id(), ns, seq)
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct RecoveryReport {
     pub restored: usize,
@@ -187,6 +250,88 @@ impl RecoveryReport {
     pub fn is_ok(&self) -> bool {
         self.errors.is_empty()
     }
+}
+
+/// Apply-operation read-back classification (strictly distinct from Restore).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApplyReadbackOutcome {
+    RevertedToOriginal,
+    ConfirmedApplied,
+    ExternalOverride,
+    Unresolved,
+}
+
+/// Restore-operation read-back classification (strictly distinct from Apply).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreReadbackOutcome {
+    RestoredToOriginal,
+    RestorePending,
+    ExternalOverride,
+    Unresolved,
+}
+
+pub fn classify_apply_readback(
+    readback: Result<&str, &str>,
+    original_value: &str,
+    intended_value: &str,
+    apply_intermediates: &[&str],
+) -> ApplyReadbackOutcome {
+    let Ok(live) = readback else {
+        return ApplyReadbackOutcome::Unresolved;
+    };
+    if live == intended_value {
+        ApplyReadbackOutcome::ConfirmedApplied
+    } else if live == original_value {
+        ApplyReadbackOutcome::RevertedToOriginal
+    } else if apply_intermediates.contains(&live) {
+        ApplyReadbackOutcome::Unresolved
+    } else {
+        ApplyReadbackOutcome::ExternalOverride
+    }
+}
+
+pub fn classify_restore_readback(
+    readback: Result<&str, &str>,
+    original_value: &str,
+    confirmed_value: Option<&str>,
+    recorded_intermediates: &[&str],
+) -> RestoreReadbackOutcome {
+    let Ok(live) = readback else {
+        return RestoreReadbackOutcome::Unresolved;
+    };
+    if live == original_value {
+        RestoreReadbackOutcome::RestoredToOriginal
+    } else if confirmed_value == Some(live) || recorded_intermediates.contains(&live) {
+        RestoreReadbackOutcome::RestorePending
+    } else {
+        RestoreReadbackOutcome::ExternalOverride
+    }
+}
+
+fn validate_live_value_for_target(target: &str, raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if target == "global:zen_mode" && !crate::macro_orch::per_app::is_valid_zen_mode(trimmed) {
+        return Err(format!("invalid global:zen_mode value '{}'", raw));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn collect_restore_intermediates(entry: &JournalEntry) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(ref live) = entry.last_live_value {
+        if !out.contains(live) {
+            out.push(live.clone());
+        }
+    }
+    if let Some(ref pw) = entry.pending_write {
+        if !out.contains(&pw.previous_value) {
+            out.push(pw.previous_value.clone());
+        }
+        if !out.contains(&pw.intended_value) {
+            out.push(pw.intended_value.clone());
+        }
+    }
+    out
 }
 
 /// Persists journal atomically (`*.tmp` -> `sync_all` -> `rename`) and fsyncs parent directory.
@@ -221,14 +366,88 @@ pub fn fsync_parent_dir(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn migrate_legacy_gamemanager_entry(entry: &mut JournalEntry) {
+    if !entry.target.starts_with("gamemanager:") || entry.gamemanager.is_some() {
+        return;
+    }
+    let Ok(original) = serde_json::from_str::<crate::macro_orch::per_app::GameModeConfigSnapshot>(
+        &entry.original_value,
+    ) else {
+        return;
+    };
+    let ratio = entry
+        .confirmed_value
+        .as_deref()
+        .and_then(crate::macro_orch::per_app::parse_legacy_downscale_marker)
+        .or_else(|| {
+            entry.pending_write.as_ref().and_then(|pw| {
+                crate::macro_orch::per_app::parse_legacy_downscale_marker(&pw.intended_value)
+            })
+        });
+    if let Some(r) = ratio {
+        let applied = original.with_downscale_applied(r);
+        entry.gamemanager = Some(GameManagerJournalState {
+            original,
+            applied,
+            requested_ratio_hundredths: (r * 100.0).round() as u32,
+        });
+    }
+}
+
 pub fn load_journal(path: &Path) -> Result<RecoveryJournal, String> {
     if !path.exists() {
         return Ok(RecoveryJournal::default());
     }
     let raw = fs::read_to_string(path)
         .map_err(|e| format!("Failed reading journal {}: {}", path.display(), e))?;
-    serde_json::from_str::<RecoveryJournal>(&raw)
-        .map_err(|e| format!("Malformed recovery journal {}: {}", path.display(), e))
+    let val: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("Malformed recovery journal {}: {}", path.display(), e))?;
+    let disk_version = val
+        .get("schema_version")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(3) as u32;
+    if disk_version > JOURNAL_SCHEMA_VERSION {
+        return Err(format!(
+            "Unsupported future recovery journal schema_version {} (max supported: {}) in {}",
+            disk_version,
+            JOURNAL_SCHEMA_VERSION,
+            path.display()
+        ));
+    }
+    let mut journal: RecoveryJournal = serde_json::from_value(val)
+        .map_err(|e| format!("Malformed recovery journal {}: {}", path.display(), e))?;
+
+    if disk_version < JOURNAL_SCHEMA_VERSION {
+        // Preserve a validated backup of the original v3 file BEFORE atomic migration.
+        let bak_path = path.with_file_name(JOURNAL_V3_BACKUP_FILENAME);
+        let bak_valid = bak_path.exists()
+            && fs::read_to_string(&bak_path)
+                .ok()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .is_some();
+        if !bak_valid {
+            write_atomic(&bak_path, raw.as_bytes()).map_err(|e| {
+                format!(
+                    "Failed writing journal v{} backup {}: {}",
+                    disk_version,
+                    bak_path.display(),
+                    e
+                )
+            })?;
+            fsync_parent_dir(&bak_path)?;
+        }
+        for entry in journal.entries.values_mut() {
+            migrate_legacy_gamemanager_entry(entry);
+        }
+        journal.schema_version = JOURNAL_SCHEMA_VERSION;
+        persist_journal_atomic(path, &journal)?;
+    } else {
+        // Ensure any v4 gamemanager entry missing typed state migrates safely in-memory.
+        for entry in journal.entries.values_mut() {
+            migrate_legacy_gamemanager_entry(entry);
+        }
+    }
+    Ok(journal)
 }
 
 pub fn summarize_journal(journal: &RecoveryJournal) -> JournalSummary {
@@ -239,7 +458,9 @@ pub fn summarize_journal(journal: &RecoveryJournal) -> JournalSummary {
     for entry in journal.entries.values() {
         match entry.ownership_state {
             OwnershipState::Owned => owned_count += 1,
-            OwnershipState::Recovering => recovering_count += 1,
+            OwnershipState::Recovering
+            | OwnershipState::RestorePending
+            | OwnershipState::Unresolved => recovering_count += 1,
             OwnershipState::ExternalOverride => external_override_count += 1,
             OwnershipState::Restored => restored_count += 1,
         }
@@ -256,23 +477,60 @@ pub fn summarize_journal(journal: &RecoveryJournal) -> JournalSummary {
     }
 }
 
-/// Manages crash-consistent two-phase write-ahead journaling for every controlled target.
+/// Manages two-phase write-ahead journaling for controlled targets.
+/// Note: `EphemeralThread` guarantees are strictly scoped to a single daemon lifetime
+/// (`boot_id` + `daemon_instance_id`). Cross-restart thread restoration is not attempted.
 pub struct JournalManager {
     path: PathBuf,
     pub journal: RecoveryJournal,
+    daemon_instance_id: String,
+    pub retired_ephemeral_threads: usize,
 }
 
 impl JournalManager {
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, String> {
         let path = path.into();
         let journal = load_journal(&path)?;
-        Ok(Self { path, journal })
+        Ok(Self {
+            path,
+            journal,
+            daemon_instance_id: generate_daemon_instance_id(),
+            retired_ephemeral_threads: 0,
+        })
+    }
+
+    pub fn open_with_instance_id(
+        path: impl Into<PathBuf>,
+        current_boot_id: &str,
+        daemon_instance_id: impl Into<String>,
+    ) -> Result<Self, String> {
+        let path = path.into();
+        let journal = load_journal(&path)?;
+        let mut mgr = Self {
+            path,
+            journal,
+            daemon_instance_id: daemon_instance_id.into(),
+            retired_ephemeral_threads: 0,
+        };
+        mgr.retire_stale_ephemeral_threads(current_boot_id);
+        Ok(mgr)
     }
 
     pub fn open_or_safe_mode(path: impl Into<PathBuf>) -> Self {
         let path = path.into();
+        let daemon_instance_id = generate_daemon_instance_id();
         match load_journal(&path) {
-            Ok(journal) => Self { path, journal },
+            Ok(journal) => {
+                let mut mgr = Self {
+                    path,
+                    journal,
+                    daemon_instance_id,
+                    retired_ephemeral_threads: 0,
+                };
+                let boot_id = read_current_boot_id();
+                mgr.retire_stale_ephemeral_threads(&boot_id);
+                mgr
+            }
             Err(reason) => Self {
                 path,
                 journal: RecoveryJournal {
@@ -280,8 +538,93 @@ impl JournalManager {
                     error_safe_reason: Some(reason),
                     ..Default::default()
                 },
+                daemon_instance_id,
+                retired_ephemeral_threads: 0,
             },
         }
+    }
+
+    pub fn daemon_instance_id(&self) -> &str {
+        &self.daemon_instance_id
+    }
+
+    /// Retires **only** `JournalKind::EphemeralThread` entries from a prior `boot_id` or a prior
+    /// `daemon_instance_id` (including legacy `v3` entries without `daemon_instance_id`) without
+    /// issuing any `setpriority()` or `ioprio_set()` calls. Persistent and `gamemanager:*`
+    /// entries are never pruned here.
+    pub fn retire_stale_ephemeral_threads(&mut self, current_boot_id: &str) -> usize {
+        let inst = self.daemon_instance_id.clone();
+        let stale_keys: Vec<String> = self
+            .journal
+            .entries
+            .iter()
+            .filter(|(_, e)| {
+                e.kind == JournalKind::EphemeralThread
+                    && (e.boot_id != current_boot_id
+                        || e.daemon_instance_id.as_deref() != Some(inst.as_str()))
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        let count = stale_keys.len();
+        if count > 0 {
+            for k in stale_keys {
+                self.journal.entries.remove(&k);
+            }
+            let _ = self.save();
+        }
+        self.retired_ephemeral_threads = self.retired_ephemeral_threads.saturating_add(count);
+        count
+    }
+
+    /// Retires a single `EphemeralThread` entry (e.g. dead or reused TID verified via start ticks)
+    /// without writing to the thread or falsely marking `ExternalOverride`.
+    pub fn retire_ephemeral_entry(&mut self, target: &str) -> bool {
+        let is_eph = self
+            .journal
+            .entries
+            .get(target)
+            .is_some_and(|e| e.kind == JournalKind::EphemeralThread);
+        if is_eph {
+            self.journal.entries.remove(target);
+            let _ = self.save();
+            self.retired_ephemeral_threads = self.retired_ephemeral_threads.saturating_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Records a partial or failed restore explicitly as `RestorePending` with the observed live
+    /// value, clearing `pending_write` and removing stale `Owned` state so subsequent ticks retry
+    /// restore instead of mislabeling FAS's own partial restore as `ExternalOverride`.
+    pub fn record_partial_restore(&mut self, target: &str, live_value: Option<&str>) {
+        if let Some(entry) = self.journal.entries.get_mut(target) {
+            if matches!(
+                entry.ownership_state,
+                OwnershipState::Owned | OwnershipState::Recovering | OwnershipState::RestorePending
+            ) {
+                entry.ownership_state = OwnershipState::RestorePending;
+                entry.pending_write = None;
+                if let Some(live) = live_value {
+                    entry.last_live_value = Some(live.to_string());
+                }
+                let _ = self.save();
+            }
+        }
+    }
+
+    /// Marks an `EphemeralThread` entry `Restored` after live read-back verification succeeds.
+    pub fn mark_entry_restored(&mut self, target: &str) {
+        if let Some(entry) = self.journal.entries.get_mut(target) {
+            entry.ownership_state = OwnershipState::Restored;
+            entry.pending_write = None;
+            entry.last_live_value = None;
+            let _ = self.save();
+        }
+    }
+
+    pub fn entry_ownership_state(&self, target: &str) -> Option<OwnershipState> {
+        self.journal.entries.get(target).map(|e| e.ownership_state)
     }
 
     pub fn path(&self) -> &Path {
@@ -314,9 +657,13 @@ impl JournalManager {
         }
     }
 
-    /// Restores a single journaled entry (or paired group) via compare-and-restore without
-    /// touching unrelated entries. If an `EphemeralSysfs` node vanished (`is_missing`), marks
-    /// `ExternalOverride` cleanly instead of entering `ErrorSafeMode`.
+    /// Restores a single journaled entry (or paired group) via compare-and-restore using the
+    /// dedicated Restore read-back decision table.
+    /// - Matches `original_value` -> `Restored` (no write)
+    /// - Matches `confirmed_value` or recorded transaction intermediate -> execute restore, verify
+    ///   read-back; on failure/partial state transition to `RestorePending` (never `ExternalOverride`)
+    /// - Unexplained third value -> `ExternalOverride` (fail-closed, no write)
+    /// - Unreadable/invalid -> `Unresolved` (retains recoverable state)
     pub fn restore_entry_with_ops<FRead, FWrite>(
         &mut self,
         key: &str,
@@ -343,7 +690,11 @@ impl JournalManager {
             }
             return Ok(report.restored > 0);
         }
-        let cur_val = match read_fn(&entry_clone, &entry_clone.target) {
+        let intermediates = collect_restore_intermediates(&entry_clone);
+        let inter_refs: Vec<&str> = intermediates.iter().map(String::as_str).collect();
+        let raw_read = read_fn(&entry_clone, &entry_clone.target)
+            .and_then(|v| validate_live_value_for_target(&entry_clone.target, &v));
+        let cur_val = match raw_read {
             Ok(v) => v,
             Err(e) => {
                 if entry_clone.kind == JournalKind::EphemeralSysfs
@@ -352,64 +703,488 @@ impl JournalManager {
                     self.mark_external_override(key);
                     return Ok(false);
                 }
+                if let Some(ent) = self.journal.entries.get_mut(key) {
+                    ent.ownership_state = OwnershipState::Unresolved;
+                    ent.pending_write = None;
+                }
+                let _ = self.save();
                 return Err(format!("restore read {}: {}", entry_clone.target, e));
             }
         };
-        if cur_val == entry_clone.original_value {
-            if let Some(e) = self.journal.entries.get_mut(key) {
-                e.ownership_state = OwnershipState::Restored;
-                e.pending_write = None;
+
+        match classify_restore_readback(
+            Ok(&cur_val),
+            &entry_clone.original_value,
+            entry_clone.confirmed_value.as_deref(),
+            &inter_refs,
+        ) {
+            RestoreReadbackOutcome::RestoredToOriginal => {
+                if let Some(e) = self.journal.entries.get_mut(key) {
+                    e.ownership_state = OwnershipState::Restored;
+                    e.pending_write = None;
+                    e.last_live_value = None;
+                }
+                let _ = self.save();
+                return Ok(true);
             }
-            let _ = self.save();
-            return Ok(true);
+            RestoreReadbackOutcome::ExternalOverride => {
+                if let Some(e) = self.journal.entries.get_mut(key) {
+                    e.ownership_state = OwnershipState::ExternalOverride;
+                    e.last_live_value = Some(cur_val);
+                    e.pending_write = None;
+                }
+                let _ = self.save();
+                return Ok(false);
+            }
+            RestoreReadbackOutcome::Unresolved => {
+                if let Some(e) = self.journal.entries.get_mut(key) {
+                    e.ownership_state = OwnershipState::Unresolved;
+                    e.pending_write = None;
+                }
+                let _ = self.save();
+                return Err(format!("restore unresolved on {}", entry_clone.target));
+            }
+            RestoreReadbackOutcome::RestorePending => {}
         }
-        let is_confirmed = entry_clone.confirmed_value.as_deref() == Some(cur_val.as_str());
-        let is_pending = entry_clone
-            .pending_write
-            .as_ref()
-            .is_some_and(|pw| cur_val == pw.previous_value || cur_val == pw.intended_value);
-        if !is_confirmed && !is_pending {
-            self.mark_external_override(key);
-            return Ok(false);
-        }
+
         let gen = self.journal.next_generation;
         self.journal.next_generation = gen.saturating_add(1);
         if let Some(e) = self.journal.entries.get_mut(key) {
             e.ownership_state = OwnershipState::Recovering;
             e.pending_write = Some(PendingWrite {
-                previous_value: cur_val,
+                previous_value: cur_val.clone(),
                 intended_value: entry_clone.original_value.clone(),
                 generation: gen,
             });
         }
         self.save()?;
-        write_fn(
+
+        let write_res = write_fn(
             &entry_clone,
             &entry_clone.target,
             &entry_clone.original_value,
-        )?;
-        if let Some(e) = self.journal.entries.get_mut(key) {
-            e.ownership_state = OwnershipState::Restored;
-            e.pending_write = None;
+        );
+        let post_read = read_fn(&entry_clone, &entry_clone.target)
+            .and_then(|v| validate_live_value_for_target(&entry_clone.target, &v));
+        let post_outcome = classify_restore_readback(
+            post_read.as_deref().map_err(String::as_str),
+            &entry_clone.original_value,
+            entry_clone.confirmed_value.as_deref(),
+            &inter_refs,
+        );
+
+        match (write_res, post_outcome) {
+            (Ok(()), RestoreReadbackOutcome::RestoredToOriginal)
+            | (Err(_), RestoreReadbackOutcome::RestoredToOriginal) => {
+                if let Some(e) = self.journal.entries.get_mut(key) {
+                    e.ownership_state = OwnershipState::Restored;
+                    e.pending_write = None;
+                    e.last_live_value = None;
+                }
+                let _ = self.save();
+                Ok(true)
+            }
+            (write_res, RestoreReadbackOutcome::RestorePending) => {
+                let live = post_read.ok();
+                self.record_partial_restore(key, live.as_deref());
+                match write_res {
+                    Err(e) => Err(format!("restore write {}: {}", entry_clone.target, e)),
+                    Ok(()) => Err(format!(
+                        "restore read-back mismatch on {} (expected '{}', actual '{}')",
+                        entry_clone.target,
+                        entry_clone.original_value,
+                        live.unwrap_or_default()
+                    )),
+                }
+            }
+            (write_res, RestoreReadbackOutcome::ExternalOverride) => {
+                let live = post_read.ok();
+                if let Some(e) = self.journal.entries.get_mut(key) {
+                    e.ownership_state = OwnershipState::ExternalOverride;
+                    e.pending_write = None;
+                    e.last_live_value = live;
+                }
+                let _ = self.save();
+                match write_res {
+                    Err(e) => Err(format!(
+                        "restore write {} failed and live state diverged: {}",
+                        entry_clone.target, e
+                    )),
+                    Ok(()) => Ok(false),
+                }
+            }
+            (write_res, RestoreReadbackOutcome::Unresolved) => {
+                if let Some(e) = self.journal.entries.get_mut(key) {
+                    e.ownership_state = OwnershipState::Unresolved;
+                    e.pending_write = None;
+                }
+                let _ = self.save();
+                match write_res {
+                    Err(e) => Err(format!("restore write {}: {}", entry_clone.target, e)),
+                    Ok(()) => Err(format!(
+                        "restore post-write read-back unresolved on {}",
+                        entry_clone.target
+                    )),
+                }
+            }
         }
-        self.save()?;
-        Ok(true)
     }
 
-    /// Performs live system recovery across all journaled entries.
+    /// Returns the typed `GameManagerJournalState` for a `gamemanager:<pkg>` entry if present
+    /// (or derivable from legacy `v3` `original_value` JSON + `"downscale:<ratio>"` marker).
+    pub fn gamemanager_state(&self, target: &str) -> Option<GameManagerJournalState> {
+        let entry = self.journal.entries.get(target)?;
+        if let Some(ref gm) = entry.gamemanager {
+            return Some(gm.clone());
+        }
+        let mut clone = entry.clone();
+        migrate_legacy_gamemanager_entry(&mut clone);
+        clone.gamemanager
+    }
+
+    /// Applies a GameManager downscale using typed semantic snapshot comparison (`original` vs
+    /// `applied`) and real post-write read-back. Never compares serialized JSON to `"downscale:*"`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_gamemanager_with_ops<FRead, FExec>(
+        &mut self,
+        target: &str,
+        live_snap: &crate::macro_orch::per_app::GameModeConfigSnapshot,
+        expected_applied: &crate::macro_orch::per_app::GameModeConfigSnapshot,
+        ratio_hundredths: u32,
+        marker: &str,
+        mut read_snap_fn: FRead,
+        mut exec_fn: FExec,
+    ) -> Result<crate::macro_orch::per_app::GameModeConfigSnapshot, String>
+    where
+        FRead: FnMut() -> Result<crate::macro_orch::per_app::GameModeConfigSnapshot, String>,
+        FExec: FnMut() -> Result<(), String>,
+    {
+        if self.journal.error_safe_mode {
+            return Err("Journal is in ErrorSafeMode; refusing new writes".to_string());
+        }
+        let boot_id = self.journal.boot_id.clone();
+        let orig_for_cycle = if let Some(existing) = self.journal.entries.get(target).cloned() {
+            match existing.ownership_state {
+                OwnershipState::ExternalOverride => {
+                    return Err(format!(
+                        "Target {} relinquished due to ExternalOverride",
+                        target
+                    ));
+                }
+                OwnershipState::Recovering | OwnershipState::RestorePending => {
+                    return Err(format!(
+                        "Target {} is in {:?} state; retry restore before re-applying",
+                        target, existing.ownership_state
+                    ));
+                }
+                OwnershipState::Owned | OwnershipState::Unresolved => {
+                    if let Some(gm) = self.gamemanager_state(target) {
+                        if live_snap.semantic_eq(&gm.applied) {
+                            if gm.requested_ratio_hundredths == ratio_hundredths {
+                                if let Some(e) = self.journal.entries.get_mut(target) {
+                                    e.ownership_state = OwnershipState::Owned;
+                                    e.gamemanager = Some(gm.clone());
+                                    e.confirmed_value = Some(marker.to_string());
+                                    e.last_live_value = None;
+                                    e.pending_write = None;
+                                }
+                                let _ = self.save();
+                                return Ok(gm.original);
+                            }
+                            gm.original
+                        } else if live_snap.semantic_eq(&gm.original) {
+                            live_snap.clone()
+                        } else {
+                            let obs = serde_json::to_string(&live_snap.normalized())
+                                .unwrap_or_else(|_| "unserializable".to_string());
+                            if let Some(e) = self.journal.entries.get_mut(target) {
+                                e.ownership_state = OwnershipState::ExternalOverride;
+                                e.last_live_value = Some(obs.clone());
+                                e.pending_write = None;
+                            }
+                            let _ = self.save();
+                            return Err(format!(
+                                "ExternalOverride detected on {} (live state differs from original and FAS-applied)",
+                                target
+                            ));
+                        }
+                    } else {
+                        live_snap.clone()
+                    }
+                }
+                OwnershipState::Restored => live_snap.clone(),
+            }
+        } else {
+            live_snap.clone()
+        };
+
+        let orig_json = serde_json::to_string(&orig_for_cycle.normalized())
+            .map_err(|e| format!("serialize GameManager original snapshot: {}", e))?;
+        let new_gm = GameManagerJournalState {
+            original: orig_for_cycle.normalized(),
+            applied: expected_applied.normalized(),
+            requested_ratio_hundredths: ratio_hundredths,
+        };
+        let generation = self.journal.next_generation;
+        self.journal.next_generation = generation.saturating_add(1);
+
+        let entry = JournalEntry {
+            target: target.to_string(),
+            kind: JournalKind::PersistentAndroidSetting,
+            boot_id,
+            daemon_instance_id: None,
+            original_value: orig_json.clone(),
+            confirmed_value: Some(marker.to_string()),
+            last_live_value: None,
+            pending_write: Some(PendingWrite {
+                previous_value: orig_json,
+                intended_value: marker.to_string(),
+                generation,
+            }),
+            ownership_state: OwnershipState::Owned,
+            thread_identity: None,
+            paired: None,
+            gamemanager: Some(new_gm.clone()),
+        };
+        self.journal.entries.insert(target.to_string(), entry);
+        self.save()?;
+
+        if let Err(err) = exec_fn() {
+            // Write failed before applying: verify live state via Apply decision table.
+            match read_snap_fn() {
+                Ok(post) if post.semantic_eq(&new_gm.original) => {
+                    if let Some(e) = self.journal.entries.get_mut(target) {
+                        e.ownership_state = OwnershipState::Restored;
+                        e.pending_write = None;
+                        e.last_live_value = None;
+                    }
+                    let _ = self.save();
+                }
+                Ok(post) if post.semantic_eq(&new_gm.applied) => {
+                    if let Some(e) = self.journal.entries.get_mut(target) {
+                        e.ownership_state = OwnershipState::Owned;
+                        e.pending_write = None;
+                        e.last_live_value = None;
+                    }
+                    let _ = self.save();
+                }
+                Ok(post) => {
+                    let obs = serde_json::to_string(&post.normalized()).ok();
+                    if let Some(e) = self.journal.entries.get_mut(target) {
+                        e.ownership_state = OwnershipState::ExternalOverride;
+                        e.pending_write = None;
+                        e.last_live_value = obs;
+                    }
+                    let _ = self.save();
+                }
+                Err(_) => {
+                    if let Some(e) = self.journal.entries.get_mut(target) {
+                        e.ownership_state = OwnershipState::Unresolved;
+                        e.pending_write = None;
+                    }
+                    let _ = self.save();
+                }
+            }
+            return Err(err);
+        }
+
+        // Read back & classify with Apply decision table.
+        match read_snap_fn() {
+            Ok(post) if post.semantic_eq(&new_gm.applied) => {
+                if let Some(e) = self.journal.entries.get_mut(target) {
+                    e.ownership_state = OwnershipState::Owned;
+                    e.confirmed_value = Some(marker.to_string());
+                    e.pending_write = None;
+                    e.last_live_value = None;
+                }
+                self.save()?;
+                Ok(new_gm.original)
+            }
+            Ok(post) if post.semantic_eq(&new_gm.original) => {
+                if let Some(e) = self.journal.entries.get_mut(target) {
+                    e.ownership_state = OwnershipState::Restored;
+                    e.pending_write = None;
+                    e.last_live_value = None;
+                }
+                let _ = self.save();
+                Err(format!(
+                    "Read-back mismatch on {}: live state remained at original after apply",
+                    target
+                ))
+            }
+            Ok(post) => {
+                let obs = serde_json::to_string(&post.normalized()).ok();
+                if let Some(e) = self.journal.entries.get_mut(target) {
+                    e.ownership_state = OwnershipState::ExternalOverride;
+                    e.pending_write = None;
+                    e.last_live_value = obs;
+                }
+                let _ = self.save();
+                Err(format!(
+                    "Read-back mismatch on {}: live state matched neither original nor applied",
+                    target
+                ))
+            }
+            Err(re) => {
+                if let Some(e) = self.journal.entries.get_mut(target) {
+                    e.ownership_state = OwnershipState::Unresolved;
+                    e.pending_write = None;
+                }
+                let _ = self.save();
+                Err(format!("Read-back failed on {}: {}", target, re))
+            }
+        }
+    }
+
+    /// Single journal-controlled GameManager restore path using typed semantic snapshot comparison.
+    /// Four live-state branches:
+    /// - equals `original` -> `Restored` (zero writes)
+    /// - equals `applied` -> restore `original` and verify (`Restored` on match, `RestorePending` on failure/stuck)
+    /// - differs from both -> `ExternalOverride` (fail-closed, zero writes)
+    /// - unreadable/unparseable -> `Unresolved` (never misclassified as `ExternalOverride` or success)
+    pub fn restore_gamemanager_entry_with_ops<FList, FExec>(
+        &mut self,
+        target: &str,
+        mut list_fn: FList,
+        mut exec_cmd_fn: FExec,
+    ) -> Result<bool, String>
+    where
+        FList: FnMut(&str) -> Result<(String, String), String>,
+        FExec: FnMut(&[String]) -> Result<(), String>,
+    {
+        let Some(entry_clone) = self.journal.entries.get(target).cloned() else {
+            return Ok(false);
+        };
+        if entry_clone.ownership_state == OwnershipState::Restored
+            || entry_clone.ownership_state == OwnershipState::ExternalOverride
+        {
+            return Ok(false);
+        }
+        let Some(gm) = self.gamemanager_state(target) else {
+            if let Some(e) = self.journal.entries.get_mut(target) {
+                e.ownership_state = OwnershipState::Unresolved;
+                e.pending_write = None;
+            }
+            let _ = self.save();
+            return Err(format!(
+                "GameManager entry {} missing typed snapshot metadata",
+                target
+            ));
+        };
+        let pkg = target.strip_prefix("gamemanager:").unwrap_or(target);
+        let live_snap = match list_fn(pkg)
+            .and_then(|(m, c)| crate::macro_orch::per_app::parse_gamemanager_snapshot(&m, &c))
+        {
+            Ok(s) => s,
+            Err(err) => {
+                if let Some(e) = self.journal.entries.get_mut(target) {
+                    e.ownership_state = OwnershipState::Unresolved;
+                    e.pending_write = None;
+                }
+                let _ = self.save();
+                return Err(format!(
+                    "GameManager read-back unresolved on {}: {}",
+                    target, err
+                ));
+            }
+        };
+
+        if live_snap.semantic_eq(&gm.original) {
+            if let Some(e) = self.journal.entries.get_mut(target) {
+                e.ownership_state = OwnershipState::Restored;
+                e.pending_write = None;
+                e.last_live_value = None;
+            }
+            let _ = self.save();
+            return Ok(true);
+        }
+
+        if !live_snap.semantic_eq(&gm.applied) {
+            let obs = serde_json::to_string(&live_snap.normalized()).ok();
+            if let Some(e) = self.journal.entries.get_mut(target) {
+                e.ownership_state = OwnershipState::ExternalOverride;
+                e.pending_write = None;
+                e.last_live_value = obs;
+            }
+            let _ = self.save();
+            return Ok(false);
+        }
+
+        let gen = self.journal.next_generation;
+        self.journal.next_generation = gen.saturating_add(1);
+        let orig_json = serde_json::to_string(&gm.original).unwrap_or_default();
+        let live_json = serde_json::to_string(&live_snap.normalized()).unwrap_or_default();
+        if let Some(e) = self.journal.entries.get_mut(target) {
+            e.ownership_state = OwnershipState::Recovering;
+            e.gamemanager = Some(gm.clone());
+            e.pending_write = Some(PendingWrite {
+                previous_value: live_json.clone(),
+                intended_value: orig_json,
+                generation: gen,
+            });
+        }
+        self.save()?;
+
+        if let Err(err) = crate::macro_orch::per_app::restore_gamemanager_snapshot_with_ops(
+            pkg,
+            &gm.original,
+            &mut exec_cmd_fn,
+        ) {
+            self.record_partial_restore(target, Some(&live_json));
+            return Err(format!("GameManager restore failed on {}: {}", target, err));
+        }
+
+        match list_fn(pkg)
+            .and_then(|(m, c)| crate::macro_orch::per_app::parse_gamemanager_snapshot(&m, &c))
+        {
+            Ok(post) if post.semantic_eq(&gm.original) => {
+                if let Some(e) = self.journal.entries.get_mut(target) {
+                    e.ownership_state = OwnershipState::Restored;
+                    e.pending_write = None;
+                    e.last_live_value = None;
+                }
+                self.save()?;
+                Ok(true)
+            }
+            Ok(post) if post.semantic_eq(&gm.applied) => {
+                let obs = serde_json::to_string(&post.normalized()).ok();
+                self.record_partial_restore(target, obs.as_deref());
+                Err(format!(
+                    "GameManager restore read-back still at applied state on {}",
+                    target
+                ))
+            }
+            Ok(post) => {
+                let obs = serde_json::to_string(&post.normalized()).ok();
+                if let Some(e) = self.journal.entries.get_mut(target) {
+                    e.ownership_state = OwnershipState::ExternalOverride;
+                    e.pending_write = None;
+                    e.last_live_value = obs;
+                }
+                let _ = self.save();
+                Ok(false)
+            }
+            Err(re) => {
+                if let Some(e) = self.journal.entries.get_mut(target) {
+                    e.ownership_state = OwnershipState::Unresolved;
+                    e.pending_write = None;
+                }
+                let _ = self.save();
+                Err(format!(
+                    "GameManager post-restore read-back unresolved on {}: {}",
+                    target, re
+                ))
+            }
+        }
+    }
+
+    /// Performs live system recovery across all journaled entries using real read-back
+    /// (no faked `gamemanager:` `confirmed_value` reads or `"__GAMEMANAGER_SNAP__"` sentinels).
     pub fn recover_all_real(&mut self) -> RecoveryReport {
         let boot_id = read_current_boot_id();
         self.recover_all_with_ops(
             &boot_id,
-            |entry, target| {
-                if target.starts_with("gamemanager:") {
-                    return Ok(entry
-                        .confirmed_value
-                        .clone()
-                        .unwrap_or_else(|| entry.original_value.clone()));
-                }
-                read_real_target(entry.kind, target)
-            },
+            |entry, target| read_real_target(entry.kind, target),
             |entry, target, val| write_real_target(entry.kind, target, val),
             verify_real_thread_identity,
         )
@@ -457,6 +1232,12 @@ impl JournalManager {
                     target
                 ));
             }
+            if existing.ownership_state == OwnershipState::RestorePending {
+                return Err(format!(
+                    "Target {} is in RestorePending state; retry restore before re-applying",
+                    target
+                ));
+            }
             if existing.ownership_state == OwnershipState::Owned {
                 let expected = existing
                     .confirmed_value
@@ -465,6 +1246,7 @@ impl JournalManager {
                     .to_string();
                 if current != expected {
                     existing.ownership_state = OwnershipState::ExternalOverride;
+                    existing.last_live_value = Some(current.clone());
                     existing.pending_write = None;
                     let _ = self.save();
                     return Err(format!(
@@ -480,7 +1262,13 @@ impl JournalManager {
                 existing.kind = kind;
                 existing.original_value = current.clone();
                 existing.confirmed_value = None;
+                existing.last_live_value = None;
                 existing.boot_id = boot_id.clone();
+                existing.daemon_instance_id = if kind == JournalKind::EphemeralThread {
+                    Some(self.daemon_instance_id.clone())
+                } else {
+                    None
+                };
                 existing.ownership_state = OwnershipState::Owned;
                 existing.thread_identity = thread_identity.clone();
                 if current == intended_value {
@@ -497,12 +1285,19 @@ impl JournalManager {
                     target: target.to_string(),
                     kind,
                     boot_id,
+                    daemon_instance_id: if kind == JournalKind::EphemeralThread {
+                        Some(self.daemon_instance_id.clone())
+                    } else {
+                        None
+                    },
                     original_value: current.clone(),
                     confirmed_value: None,
+                    last_live_value: None,
                     pending_write: None,
                     ownership_state: OwnershipState::Owned,
                     thread_identity,
                     paired: None,
+                    gamemanager: None,
                 },
             );
         }
@@ -519,26 +1314,91 @@ impl JournalManager {
         }
         self.save()?;
 
-        // Step 5: Perform target write
-        write_fn(intended_value)?;
+        // Step 5: Perform target write (handle errors via Apply decision table; never leave dangling pending_write)
+        let write_err = write_fn(intended_value).err();
 
-        // Step 6: Read back and verify written value
-        let readback = read_fn()?;
-        if readback != intended_value {
-            return Err(format!(
-                "Read-back mismatch on {} (intended '{}', actual '{}')",
-                target, intended_value, readback
-            ));
-        }
+        // Step 6: Read back and classify strictly via Apply decision table
+        let readback_res = read_fn();
+        let orig_for_apply = self
+            .journal
+            .entries
+            .get(target)
+            .map(|e| e.original_value.clone())
+            .unwrap_or_default();
+        let outcome = classify_apply_readback(
+            readback_res.as_deref().map_err(String::as_str),
+            &orig_for_apply,
+            intended_value,
+            &[],
+        );
 
-        // Step 7: Promote intended -> confirmed, clear pending_write, persist/fsync
-        if let Some(entry) = self.journal.entries.get_mut(target) {
-            entry.confirmed_value = Some(intended_value.to_string());
-            entry.pending_write = None;
-            entry.ownership_state = OwnershipState::Owned;
+        match outcome {
+            ApplyReadbackOutcome::ConfirmedApplied => {
+                if let Some(entry) = self.journal.entries.get_mut(target) {
+                    entry.confirmed_value = Some(intended_value.to_string());
+                    entry.pending_write = None;
+                    entry.last_live_value = None;
+                    entry.ownership_state = OwnershipState::Owned;
+                }
+                self.save()?;
+                if let Some(e) = write_err {
+                    Err(e)
+                } else {
+                    Ok(())
+                }
+            }
+            ApplyReadbackOutcome::RevertedToOriginal => {
+                if let Some(entry) = self.journal.entries.get_mut(target) {
+                    entry.ownership_state = OwnershipState::Restored;
+                    entry.pending_write = None;
+                    entry.last_live_value = None;
+                }
+                let _ = self.save();
+                if let Some(e) = write_err {
+                    Err(e)
+                } else {
+                    Err(format!(
+                        "Read-back mismatch on {} (intended '{}', actual '{}')",
+                        target,
+                        intended_value,
+                        readback_res.unwrap_or_default()
+                    ))
+                }
+            }
+            ApplyReadbackOutcome::ExternalOverride => {
+                let actual = readback_res.unwrap_or_default();
+                if let Some(entry) = self.journal.entries.get_mut(target) {
+                    entry.ownership_state = OwnershipState::ExternalOverride;
+                    entry.pending_write = None;
+                    entry.last_live_value = Some(actual.clone());
+                }
+                let _ = self.save();
+                if let Some(e) = write_err {
+                    Err(e)
+                } else {
+                    Err(format!(
+                        "Read-back mismatch on {} (intended '{}', actual '{}'); marked ExternalOverride",
+                        target, intended_value, actual
+                    ))
+                }
+            }
+            ApplyReadbackOutcome::Unresolved => {
+                if let Some(entry) = self.journal.entries.get_mut(target) {
+                    entry.ownership_state = OwnershipState::Unresolved;
+                    entry.pending_write = None;
+                }
+                let _ = self.save();
+                if let Some(e) = write_err {
+                    Err(e)
+                } else {
+                    Err(format!(
+                        "Read-back failed on {}: {}",
+                        target,
+                        readback_res.err().unwrap_or_default()
+                    ))
+                }
+            }
         }
-        self.save()?;
-        Ok(())
     }
 
     /// Executes a group-level `PairedAndroidSetting` two-phase transaction (for ANGLE pkgs/values).
@@ -619,8 +1479,10 @@ impl JournalManager {
                 target: group_key.to_string(),
                 kind: JournalKind::PairedAndroidSetting,
                 boot_id,
+                daemon_instance_id: None,
                 original_value: format!("{}||{}", orig_a, orig_b),
                 confirmed_value: None,
+                last_live_value: None,
                 pending_write: Some(PendingWrite {
                     previous_value: format!("{}||{}", cur_a, cur_b),
                     intended_value: format!("{}||{}", intended_a, intended_b),
@@ -640,6 +1502,7 @@ impl JournalManager {
                     valid_intermediates: intermediates,
                     pending_gen: Some(generation),
                 }),
+                gamemanager: None,
             },
         );
         self.save()?;
@@ -713,8 +1576,17 @@ impl JournalManager {
                 continue;
             }
 
-            // Same-boot thread identity check prevents modifying reused TIDs
+            // Single-daemon-lifetime EphemeralThread contract: retire entries from prior boot
+            // or prior daemon instance without issuing any setpriority/ioprio_set calls.
             if entry_clone.kind == JournalKind::EphemeralThread {
+                let stale_instance = cross_boot
+                    || entry_clone.daemon_instance_id.as_deref()
+                        != Some(self.daemon_instance_id.as_str());
+                if stale_instance {
+                    to_discard.push(key);
+                    report.discarded_ephemeral += 1;
+                    continue;
+                }
                 if let Some(ref ident) = entry_clone.thread_identity {
                     if !verify_thread(ident) {
                         to_discard.push(key);
@@ -751,6 +1623,13 @@ impl JournalManager {
                         report.external_overrides += 1;
                         continue;
                     }
+                    if entry_clone.target.starts_with("gamemanager:") {
+                        if let Some(ent) = self.journal.entries.get_mut(&key) {
+                            ent.ownership_state = OwnershipState::Unresolved;
+                            ent.pending_write = None;
+                        }
+                        let _ = self.save();
+                    }
                     report
                         .errors
                         .push(format!("recover read {}: {}", entry_clone.target, e));
@@ -758,30 +1637,147 @@ impl JournalManager {
                 }
             };
 
-            if cur_val == entry_clone.original_value {
+            // Typed semantic comparison for gamemanager:* entries (never compare JSON to "downscale:<ratio>")
+            if entry_clone.target.starts_with("gamemanager:") {
+                let Some(gm) = self.gamemanager_state(&key) else {
+                    if let Some(ent) = self.journal.entries.get_mut(&key) {
+                        ent.ownership_state = OwnershipState::Unresolved;
+                        ent.pending_write = None;
+                    }
+                    let _ = self.save();
+                    report.errors.push(format!(
+                        "recover {}: missing typed GameManager snapshot metadata",
+                        entry_clone.target
+                    ));
+                    continue;
+                };
+                let Ok(live_snap) = serde_json::from_str::<
+                    crate::macro_orch::per_app::GameModeConfigSnapshot,
+                >(&cur_val) else {
+                    if let Some(ent) = self.journal.entries.get_mut(&key) {
+                        ent.ownership_state = OwnershipState::Unresolved;
+                        ent.pending_write = None;
+                    }
+                    let _ = self.save();
+                    report.errors.push(format!(
+                        "recover read {}: unparseable GameManager snapshot",
+                        entry_clone.target
+                    ));
+                    continue;
+                };
+                if live_snap.semantic_eq(&gm.original) {
+                    if let Some(e) = self.journal.entries.get_mut(&key) {
+                        e.ownership_state = OwnershipState::Restored;
+                        e.pending_write = None;
+                        e.last_live_value = None;
+                    }
+                    let _ = self.save();
+                    report.restored += 1;
+                    continue;
+                }
+                if !live_snap.semantic_eq(&gm.applied) {
+                    let obs = serde_json::to_string(&live_snap.normalized()).ok();
+                    if let Some(e) = self.journal.entries.get_mut(&key) {
+                        e.ownership_state = OwnershipState::ExternalOverride;
+                        e.pending_write = None;
+                        e.last_live_value = obs;
+                    }
+                    let _ = self.save();
+                    report.external_overrides += 1;
+                    continue;
+                }
+                // Live matches FAS-applied semantic state -> restore original snapshot
+                let orig_json = serde_json::to_string(&gm.original).unwrap_or_default();
+                let gen = self.journal.next_generation;
+                self.journal.next_generation = gen.saturating_add(1);
+                if let Some(e) = self.journal.entries.get_mut(&key) {
+                    e.ownership_state = OwnershipState::Recovering;
+                    e.gamemanager = Some(gm.clone());
+                    e.pending_write = Some(PendingWrite {
+                        previous_value: cur_val.clone(),
+                        intended_value: orig_json.clone(),
+                        generation: gen,
+                    });
+                }
+                if let Err(e) = self.save() {
+                    report.errors.push(e);
+                    continue;
+                }
+                if let Err(e) = write_fn(&entry_clone, &entry_clone.target, &orig_json) {
+                    self.record_partial_restore(&key, Some(&cur_val));
+                    report
+                        .errors
+                        .push(format!("recover write {}: {}", entry_clone.target, e));
+                    continue;
+                }
                 if let Some(e) = self.journal.entries.get_mut(&key) {
                     e.ownership_state = OwnershipState::Restored;
                     e.pending_write = None;
+                    e.last_live_value = None;
                 }
-                let _ = self.save();
+                if let Err(e) = self.save() {
+                    report.errors.push(e);
+                    continue;
+                }
                 report.restored += 1;
                 continue;
             }
 
-            let is_confirmed = entry_clone.confirmed_value.as_deref() == Some(cur_val.as_str());
-            let is_pending = entry_clone
-                .pending_write
-                .as_ref()
-                .is_some_and(|pw| cur_val == pw.previous_value || cur_val == pw.intended_value);
-
-            if !is_confirmed && !is_pending {
-                if let Some(e) = self.journal.entries.get_mut(&key) {
-                    e.ownership_state = OwnershipState::ExternalOverride;
-                    e.pending_write = None;
+            let intermediates = collect_restore_intermediates(&entry_clone);
+            let inter_refs: Vec<&str> = intermediates.iter().map(String::as_str).collect();
+            let validated_val = match validate_live_value_for_target(&entry_clone.target, &cur_val)
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    if let Some(ent) = self.journal.entries.get_mut(&key) {
+                        ent.ownership_state = OwnershipState::Unresolved;
+                        ent.pending_write = None;
+                    }
+                    let _ = self.save();
+                    report
+                        .errors
+                        .push(format!("recover read {}: {}", entry_clone.target, e));
+                    continue;
                 }
-                let _ = self.save();
-                report.external_overrides += 1;
-                continue;
+            };
+            match classify_restore_readback(
+                Ok(&validated_val),
+                &entry_clone.original_value,
+                entry_clone.confirmed_value.as_deref(),
+                &inter_refs,
+            ) {
+                RestoreReadbackOutcome::RestoredToOriginal => {
+                    if let Some(e) = self.journal.entries.get_mut(&key) {
+                        e.ownership_state = OwnershipState::Restored;
+                        e.pending_write = None;
+                        e.last_live_value = None;
+                    }
+                    let _ = self.save();
+                    report.restored += 1;
+                    continue;
+                }
+                RestoreReadbackOutcome::ExternalOverride => {
+                    if let Some(e) = self.journal.entries.get_mut(&key) {
+                        e.ownership_state = OwnershipState::ExternalOverride;
+                        e.last_live_value = Some(validated_val);
+                        e.pending_write = None;
+                    }
+                    let _ = self.save();
+                    report.external_overrides += 1;
+                    continue;
+                }
+                RestoreReadbackOutcome::Unresolved => {
+                    if let Some(e) = self.journal.entries.get_mut(&key) {
+                        e.ownership_state = OwnershipState::Unresolved;
+                        e.pending_write = None;
+                    }
+                    let _ = self.save();
+                    report
+                        .errors
+                        .push(format!("recover unresolved on {}", entry_clone.target));
+                    continue;
+                }
+                RestoreReadbackOutcome::RestorePending => {}
             }
 
             // Journal recovery transition before writing original_value
@@ -790,7 +1786,7 @@ impl JournalManager {
             if let Some(e) = self.journal.entries.get_mut(&key) {
                 e.ownership_state = OwnershipState::Recovering;
                 e.pending_write = Some(PendingWrite {
-                    previous_value: cur_val,
+                    previous_value: validated_val.clone(),
                     intended_value: entry_clone.original_value.clone(),
                     generation: gen,
                 });
@@ -805,6 +1801,7 @@ impl JournalManager {
                 &entry_clone.target,
                 &entry_clone.original_value,
             ) {
+                self.record_partial_restore(&key, Some(&validated_val));
                 report.errors.push(format!(
                     "recover write {}={}: {}",
                     entry_clone.target, entry_clone.original_value, e
@@ -1029,8 +2026,10 @@ pub fn read_real_target(kind: JournalKind, target: &str) -> Result<String, Strin
             }
         }
         JournalKind::PersistentAndroidSetting | JournalKind::PairedAndroidSetting => {
-            if target.starts_with("gamemanager:") {
-                return Ok("__GAMEMANAGER_SNAP__".to_string());
+            if let Some(pkg) = target.strip_prefix("gamemanager:") {
+                let snap = crate::macro_orch::per_app::read_gamemanager_snapshot_real(pkg)?;
+                return serde_json::to_string(&snap.normalized())
+                    .map_err(|e| format!("serialize live GameManager snapshot {}: {}", pkg, e));
             }
             let (ns, key) = target.split_once(':').unwrap_or(("global", target));
             let out = std::process::Command::new("settings")
@@ -1086,15 +2085,15 @@ pub fn write_real_target(kind: JournalKind, target: &str, value: &str) -> Result
         }
         JournalKind::PersistentAndroidSetting | JournalKind::PairedAndroidSetting => {
             if let Some(pkg) = target.strip_prefix("gamemanager:") {
-                if let Ok(snap) = serde_json::from_str::<
-                    crate::macro_orch::per_app::GameModeConfigSnapshot,
-                >(value)
-                {
-                    return crate::macro_orch::per_app::restore_gamemanager_snapshot_real(
-                        pkg, &snap,
-                    );
-                }
-                return Ok(());
+                let snap =
+                    serde_json::from_str::<crate::macro_orch::per_app::GameModeConfigSnapshot>(
+                        value,
+                    )
+                    .map_err(|e| format!("invalid GameManager snapshot JSON for {}: {}", pkg, e))?;
+                return crate::macro_orch::per_app::restore_gamemanager_snapshot_real(pkg, &snap);
+            }
+            if target == "global:zen_mode" {
+                return crate::macro_orch::per_app::write_dnd_mode_real(value);
             }
             let (ns, key) = target.split_once(':').unwrap_or(("global", target));
             let jval = JournalValue::parse_android_setting_output(value);

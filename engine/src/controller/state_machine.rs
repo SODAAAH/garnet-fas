@@ -7,6 +7,40 @@ use crate::types::{
     OperatingMode, OwnershipMode, ThermalStage, ThermalTelemetry,
 };
 
+/// Single shared source of truth for `ThermalLimited` recovery blockers.
+/// Returns every domain/condition currently blocking exit from `ThermalLimited` using the
+/// exact configured warning thresholds and `recovery_hysteresis_c`.
+pub fn evaluate_thermal_recovery_blockers(
+    thermal: &ThermalTelemetry,
+    gpu: &GpuTelemetry,
+    thermal_cfg: &ThermalConfig,
+) -> Vec<&'static str> {
+    let hyst = thermal_cfg.recovery_hysteresis_c;
+    let mut blockers = Vec::new();
+    if thermal.thermal_throttling_active {
+        blockers.push("thermal_throttling_active");
+    }
+    if gpu.thermal_pwrlevel != 0 {
+        blockers.push("gpu_thermal_pwrlevel");
+    }
+    if thermal.sensor_confidence == MetricConfidence::Unavailable {
+        blockers.push("sensor_confidence_unavailable");
+    }
+    if thermal.cpu_max_c > (thermal_cfg.cpu_warn_temp_c - hyst) {
+        blockers.push("cpu");
+    }
+    if thermal.gpu_max_c > (thermal_cfg.gpu_warn_temp_c - hyst) {
+        blockers.push("gpu");
+    }
+    if thermal.skin_c > (thermal_cfg.skin_warn_temp_c - hyst) {
+        blockers.push("skin");
+    }
+    if thermal.battery_c > (thermal_cfg.battery_warn_temp_c - hyst) {
+        blockers.push("battery");
+    }
+    blockers
+}
+
 #[derive(Debug, Clone)]
 pub struct ControllerDecision {
     pub state: ControllerState,
@@ -425,6 +459,10 @@ impl FasController {
 
         // Thermal protection strictly overrides target FPS
         if bottleneck == BottleneckClass::ThermalLimited {
+            let blockers = evaluate_thermal_recovery_blockers(thermal, gpu, thermal_cfg)
+                .into_iter()
+                .map(str::to_string)
+                .collect();
             self.reset_actuation();
             self.bad_streak = 0;
             self.good_streak = 0;
@@ -445,6 +483,7 @@ impl FasController {
                     effective_profile: self.effective_profile,
                     per_game_override_active: self.per_game_override_active,
                     thermal_taper_scale: thermal.thermal_taper_scale,
+                    thermal_recovery_blockers: blockers,
                     ..Default::default()
                 },
             };
@@ -452,15 +491,8 @@ impl FasController {
 
         // Hysteresis out of ThermalLimited: all four thermal domains + throttling indicators must clear
         if self.state == ControllerState::ThermalLimited {
-            let hyst = thermal_cfg.recovery_hysteresis_c;
-            let cool_enough = !thermal.thermal_throttling_active
-                && gpu.thermal_pwrlevel == 0
-                && thermal.sensor_confidence != MetricConfidence::Unavailable
-                && thermal.cpu_max_c <= (thermal_cfg.cpu_warn_temp_c - hyst)
-                && thermal.gpu_max_c <= (thermal_cfg.gpu_warn_temp_c - hyst)
-                && thermal.skin_c <= (thermal_cfg.skin_warn_temp_c - hyst)
-                && thermal.battery_c <= (thermal_cfg.battery_warn_temp_c - hyst);
-            if !cool_enough {
+            let blockers = evaluate_thermal_recovery_blockers(thermal, gpu, thermal_cfg);
+            if !blockers.is_empty() {
                 return ControllerDecision {
                     state: ControllerState::ThermalLimited,
                     bottleneck: BottleneckClass::ThermalLimited,
@@ -473,6 +505,10 @@ impl FasController {
                         effective_profile: self.effective_profile,
                         per_game_override_active: self.per_game_override_active,
                         thermal_taper_scale: thermal.thermal_taper_scale,
+                        thermal_recovery_blockers: blockers
+                            .into_iter()
+                            .map(str::to_string)
+                            .collect(),
                         ..Default::default()
                     },
                 };

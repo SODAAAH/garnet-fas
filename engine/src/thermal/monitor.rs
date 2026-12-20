@@ -1,5 +1,5 @@
 use crate::config::{FasConfig, ThermalConfig};
-use crate::types::{MetricConfidence, ThermalStage, ThermalTelemetry};
+use crate::types::{BatteryPowerDirection, MetricConfidence, ThermalStage, ThermalTelemetry};
 use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
@@ -85,96 +85,91 @@ impl DomainSlope {
     }
 }
 
+/// Deterministic zero-current deadband in microamperes (`10 mA`, ~`0.04 W` at `4.0 V`).
+/// Above fuel-gauge LSB noise on `garnet` while preserving real trickle-charge and draw readings.
+pub const BATTERY_ZERO_CURRENT_DEADBAND_UA: i64 = 10_000;
+const BATTERY_MAX_VALID_WATTS: f32 = 45.0;
+
 #[derive(Default, Debug, Clone)]
 struct ThermalSlopeTracker {
     cpu: DomainSlope,
     gpu: DomainSlope,
     skin: DomainSlope,
     battery: DomainSlope,
-    current_is_ua: bool,
-    last_battery_pct: Option<u32>,
-    pct_drop_streak: u32,
 }
 
-impl ThermalSlopeTracker {
-    fn observe_battery_pct(&mut self, pct: Option<u32>) -> bool {
-        if let Some(p) = pct {
-            if let Some(prev) = self.last_battery_pct {
-                if p < prev {
-                    self.pct_drop_streak = self.pct_drop_streak.saturating_add(1);
-                } else if p > prev {
-                    self.pct_drop_streak = 0;
-                }
-            }
-            self.last_battery_pct = Some(p);
-        }
-        self.pct_drop_streak > 0
+/// Computes battery-side power magnitude (`V * |I|`) and status-aware direction using
+/// `garnet`'s verified Linux `power_supply` sysfs ABI units (`current_now` in `µA`,
+/// `voltage_now` in `µV`).
+///
+/// Rules:
+/// - Missing or invalid `current_now` / `voltage_now` (or non-positive voltage / out-of-range
+///   power) -> `(0.0, Unavailable)`. Never fabricates `0.0 W` for missing telemetry.
+/// - Valid `|current_ua| <= BATTERY_ZERO_CURRENT_DEADBAND_UA` -> `(0.0, Zero)`.
+/// - `Charging` above deadband -> `(watts, Charging)` regardless of current sign (on `garnet`,
+///   charging current is observed negative, e.g. `-5.66 A`).
+/// - `Discharging` above deadband -> `(watts, Discharging)`.
+/// - `Not charging` / `Full` above deadband -> `(watts, Unavailable)` (honest: never blindly
+///   forces `0.0 W` when significant current is present and direction cannot be established).
+///
+/// Battery-side `V * I` measures battery pack inflow/outflow only — never charger input power
+/// or isolated SoC TDP.
+pub fn compute_battery_power(
+    status: &str,
+    current_ua: Option<i64>,
+    voltage_uv: Option<i64>,
+) -> (f32, BatteryPowerDirection) {
+    let (Some(curr_ua), Some(volt_uv)) = (current_ua, voltage_uv) else {
+        return (0.0, BatteryPowerDirection::Unavailable);
+    };
+    if volt_uv <= 0 {
+        return (0.0, BatteryPowerDirection::Unavailable);
     }
-
-    fn observe_current_unit(&mut self, current_raw: Option<i64>) -> bool {
-        if let Some(c) = current_raw {
-            if c.unsigned_abs() > 20_000 {
-                self.current_is_ua = true;
-            }
-        }
-        self.current_is_ua
+    let abs_ua = curr_ua.unsigned_abs();
+    if abs_ua <= BATTERY_ZERO_CURRENT_DEADBAND_UA as u64 {
+        return (0.0, BatteryPowerDirection::Zero);
     }
+    let volts = volt_uv as f64 / 1_000_000.0;
+    let amps = abs_ua as f64 / 1_000_000.0;
+    let watts = (volts * amps) as f32;
+    if !watts.is_finite() || watts > BATTERY_MAX_VALID_WATTS {
+        return (0.0, BatteryPowerDirection::Unavailable);
+    }
+    let status_lower = status.trim().to_ascii_lowercase();
+    let dir = if status_lower.contains("discharging") {
+        BatteryPowerDirection::Discharging
+    } else if status_lower.contains("not charging") || status_lower.contains("full") {
+        BatteryPowerDirection::Unavailable
+    } else if status_lower.contains("charging") {
+        BatteryPowerDirection::Charging
+    } else {
+        BatteryPowerDirection::Unavailable
+    };
+    (watts, dir)
 }
 
-/// Computes battery discharge power in Watts using sticky unit scaling (`µA` once any sample
-/// exceeds `20_000`) and net-drain detection when USB is attached during heavy load.
+/// Legacy compatibility wrapper returning battery-side power magnitude in Watts (`0.0` when
+/// unavailable or within zero-current deadband). Prefer `compute_battery_power()`.
 pub fn compute_battery_watts_with_context(
     status: &str,
-    current_raw: Option<i64>,
-    voltage_raw: Option<i64>,
-    pct_dropping: bool,
-    sticky_ua: bool,
+    current_ua: Option<i64>,
+    voltage_uv: Option<i64>,
+    _pct_dropping: bool,
+    _sticky_ua: bool,
 ) -> f32 {
-    let status_lower = status.to_ascii_lowercase();
-    if status_lower.contains("full") {
-        return 0.0;
-    }
-    let (Some(curr), Some(volt)) = (current_raw, voltage_raw) else {
-        return 0.0;
-    };
-    if curr == 0 || volt <= 0 {
-        return 0.0;
-    }
-    let is_charging_label =
-        status_lower.contains("charging") && !status_lower.contains("discharging");
-    // When OS reports "Charging", return 0.0 W unless battery is clearly experiencing net discharge
-    // (either negative signed current indicating outflow or battery % actively dropping).
-    if is_charging_label && !pct_dropping && curr > 0 {
-        return 0.0;
-    }
-    let abs_v = volt.unsigned_abs() as f64;
-    let volts = if abs_v > 100_000.0 {
-        abs_v / 1_000_000.0 // uV -> V
-    } else if abs_v > 100.0 {
-        abs_v / 1_000.0 // mV -> V
-    } else {
-        abs_v
-    };
-    let abs_c = curr.unsigned_abs() as f64;
-    let amps = if sticky_ua || abs_c > 10_000.0 {
-        abs_c / 1_000_000.0 // uA -> A (sticky once > 20,000 observed)
-    } else {
-        abs_c / 1_000.0 // mA -> A
-    };
-    let watts = (volts * amps) as f32;
-    if watts.is_finite() && (0.0..=45.0).contains(&watts) {
-        watts
-    } else {
-        0.0
+    let (watts, dir) = compute_battery_power(status, current_ua, voltage_uv);
+    match dir {
+        BatteryPowerDirection::Unavailable => 0.0,
+        _ => watts,
     }
 }
 
 pub fn compute_battery_watts(
     status: &str,
-    current_raw: Option<i64>,
-    voltage_raw: Option<i64>,
+    current_ua: Option<i64>,
+    voltage_uv: Option<i64>,
 ) -> f32 {
-    compute_battery_watts_with_context(status, current_raw, voltage_raw, false, false)
+    compute_battery_watts_with_context(status, current_ua, voltage_uv, false, false)
 }
 
 pub fn should_include_thermal_zone(kind: &str, mode: Option<&str>) -> bool {
@@ -443,27 +438,11 @@ impl ThermalMonitor {
         let battery_voltage_uv = fs::read_to_string("/sys/class/power_supply/battery/voltage_now")
             .ok()
             .and_then(|s| s.trim().parse::<i64>().ok());
-        let (pct_dropping, sticky_ua) = if let Ok(mut sl) = self.slopes.lock() {
-            (
-                sl.observe_battery_pct(battery_level_pct),
-                sl.observe_current_unit(battery_current_ua),
-            )
-        } else {
-            (false, false)
-        };
-        let battery_watts = compute_battery_watts_with_context(
-            &battery_status,
-            battery_current_ua,
-            battery_voltage_uv,
-            pct_dropping,
-            sticky_ua,
-        );
+        let (battery_watts, battery_power_dir) =
+            compute_battery_power(&battery_status, battery_current_ua, battery_voltage_uv);
         let ctx_cpu = if cpu_valid { Some(cpu_max_c) } else { None };
-        let ctx_watts = if battery_watts > 0.0 {
-            Some(battery_watts)
-        } else {
-            None
-        };
+        let ctx_watts =
+            (battery_power_dir != BatteryPowerDirection::Unavailable).then_some(battery_watts);
         let (cpu_rate, gpu_rate, skin_rate, batt_rate, stale_sensor_count) =
             if let Ok(mut sl) = self.slopes.lock() {
                 let (cr, cs) = sl
@@ -618,6 +597,7 @@ impl ThermalMonitor {
             predictive_taper_active,
             battery_voltage_uv,
             battery_watts,
+            battery_power_dir,
             thermal_stage,
             stage2_supported: false,
             stale_sensor_count,

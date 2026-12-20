@@ -1,5 +1,53 @@
 # Changelog — Garnet FAS
 
+## v3.2.2 (2026-12-20) — Ownership, Restoration, Android 16 DND, Battery Polarity & Telemetry Hotfix
+
+Synchronized hotfix release for Engine (`garnet-fasd` `v3.2.2`), Manager (`v3.2.2`, `versionCode = 322`), and KernelSU module (`v3.2.2`). Thermal thresholds, `recovery_hysteresis_c`, `thermal_taper_scale` math, WALT `hispeed_load` write behavior, PID/controller tuning, and `ThermalLimited` entry/exit policy remain unchanged pending live data from the new CSV telemetry columns.
+
+### What Changed
+- **Thread Priority (`ioprio`) & Single-Daemon-Lifetime `EphemeralThread` Contract:**
+  - Normalizes Linux 5.10 default `IOPRIO_CLASS_NONE | 4` to `0` for `SYS_IOPRIO_SET` while preserving explicit classes (`BE/0`, `BE/4`) and canonicalizing `{0, 4}` on read-back.
+  - Retains thread-priority snapshots on partial/failed restore and records `RestorePending` with actual live values instead of leaving stale `Owned` boost markers that triggered self-inflicted `ExternalOverride`.
+  - **Scope & crash-persistence caveat:** `EphemeralThread` (`nice`/`ioprio`) recovery is strictly guaranteed within a **single daemon lifetime** (`boot_id` + `daemon_instance_id`). On startup, prior-boot and prior-instance `ephemeral_thread` entries are retired without writes (with explicit startup count logging); if `garnet-fasd` crashes mid-session, `nice`/`ioprio` modifications on surviving game threads may persist until those threads exit. Persistent Android settings and `gamemanager:*` entries are never pruned on restart.
+- **GameManager Typed Journal Lifecycle (`schema_version = 4`) & Retry Suppression:**
+  - Bumps `recovery_journal.json` to `schema_version = 4` with typed `original` / `applied` GameManager semantic snapshots.
+  - **Atomic migration & downgrade procedure:** Existing `v3` journals are validated and backed up to `recovery_journal.v3.bak` before atomic migration (`temp + fsync + rename`). Unrecognized future schema versions (`> 4`) fail closed without mutating the file. Older binaries (`<= v3.2.1`) do not understand `schema_version = 4` and must not rewrite it; to downgrade safely, restore all owned settings under `v3.2.2` (or run `--restore-backup`) first before replacing the binary and removing the `v4` journal.
+  - Routes all GameManager restores through `JournalManager`, removes faked `confirmed_value` reads and the `"__GAMEMANAGER_SNAP__"` sentinel, caches relinquished `ExternalOverride` targets to stop per-tick `cmd game list-*` loops, enforces bounded exponential backoff for `Unresolved` state, and logs ownership changes on state transitions only.
+- **Transactional Read-Back & Android 16 DND (`cmd notification set_dnd`):**
+  - Implements separate Apply vs. Restore read-back decision tables so recorded intermediate partial-restore states remain `RestorePending` (never `ExternalOverride`), `pending_write` is never left dangling on a stale `Owned` marker, and unreadable live state becomes `Unresolved`.
+  - Routes `global:zen_mode` writes through `cmd notification set_dnd priority` / `off` while keeping the strict `zen_mode == 0` precondition, verifying read-back, and retaining `active_dnd = true` when restore is `RestorePending` or `Unresolved`.
+  - **Deferred runtime gate:** Daemon SELinux context verification of `cmd notification set_dnd` (`rc=0` and round-trip `global:zen_mode`) remains a deferred live-soak acceptance check (distinct from the prior `adb shell su -c` check).
+- **Status-Aware Battery Polarity & Manager Truthfulness:**
+  - Replaces `curr > 0` charging heuristics and sticky `µA`/`mA` guesses with deterministic `garnet` sysfs ABI units (`µA`, `µV`), a justified `10_000 µA` zero-current deadband, and end-to-end `battery_power_dir` (`charging` | `discharging` | `zero` | `unavailable`) IPC serialization.
+  - Updates Monitor labels to truthful battery-side directional readouts (**Battery Charge** `+X.X W`, **Battery Draw** `X.X W`, `0.0 W`, `--`) with legacy missing-field fallback, and displays valid `0.0 W` in `SessionScorecardRow`.
+- **`CLOCK_BOOTTIME` Time-Weighted Telemetry & 18 Additive CSV Columns:**
+  - Preserves the leading 20 CSV columns verbatim and appends 18 columns (`elapsed_realtime_ms`, `sample_dt_ms`, `skin_c`, `battery_c`, `thermal_throttling_active`, `cooling_reasons`, `gpu_thermal_pwrlevel`, `cpu_max_sensor`, `sensor_confidence`, `thermal_recovery_blockers`, `effective_uclamp_active`, `bottleneck_flags`, `battery_watts`, `battery_power_dir`, `battery_status`, `battery_current_ua`, `battery_voltage_uv`, `usb_online`).
+  - **Zero-order-hold caveat:** State durations (`taper_active_pct`, `tdp_conserve_pct`, `avg_watts`) are sampled-state zero-order-hold estimates weighted by `CLOCK_BOOTTIME`-derived `sample_dt_ms` (capped at `MAX_SAMPLE_DT_MS = 3_000 ms`, with leading/excess gaps tracked separately in `unobserved_s`), not exact transition timestamps. Valid `0.0 W` readings are included in `avg_watts`; `Unavailable` samples are excluded.
+
+### Mandatory `v3.2.2` -> `v3.3.0` Rebase Invariants (`engine/src/journal.rs`)
+1. Preserve `schema_version = 4` typed GameManager semantic snapshot comparison (atomic `v3` migration with preserved `recovery_journal.v3.bak`, fail-closed on future versions, no JSON-vs-`"downscale:<ratio>"` comparison).
+2. No `"__GAMEMANAGER_SNAP__"` or faked `confirmed_value` read-back sentinels.
+3. Preserve single-daemon-lifetime `EphemeralThread` contract with `daemon_instance_id` and startup pruning restricted strictly to `EphemeralThread` with retired-entry diagnostics.
+4. Keep separate Apply vs. Restore transactional read-back classification (recorded intermediate transaction-progress states remain `RestorePending`, never leaving dangling `pending_write` on stale `Owned`, never misclassifying failed restore as `ExternalOverride`).
+5. Partial-restore failures retain in-memory snapshots and record `RestorePending` rather than stale `Owned` boost markers.
+
+### Deferred Items
+- Thermal threshold / `recovery_hysteresis_c` / `thermal_taper_scale` tuning (awaits `>= 5 min` `ThermalLimited` MLBB live soak using `thermal_recovery_blockers`).
+- WALT `hispeed_load` write/confirmation investigation (`owned` with `confirmed_value: null`).
+- Daemon-context SELinux check for `cmd notification set_dnd` round-trip.
+
+## v3.2.1 (2026-12-20) — Manager UI and State Architecture Release
+
+UI-only release for GARNET FAS Manager (`versionName = 3.2.1`, `versionCode = 321`). The Rust daemon binary (`garnet-fasd` v3.2.0, SHA-256 `C7B820007CC3E296919CF3FB31CB6F140F288C8FEF8B8497514059F38C806668`), `module.prop` engine metadata (`v3.2.0`), IPC protocol, and kernel/sysfs actuation behavior remain unchanged.
+
+### What Changed
+- **Three-Layer UI State Architecture (`FasViewModel.kt`, `UiStateLayers.kt`, `IpcFasRepository.kt`):** Separated `LiveTelemetryState`, `PersistedConfigState`, `EditDraftState`, and `MutationState`. Dirty drafts survive telemetry refreshes, `mutationEpoch` rejects stale poll responses, and sequential multi-command updates report partial failures explicitly.
+- **Header & Monitor Truthfulness (`MainActivity.kt`, `DashboardScreen.kt`):** Displayed Manager and Engine versions separately, separated `Live`/`Offline` connectivity from `Paused`, labeled primary FPS as **Average FPS** (with separate **Current FPS (last 6 frames)** only for eBPF submission telemetry), labeled **Battery Power** truthfully while preserving valid `0.0 W`, moved routine `Journal` and `ExternalOverride` counts to `System -> Technical Diagnostics`, kept critical banner actions (**Open System**, **Open Recovery**, **Open Diagnostics**) wired, and added symmetric `2500 ms` thermal-stage debouncing (never delaying hard thermal limits).
+- **Tune Two-Axis Layout (`PerformanceScreen.kt`):** Implemented **Boost mode** (`Smart Boost`, `Monitor Only`, `Off`) and **Performance profile** (`Adaptive (Recommended)`, `Battery Saver`, `Balanced`, `Gaming`, `Competitive`) with tier-preservation asymmetry, separate **Pause all tweaks**, collapsible **Advanced settings**, and removal of locked **Screen Color Boost** and **Bypass Charging Guard** toggles (retained read-only in `System -> Hardware Capabilities`).
+- **Games & Session History (`GamesScreen.kt`, `Components.kt`):** Placed **+ Add Game** at top-right, replaced inline cards with a compact cached-icon list opening a modal bottom sheet, added collapsible **Display & Graphics (Advanced)** with **Applies on next game launch** notices, added dirty-draft **Discard changes?** protection, hid unsupported **Match Global** (deferred to v3.3.0), and added the non-destructive **Show short** filter hiding sessions under 60s by default.
+- **System & Theme (`SystemScreen.kt`, `GarnetTheme.kt`):** Added read-only **Hardware Capabilities**, collapsible **Technical Diagnostics**, bounded lazy log rendering, and WCAG-verified text-role contrast tokens for Dark Graphite and Light Slate.
+- **Verification & Packaging (`FasStateArchitectureTest.kt`, `GarnetManagerUiTest.kt`, `tools/package_release.py`):** Added 9 unit tests and 6 Robolectric Compose UI tests, passed offline `:app:testDebugUnitTest`, `:app:lint`, and `:app:assembleRelease`, and packaged `GarnetFAS-Manager-v3.2.1.apk` and `GarnetFAS-KernelSU-v3.2.1.zip`. See [V321_UI_SOURCE_VERIFICATION.md](docs/V321_UI_SOURCE_VERIFICATION.md).
+
 ## v3.2.0 (2026-12-20) — Safer Auto-Restore & Extra Gaming Controls
 
 This update turns on the optional standalone gaming controls, makes restoring your phone's original settings safer and live-tracked, and fixes GameManager resolution scaling on Android 16.

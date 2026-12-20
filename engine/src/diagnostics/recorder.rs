@@ -1,11 +1,39 @@
 use crate::config::write_atomic;
-use crate::types::DaemonSnapshot;
+use crate::types::{BatteryPowerDirection, DaemonSnapshot};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 const MAX_SCORECARDS: usize = 20;
+
+/// Maximum duration attributed to a single sample under zero-order hold (`CLOCK_BOOTTIME`).
+/// Set to `3_000 ms` (`20%` headroom above the `2_500 ms` `Idle` polling ceiling); any excess
+/// interval (suspend/stall) is accumulated separately into `unobserved_s`.
+pub const MAX_SAMPLE_DT_MS: u64 = 3_000;
+
+/// Exact 20 leading legacy CSV columns (preserved verbatim for reader compatibility).
+pub const CSV_HEADER_PREFIX_20: &str = "timestamp_ms,state,bottleneck,avg_fps,low_1pct_fps,low_0_1pct_fps,p95_ms,p99_ms,missed_ratio,cpu_little_pct,cpu_big_pct,gpu_util_pct,gpu_freq_mhz,cpu_temp_c,gpu_temp_c,uclamp_min,big_min_cpus,daemon_rss_kb,max_big_core_pct,thermal_taper_scale";
+
+/// Full 38-column CSV header (20 legacy columns + 18 additive `v3.2.2` telemetry columns).
+pub const CSV_HEADER_V322: &str = "timestamp_ms,state,bottleneck,avg_fps,low_1pct_fps,low_0_1pct_fps,p95_ms,p99_ms,missed_ratio,cpu_little_pct,cpu_big_pct,gpu_util_pct,gpu_freq_mhz,cpu_temp_c,gpu_temp_c,uclamp_min,big_min_cpus,daemon_rss_kb,max_big_core_pct,thermal_taper_scale,elapsed_realtime_ms,sample_dt_ms,skin_c,battery_c,thermal_throttling_active,cooling_reasons,gpu_thermal_pwrlevel,cpu_max_sensor,sensor_confidence,thermal_recovery_blockers,effective_uclamp_active,bottleneck_flags,battery_watts,battery_power_dir,battery_status,battery_current_ua,battery_voltage_uv,usb_online";
+
+fn csv_escape_field(val: &str) -> String {
+    if val.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", val.replace('"', "\"\""))
+    } else {
+        val.to_string()
+    }
+}
+
+fn battery_dir_wire(dir: BatteryPowerDirection) -> &'static str {
+    match dir {
+        BatteryPowerDirection::Charging => "charging",
+        BatteryPowerDirection::Discharging => "discharging",
+        BatteryPowerDirection::Zero => "zero",
+        BatteryPowerDirection::Unavailable => "unavailable",
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SessionScorecard {
@@ -24,6 +52,23 @@ pub struct SessionScorecard {
     pub tdp_conserve_pct: f32,
     pub observer_backend: String,
     pub control_mode: String,
+    // Additive v3.2.2 duration & FPS truthfulness fields (existing JSON keys preserved intact).
+    #[serde(default)]
+    pub wall_duration_s: f64,
+    #[serde(default)]
+    pub observed_frame_duration_s: f64,
+    #[serde(default)]
+    pub excluded_frame_interval_s: f64,
+    #[serde(default)]
+    pub unobserved_s: f64,
+    #[serde(default)]
+    pub avg_fps_observed: f64,
+    #[serde(default)]
+    pub avg_fps_wall: f64,
+    #[serde(default)]
+    pub session_wide_low_1pct_fps: f64,
+    #[serde(default)]
+    pub per_window_low_1pct_fps: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,24 +98,67 @@ pub struct SessionRecorder {
     active: Option<ActiveSession>,
 }
 
+struct PendingCsvRow {
+    boottime_ms: u64,
+    prefix_20: String,
+    suffix_16_after_dt: String,
+    battery_watts: f32,
+    battery_power_dir: BatteryPowerDirection,
+    taper_active: bool,
+    tdp_conserve_active: bool,
+}
+
 struct ActiveSession {
     summary: SessionSummary,
     file: File,
     intervals_file: BufWriter<File>,
     intervals_path: PathBuf,
     intervals_count: usize,
+    observed_frame_ms: f64,
+    excluded_frame_interval_ms: f64,
+    session_start_boottime_ms: u64,
+    pending_row: Option<PendingCsvRow>,
+    attributed_ms: u64,
+    unobserved_ms: u64,
+    taper_ms: u64,
+    tdp_conserve_ms: u64,
+    watts_weighted_sum: f64,
+    watts_weight_ms: u64,
     fps_sum: f64,
     low_1pct_sum: f64,
     p95_sum: f64,
     p99_sum: f64,
     target_fps: u32,
-    watts_sum: f64,
-    watts_samples: usize,
     peak_skin_c: f64,
-    taper_ticks: usize,
-    tdp_conserve_ticks: usize,
     last_observer_backend: String,
     last_control_mode: String,
+}
+
+fn flush_pending_row(act: &mut ActiveSession, end_boottime_ms: u64) {
+    let Some(row) = act.pending_row.take() else {
+        return;
+    };
+    let raw_dt = end_boottime_ms.saturating_sub(row.boottime_ms);
+    let dt_ms = raw_dt.min(MAX_SAMPLE_DT_MS);
+    let excess_ms = raw_dt.saturating_sub(MAX_SAMPLE_DT_MS);
+    act.attributed_ms = act.attributed_ms.saturating_add(dt_ms);
+    act.unobserved_ms = act.unobserved_ms.saturating_add(excess_ms);
+    if row.taper_active {
+        act.taper_ms = act.taper_ms.saturating_add(dt_ms);
+    }
+    if row.tdp_conserve_active {
+        act.tdp_conserve_ms = act.tdp_conserve_ms.saturating_add(dt_ms);
+    }
+    // Include valid 0.0 W readings in time-weighted avg_watts; exclude only Unavailable.
+    if row.battery_power_dir != BatteryPowerDirection::Unavailable && dt_ms > 0 {
+        act.watts_weighted_sum += (row.battery_watts as f64) * (dt_ms as f64);
+        act.watts_weight_ms = act.watts_weight_ms.saturating_add(dt_ms);
+    }
+    let _ = writeln!(
+        act.file,
+        "{},{},{},{}",
+        row.prefix_20, row.boottime_ms, dt_ms, row.suffix_16_after_dt
+    );
 }
 
 impl SessionRecorder {
@@ -123,8 +211,20 @@ impl SessionRecorder {
         mode: &str,
         profile: &str,
     ) -> Result<(), String> {
+        self.start_at_boottime(pkg, display_name, now_ms, now_ms, mode, profile)
+    }
+
+    pub fn start_at_boottime(
+        &mut self,
+        pkg: &str,
+        display_name: &str,
+        now_ms: u64,
+        start_boottime_ms: u64,
+        mode: &str,
+        profile: &str,
+    ) -> Result<(), String> {
         if self.active.is_some() {
-            let _ = self.stop(now_ms);
+            let _ = self.stop_with_scorecard_at_boottime(now_ms, start_boottime_ms);
         }
         let session_id = format!("session_{}_{}", pkg.replace('.', "_"), now_ms);
         let csv_path = self.base_dir.join(format!("{}.csv", session_id));
@@ -145,11 +245,8 @@ impl SessionRecorder {
         let mut intervals_file = BufWriter::new(raw_file);
         let _ = writeln!(intervals_file, "dt_ms");
 
-        writeln!(
-            file,
-            "timestamp_ms,state,bottleneck,avg_fps,low_1pct_fps,low_0_1pct_fps,p95_ms,p99_ms,missed_ratio,cpu_little_pct,cpu_big_pct,gpu_util_pct,gpu_freq_mhz,cpu_temp_c,gpu_temp_c,uclamp_min,big_min_cpus,daemon_rss_kb,max_big_core_pct,thermal_taper_scale"
-        )
-        .map_err(|e| format!("Failed writing CSV header: {}", e))?;
+        writeln!(file, "{}", CSV_HEADER_V322)
+            .map_err(|e| format!("Failed writing CSV header: {}", e))?;
 
         self.active = Some(ActiveSession {
             summary: SessionSummary {
@@ -174,16 +271,22 @@ impl SessionRecorder {
             intervals_file,
             intervals_path,
             intervals_count: 0,
+            observed_frame_ms: 0.0,
+            excluded_frame_interval_ms: 0.0,
+            session_start_boottime_ms: start_boottime_ms,
+            pending_row: None,
+            attributed_ms: 0,
+            unobserved_ms: 0,
+            taper_ms: 0,
+            tdp_conserve_ms: 0,
+            watts_weighted_sum: 0.0,
+            watts_weight_ms: 0,
             fps_sum: 0.0,
             low_1pct_sum: 0.0,
             p95_sum: 0.0,
             p99_sum: 0.0,
             target_fps: 120,
-            watts_sum: 0.0,
-            watts_samples: 0,
             peak_skin_c: 0.0,
-            taper_ticks: 0,
-            tdp_conserve_ticks: 0,
             last_observer_backend: "surfaceflinger_latency".to_string(),
             last_control_mode: "adpf_pid".to_string(),
         });
@@ -199,15 +302,35 @@ impl SessionRecorder {
             return;
         };
         for &dt in new_intervals_ms {
-            if dt > 0.1 && dt <= 250.0 && writeln!(act.intervals_file, "{:.3}", dt).is_ok() {
-                act.intervals_count += 1;
+            if dt > 0.1 && dt <= 250.0 {
+                if writeln!(act.intervals_file, "{:.3}", dt).is_ok() {
+                    act.intervals_count += 1;
+                    act.observed_frame_ms += dt;
+                }
+            } else if dt > 250.0 && dt.is_finite() {
+                act.excluded_frame_interval_ms += dt;
             }
         }
         if snap.frame.sample_count == 0 {
             return;
         }
-        let _ = writeln!(
-            act.file,
+        let sample_boot_ms = if snap.elapsed_realtime_ms > 0 {
+            snap.elapsed_realtime_ms
+        } else {
+            snap.timestamp_ms
+        };
+        if act.pending_row.is_none() && act.summary.samples == 0 {
+            // Leading gap between session start and first recorded sample belongs in unobserved_s.
+            if sample_boot_ms > act.session_start_boottime_ms {
+                act.unobserved_ms = act
+                    .unobserved_ms
+                    .saturating_add(sample_boot_ms - act.session_start_boottime_ms);
+            }
+        } else {
+            flush_pending_row(act, sample_boot_ms);
+        }
+
+        let prefix_20 = format!(
             "{},{:?},{:?},{:.2},{:.2},{:.2},{:.2},{:.2},{:.4},{:.1},{:.1},{:.1},{:.0},{:.1},{:.1},{},{},{},{:.1},{:.2}",
             snap.timestamp_ms,
             snap.controller_state,
@@ -230,6 +353,70 @@ impl SessionRecorder {
             snap.cpu.max_big_core_util_pct,
             snap.thermal.thermal_taper_scale
         );
+        let cooling_joined = csv_escape_field(&snap.thermal.active_cooling_reasons.join("|"));
+        let cpu_sensor = csv_escape_field(&snap.thermal.cpu_max_sensor);
+        let blockers_joined = csv_escape_field(&snap.actuation.thermal_recovery_blockers.join("|"));
+        let effective_uclamp = if snap.actuation.effective_uclamp_active() {
+            1
+        } else {
+            0
+        };
+        let flags_joined = csv_escape_field(&snap.bottleneck_signals.simultaneous_flags.join("|"));
+        let watts_field = if snap.thermal.battery_power_dir == BatteryPowerDirection::Unavailable {
+            String::new()
+        } else {
+            format!("{:.3}", snap.thermal.battery_watts)
+        };
+        let dir_str = battery_dir_wire(snap.thermal.battery_power_dir);
+        let status_field = csv_escape_field(&snap.thermal.battery_status);
+        let curr_field = snap
+            .thermal
+            .battery_current_ua
+            .map(|v| v.to_string())
+            .unwrap_or_default();
+        let volt_field = snap
+            .thermal
+            .battery_voltage_uv
+            .map(|v| v.to_string())
+            .unwrap_or_default();
+        let usb_field = snap
+            .thermal
+            .usb_online
+            .map(|b| if b { "1" } else { "0" })
+            .unwrap_or("");
+        let suffix_16_after_dt = format!(
+            "{:.2},{:.2},{},{},{},{},{:?},{},{},{},{},{},{},{},{},{}",
+            snap.thermal.skin_c,
+            snap.thermal.battery_c,
+            if snap.thermal.thermal_throttling_active {
+                1
+            } else {
+                0
+            },
+            cooling_joined,
+            snap.gpu.thermal_pwrlevel,
+            cpu_sensor,
+            snap.thermal.sensor_confidence,
+            blockers_joined,
+            effective_uclamp,
+            flags_joined,
+            watts_field,
+            dir_str,
+            status_field,
+            curr_field,
+            volt_field,
+            usb_field
+        );
+        act.pending_row = Some(PendingCsvRow {
+            boottime_ms: sample_boot_ms,
+            prefix_20,
+            suffix_16_after_dt,
+            battery_watts: snap.thermal.battery_watts,
+            battery_power_dir: snap.thermal.battery_power_dir,
+            taper_active: snap.actuation.thermal_taper_scale < 0.99
+                || snap.actuation.predictive_taper_active,
+            tdp_conserve_active: snap.actuation.tdp_conservation_active,
+        });
 
         act.summary.samples += 1;
         act.summary.ended_ms = snap.timestamp_ms;
@@ -242,16 +429,6 @@ impl SessionRecorder {
         act.peak_skin_c = act.peak_skin_c.max(snap.thermal.skin_c);
         if snap.frame.target_fps > 0 {
             act.target_fps = snap.frame.target_fps;
-        }
-        if snap.thermal.battery_watts > 0.0 {
-            act.watts_sum += snap.thermal.battery_watts as f64;
-            act.watts_samples += 1;
-        }
-        if snap.actuation.thermal_taper_scale < 0.99 || snap.actuation.predictive_taper_active {
-            act.taper_ticks += 1;
-        }
-        if snap.actuation.tdp_conservation_active {
-            act.tdp_conserve_ticks += 1;
         }
         if !snap.observer_backend.is_empty() {
             act.last_observer_backend = snap.observer_backend.clone();
@@ -272,16 +449,31 @@ impl SessionRecorder {
         &mut self,
         now_ms: u64,
     ) -> Option<(SessionSummary, SessionScorecard)> {
+        self.stop_with_scorecard_at_boottime(now_ms, now_ms)
+    }
+
+    pub fn stop_with_scorecard_at_boottime(
+        &mut self,
+        now_ms: u64,
+        end_boottime_ms: u64,
+    ) -> Option<(SessionSummary, SessionScorecard)> {
         let mut act = self.active.take()?;
         let _ = act.intervals_file.flush();
         act.summary.ended_ms = now_ms;
         if act.summary.samples > 0 {
+            let per_window_low_1pct_fps = act.summary.low_1pct_fps;
+            let mut session_wide_low_1pct_fps = per_window_low_1pct_fps;
+            // Final sample owns [t[last], min(session_end_boottime_ms, t[last] + MAX_SAMPLE_DT_MS)].
+            flush_pending_row(&mut act, end_boottime_ms);
+            let _ = act.file.flush();
+
             if act.intervals_count >= 2 {
                 if let Some((avg_fps, low_1pct, p95, p99)) =
                     compute_runwide_summary_from_file(&act.intervals_path)
                 {
                     act.summary.avg_fps = avg_fps;
                     act.summary.low_1pct_fps = low_1pct;
+                    session_wide_low_1pct_fps = low_1pct;
                     act.summary.p95_frame_time_ms = p95;
                     act.summary.p99_frame_time_ms = p99;
                 }
@@ -294,9 +486,11 @@ impl SessionRecorder {
                 let _ = write_atomic(&meta_path, json.as_bytes());
             }
 
-            let duration_s = now_ms.saturating_sub(act.summary.started_ms) / 1000;
-            let avg_watts = if act.watts_samples > 0 {
-                (act.watts_sum / act.watts_samples as f64) as f32
+            let wall_ms = end_boottime_ms.saturating_sub(act.session_start_boottime_ms);
+            let wall_duration_s = wall_ms as f64 / 1000.0;
+            let duration_s = wall_ms / 1000;
+            let avg_watts = if act.watts_weight_ms > 0 {
+                (act.watts_weighted_sum / act.watts_weight_ms as f64) as f32
             } else {
                 0.0
             };
@@ -305,7 +499,20 @@ impl SessionRecorder {
             } else {
                 0.0
             };
-            let denom = act.summary.samples.max(1) as f32;
+            let attr_denom = act.attributed_ms.max(1) as f64;
+            let observed_frame_duration_s = act.observed_frame_ms / 1000.0;
+            let excluded_frame_interval_s = act.excluded_frame_interval_ms / 1000.0;
+            let unobserved_s = act.unobserved_ms as f64 / 1000.0;
+            let avg_fps_observed = if observed_frame_duration_s > 0.0 {
+                act.intervals_count as f64 / observed_frame_duration_s
+            } else {
+                act.summary.avg_fps
+            };
+            let avg_fps_wall = if wall_duration_s > 0.0 && act.intervals_count > 0 {
+                act.intervals_count as f64 / wall_duration_s
+            } else {
+                0.0
+            };
             let scorecard = SessionScorecard {
                 package: act.summary.package.clone(),
                 started_at_ms: act.summary.started_ms,
@@ -318,10 +525,18 @@ impl SessionRecorder {
                 fps_per_watt,
                 peak_cpu_c: act.summary.max_cpu_c,
                 peak_skin_c: act.peak_skin_c,
-                taper_active_pct: (act.taper_ticks as f32 / denom) * 100.0,
-                tdp_conserve_pct: (act.tdp_conserve_ticks as f32 / denom) * 100.0,
+                taper_active_pct: ((act.taper_ms as f64 / attr_denom) * 100.0) as f32,
+                tdp_conserve_pct: ((act.tdp_conserve_ms as f64 / attr_denom) * 100.0) as f32,
                 observer_backend: act.last_observer_backend,
                 control_mode: act.last_control_mode,
+                wall_duration_s,
+                observed_frame_duration_s,
+                excluded_frame_interval_s,
+                unobserved_s,
+                avg_fps_observed,
+                avg_fps_wall,
+                session_wide_low_1pct_fps,
+                per_window_low_1pct_fps,
             };
             let _ = self.persist_scorecard(scorecard.clone());
             Some((act.summary, scorecard))

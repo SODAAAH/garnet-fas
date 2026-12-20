@@ -2,7 +2,7 @@ use crate::config::{GameProfileEntry, MacroConfig};
 use crate::journal::{read_real_target, write_real_target, JournalKind, JournalManager};
 use crate::macro_orch::containment::{
     apply_bg_contention_with_ops, apply_tier1_priority_with_ops, get_real_nice_ioprio,
-    restore_tier1_priority_with_ops, set_real_nice_ioprio, ThreadPrioritySnapshot,
+    restore_tier1_priority_checked_with_ops, set_real_nice_ioprio, ThreadPrioritySnapshot,
 };
 use crate::macro_orch::graphics_api::{
     apply_global_hwui_override_checked_with_ops, apply_per_app_angle_with_ops, ANGLE_GROUP_KEY,
@@ -127,18 +127,7 @@ impl MacroOps for SystemMacroOps {
     }
 
     fn gm_list(&mut self, pkg: &str) -> Result<(String, String), String> {
-        let modes = Command::new("cmd")
-            .args(["game", "list-modes", pkg])
-            .output()
-            .map_err(|e| format!("cmd game list-modes {}: {}", pkg, e))?;
-        let cfgs = Command::new("cmd")
-            .args(["game", "list-configs", pkg])
-            .output()
-            .map_err(|e| format!("cmd game list-configs {}: {}", pkg, e))?;
-        Ok((
-            String::from_utf8_lossy(&modes.stdout).to_string(),
-            String::from_utf8_lossy(&cfgs.stdout).to_string(),
-        ))
+        crate::macro_orch::per_app::gm_list_real(pkg)
     }
 
     fn gm_exec(&mut self, args: &[String]) -> Result<(), String> {
@@ -189,6 +178,8 @@ impl MacroOps for SystemMacroOps {
     }
 }
 
+const MAX_UNRESOLVED_RETRIES: u32 = 4;
+
 /// Coordinates all safe standalone `macro_orch/` runtime engines through `JournalManager`.
 #[derive(Default)]
 pub struct MacroOrchestrator {
@@ -205,12 +196,165 @@ pub struct MacroOrchestrator {
     active_hwui_mode: Option<HwuiRendererMode>,
     active_angle_pkg: Option<String>,
     active_downscale: HashMap<String, GameModeConfigSnapshot>,
+    /// Cached relinquished `ExternalOverride` targets: suppresses per-tick subprocess retries.
+    relinquished_targets: HashSet<String>,
+    /// Bounded retry/backoff per `Unresolved` target: `(attempts, cooldown_ticks_remaining)`.
+    unresolved_backoff: HashMap<String, (u32, u32)>,
+    /// Last logged ownership state per target for transition-only logging.
+    logged_ownership_states: HashMap<String, crate::journal::OwnershipState>,
     pub advised_preload_mib: u64,
 }
 
 impl MacroOrchestrator {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn record_ownership_transition(
+        &mut self,
+        key: &str,
+        new_state: crate::journal::OwnershipState,
+        detail: String,
+    ) -> Option<String> {
+        let prev = self
+            .logged_ownership_states
+            .insert(key.to_string(), new_state);
+        if prev == Some(new_state) {
+            return None;
+        }
+        Some(detail)
+    }
+
+    fn clear_ownership_tracking(&mut self, key: &str) {
+        self.relinquished_targets.remove(key);
+        self.unresolved_backoff.remove(key);
+        self.logged_ownership_states.remove(key);
+    }
+
+    fn unresolved_allows_attempt(&mut self, key: &str) -> bool {
+        let Some((attempts, cooldown)) = self.unresolved_backoff.get_mut(key) else {
+            return true;
+        };
+        if *attempts >= MAX_UNRESOLVED_RETRIES {
+            return false;
+        }
+        if *cooldown > 0 {
+            *cooldown -= 1;
+            return false;
+        }
+        true
+    }
+
+    fn record_unresolved_attempt(&mut self, key: &str) {
+        let entry = self
+            .unresolved_backoff
+            .entry(key.to_string())
+            .or_insert((0, 0));
+        entry.0 = entry.0.saturating_add(1);
+        // Exponential backoff in ticks: 1, 2, 4, 8
+        entry.1 = 1u32 << entry.0.saturating_sub(1).min(3);
+    }
+
+    /// Reconciles persisted `gamemanager:*` entries on startup before the first foreground tick.
+    /// - `ExternalOverride` entries are cached immediately (zero retries/subprocesses).
+    /// - `Owned` / `RestorePending` / `Recovering` / `Unresolved` entries are verified via real
+    ///   `gm_list` semantic comparison (`original` -> `Restored`, `applied` -> restore `original`,
+    ///   other -> `ExternalOverride`, unreadable -> `Unresolved` with bounded backoff).
+    pub fn reconcile_persistent_on_startup(
+        &mut self,
+        journal: &mut JournalManager,
+        ops: &mut dyn MacroOps,
+    ) -> Vec<String> {
+        let mut errs = Vec::new();
+        let keys: Vec<String> = journal
+            .journal
+            .entries
+            .keys()
+            .filter(|k| k.starts_with("gamemanager:"))
+            .cloned()
+            .collect();
+        for key in keys {
+            let Some(state) = journal.entry_ownership_state(&key) else {
+                continue;
+            };
+            match state {
+                crate::journal::OwnershipState::Restored => {
+                    self.clear_ownership_tracking(&key);
+                }
+                crate::journal::OwnershipState::ExternalOverride => {
+                    self.relinquished_targets.insert(key.clone());
+                    if let Some(msg) = self.record_ownership_transition(
+                        &key,
+                        crate::journal::OwnershipState::ExternalOverride,
+                        format!(
+                            "Target {} already relinquished due to ExternalOverride",
+                            key
+                        ),
+                    ) {
+                        errs.push(msg);
+                    }
+                }
+                crate::journal::OwnershipState::Owned
+                | crate::journal::OwnershipState::Recovering
+                | crate::journal::OwnershipState::RestorePending
+                | crate::journal::OwnershipState::Unresolved => {
+                    errs.extend(self.restore_gamemanager_key(&key, journal, ops));
+                }
+            }
+        }
+        errs
+    }
+
+    fn restore_gamemanager_key(
+        &mut self,
+        key: &str,
+        journal: &mut JournalManager,
+        ops: &mut dyn MacroOps,
+    ) -> Vec<String> {
+        let mut errs = Vec::new();
+        let ops_cell = std::cell::RefCell::new(ops);
+        let res = journal.restore_gamemanager_entry_with_ops(
+            key,
+            |p| ops_cell.borrow_mut().gm_list(p),
+            |args| ops_cell.borrow_mut().gm_exec(args),
+        );
+        let pkg = key.strip_prefix("gamemanager:").unwrap_or(key);
+        match res {
+            Ok(true) => {
+                self.active_downscale.remove(pkg);
+                self.clear_ownership_tracking(key);
+            }
+            Ok(false) => {
+                self.active_downscale.remove(pkg);
+                if journal.entry_ownership_state(key)
+                    == Some(crate::journal::OwnershipState::ExternalOverride)
+                {
+                    self.relinquished_targets.insert(key.to_string());
+                    if let Some(msg) = self.record_ownership_transition(
+                        key,
+                        crate::journal::OwnershipState::ExternalOverride,
+                        format!(
+                            "ExternalOverride detected on {}; relinquished fail-closed",
+                            key
+                        ),
+                    ) {
+                        errs.push(msg);
+                    }
+                }
+            }
+            Err(e) => {
+                let st = journal
+                    .entry_ownership_state(key)
+                    .unwrap_or(crate::journal::OwnershipState::Unresolved);
+                if st == crate::journal::OwnershipState::Unresolved {
+                    self.record_unresolved_attempt(key);
+                }
+                if let Some(msg) = self.record_ownership_transition(key, st, e) {
+                    errs.push(msg);
+                }
+            }
+        }
+        errs
     }
 
     pub fn active_macro_labels(&self) -> Vec<String> {
@@ -442,8 +586,30 @@ impl MacroOrchestrator {
         // 5. Tier 1 SCHED_OTHER Thread Priority & I/O Priority
         if ctx.macro_cfg.enable_thread_priority && game_active && !ctx.thermal_limited {
             let pid = ctx.active_game.map(|(_, p)| p).unwrap_or(0);
+            // Retry any retained partial restores safely before applying new threads.
+            let pending_retry_tids: Vec<i32> = self
+                .priority_snapshots
+                .keys()
+                .copied()
+                .filter(|tid| {
+                    journal.entry_ownership_state(&format!("thread_prio:{}", tid))
+                        == Some(crate::journal::OwnershipState::RestorePending)
+                })
+                .collect();
+            if !pending_retry_tids.is_empty() {
+                errs.extend(self.restore_priorities_for_tids(
+                    journal,
+                    *ops_cell.borrow_mut(),
+                    &pending_retry_tids,
+                ));
+            }
             for &(tid, policy, p_ticks, t_ticks) in &ctx.tier1_tids {
-                if self.priority_snapshots.contains_key(&tid) {
+                if self.priority_snapshots.contains_key(&tid) || pending_retry_tids.contains(&tid) {
+                    continue;
+                }
+                if journal.entry_ownership_state(&format!("thread_prio:{}", tid))
+                    == Some(crate::journal::OwnershipState::RestorePending)
+                {
                     continue;
                 }
                 match apply_tier1_priority_with_ops(
@@ -569,25 +735,71 @@ impl MacroOrchestrator {
 
             // Lossless GameManager Downscale
             if ctx.macro_caps.gamemanager_downscale_available {
+                let gm_key = format!("gamemanager:{}", game.package);
                 if let Some(ratio) = game.gamemanager_downscale {
-                    if !self.active_downscale.contains_key(&game.package) {
-                        match apply_gamemanager_downscale_with_ops(
-                            journal,
-                            &game.package,
-                            ratio,
-                            |p| ops_cell.borrow_mut().gm_list(p),
-                            |args| ops_cell.borrow_mut().gm_exec(args),
-                        ) {
-                            Ok(snap) => {
-                                self.active_downscale.insert(game.package.clone(), snap);
+                    if !self.active_downscale.contains_key(&game.package)
+                        && !self.relinquished_targets.contains(&gm_key)
+                    {
+                        let persisted_state = journal.entry_ownership_state(&gm_key);
+                        if persisted_state == Some(crate::journal::OwnershipState::ExternalOverride)
+                        {
+                            self.relinquished_targets.insert(gm_key.clone());
+                            if let Some(msg) = self.record_ownership_transition(
+                                &gm_key,
+                                crate::journal::OwnershipState::ExternalOverride,
+                                format!("Target {} relinquished due to ExternalOverride", gm_key),
+                            ) {
+                                errs.push(msg);
                             }
-                            Err(e) => errs.push(e),
+                        } else if !self.unresolved_allows_attempt(&gm_key) {
+                            // Bounded backoff active: suppress per-tick gm_list subprocess spam.
+                        } else if persisted_state
+                            == Some(crate::journal::OwnershipState::RestorePending)
+                            || persisted_state == Some(crate::journal::OwnershipState::Recovering)
+                        {
+                            errs.extend(self.restore_gamemanager_key(
+                                &gm_key,
+                                journal,
+                                *ops_cell.borrow_mut(),
+                            ));
+                        } else {
+                            match apply_gamemanager_downscale_with_ops(
+                                journal,
+                                &game.package,
+                                ratio,
+                                |p| ops_cell.borrow_mut().gm_list(p),
+                                |args| ops_cell.borrow_mut().gm_exec(args),
+                            ) {
+                                Ok(snap) => {
+                                    self.active_downscale.insert(game.package.clone(), snap);
+                                    self.unresolved_backoff.remove(&gm_key);
+                                    self.logged_ownership_states
+                                        .insert(gm_key, crate::journal::OwnershipState::Owned);
+                                }
+                                Err(e) => {
+                                    let st = journal
+                                        .entry_ownership_state(&gm_key)
+                                        .unwrap_or(crate::journal::OwnershipState::Unresolved);
+                                    if st == crate::journal::OwnershipState::ExternalOverride {
+                                        self.relinquished_targets.insert(gm_key.clone());
+                                    } else if st == crate::journal::OwnershipState::Unresolved {
+                                        self.record_unresolved_attempt(&gm_key);
+                                    }
+                                    if let Some(msg) =
+                                        self.record_ownership_transition(&gm_key, st, e)
+                                    {
+                                        errs.push(msg);
+                                    }
+                                }
+                            }
                         }
                     }
-                } else if let Some(snap) = self.active_downscale.remove(&game.package) {
-                    if let Err(e) = ops_cell.borrow_mut().gm_restore(&game.package, &snap) {
-                        errs.push(e);
-                    }
+                } else if self.active_downscale.contains_key(&game.package) {
+                    errs.extend(self.restore_gamemanager_key(
+                        &gm_key,
+                        journal,
+                        *ops_cell.borrow_mut(),
+                    ));
                 }
             }
         } else {
@@ -632,8 +844,8 @@ impl MacroOrchestrator {
         errs.extend(self.restore_ufs(journal, ops));
         errs.extend(self.restore_bg_contention(journal, ops));
         errs.extend(self.restore_angle(journal, ops));
+        let ops_cell = std::cell::RefCell::new(ops);
         if self.active_hwui_mode.is_some() {
-            let ops_cell = std::cell::RefCell::new(ops);
             if let Err(e) = journal.restore_entry_with_ops(
                 HWUI_RENDERER_PROP,
                 |_, t| {
@@ -650,22 +862,12 @@ impl MacroOrchestrator {
             ) {
                 errs.push(e);
             }
-            let ds_items: Vec<(String, GameModeConfigSnapshot)> =
-                self.active_downscale.drain().collect();
-            for (pkg, snap) in ds_items {
-                if let Err(e) = ops_cell.borrow_mut().gm_restore(&pkg, &snap) {
-                    errs.push(e);
-                }
-            }
             self.active_hwui_mode = None;
-            return errs;
         }
-        let ds_items: Vec<(String, GameModeConfigSnapshot)> =
-            self.active_downscale.drain().collect();
-        for (pkg, snap) in ds_items {
-            if let Err(e) = ops.gm_restore(&pkg, &snap) {
-                errs.push(e);
-            }
+        let ds_pkgs: Vec<String> = self.active_downscale.keys().cloned().collect();
+        for pkg in ds_pkgs {
+            let gm_key = format!("gamemanager:{}", pkg);
+            errs.extend(self.restore_gamemanager_key(&gm_key, journal, *ops_cell.borrow_mut()));
         }
         errs
     }
@@ -736,18 +938,37 @@ impl MacroOrchestrator {
         journal: &mut JournalManager,
         ops: &mut dyn MacroOps,
     ) -> Vec<String> {
+        let tids: Vec<i32> = self.priority_snapshots.keys().copied().collect();
+        self.restore_priorities_for_tids(journal, ops, &tids)
+    }
+
+    fn restore_priorities_for_tids(
+        &mut self,
+        journal: &mut JournalManager,
+        ops: &mut dyn MacroOps,
+        tids: &[i32],
+    ) -> Vec<String> {
         let mut errs = Vec::new();
         let ops_cell = std::cell::RefCell::new(ops);
-        let snaps: Vec<ThreadPrioritySnapshot> =
-            self.priority_snapshots.drain().map(|(_, s)| s).collect();
-        for snap in snaps {
-            if let Err(e) = restore_tier1_priority_with_ops(
+        for &tid in tids {
+            let Some(snap) = self.priority_snapshots.get(&tid).cloned() else {
+                continue;
+            };
+            match restore_tier1_priority_checked_with_ops(
                 journal,
                 &snap,
-                |pid, tid, pt, tt| ops_cell.borrow_mut().verify_thread_ticks(pid, tid, pt, tt),
-                |tid, n, io| ops_cell.borrow_mut().set_nice_ioprio(tid, n, io),
+                |pid, t, pt, tt| ops_cell.borrow_mut().verify_thread_ticks(pid, t, pt, tt),
+                |t| ops_cell.borrow_mut().get_nice_ioprio(t),
+                |t, n, io| ops_cell.borrow_mut().set_nice_ioprio(t, n, io),
             ) {
-                errs.push(e);
+                Ok(_) => {
+                    // Only remove snapshot once restore is verified OR thread is confirmed exited/reused.
+                    self.priority_snapshots.remove(&tid);
+                }
+                Err(e) => {
+                    // Retain snapshot for safe retry on subsequent reconciliation.
+                    errs.push(e);
+                }
             }
         }
         errs
@@ -756,14 +977,35 @@ impl MacroOrchestrator {
     fn restore_dnd(&mut self, journal: &mut JournalManager, ops: &mut dyn MacroOps) -> Vec<String> {
         let mut errs = Vec::new();
         let ops_cell = std::cell::RefCell::new(ops);
-        if let Err(e) = journal.restore_entry_with_ops(
+        let res = journal.restore_entry_with_ops(
             "global:zen_mode",
             |_, t| ops_cell.borrow_mut().read_setting(t),
             |_, t, v| ops_cell.borrow_mut().write_setting(t, v),
-        ) {
-            errs.push(e);
+        );
+        match res {
+            Ok(_) => {
+                let st = journal.entry_ownership_state("global:zen_mode");
+                if matches!(
+                    st,
+                    None | Some(crate::journal::OwnershipState::Restored)
+                        | Some(crate::journal::OwnershipState::ExternalOverride)
+                ) {
+                    self.active_dnd = false;
+                }
+            }
+            Err(e) => {
+                errs.push(e);
+                let st = journal.entry_ownership_state("global:zen_mode");
+                if matches!(
+                    st,
+                    Some(crate::journal::OwnershipState::Restored)
+                        | Some(crate::journal::OwnershipState::ExternalOverride)
+                ) {
+                    self.active_dnd = false;
+                }
+                // Keep active_dnd = true on RestorePending / Unresolved so retry/recovery continues.
+            }
         }
-        self.active_dnd = false;
         errs
     }
 

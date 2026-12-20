@@ -41,6 +41,7 @@ pub trait HardwareBackend {
             clamped_tids_count: count,
             clamped_thread_names: Vec::new(),
             effective_uclamp_min: if count > 0 { min } else { 0 },
+            write_failed: false,
             thread_stats: Vec::new(),
             warnings: Vec::new(),
         }
@@ -702,6 +703,9 @@ impl HardwareArbiter {
         critical_threads: &[String],
     ) -> Vec<String> {
         let mut errors = Vec::new();
+        // Reset per-tick post-arbitration telemetry signals before every decision path.
+        plan.final_target_uclamp_min = 0;
+        plan.last_write_succeeded = false;
 
         // If AZenith changed profile mid-session, release any prior overrides so snapshots never go stale.
         if let Some(prev) = self.last_az_profile {
@@ -742,6 +746,8 @@ impl HardwareArbiter {
             plan.clamped_tids_count = 0;
             plan.clamped_thread_names.clear();
             plan.applied_uclamp_min = 0;
+            plan.final_target_uclamp_min = 0;
+            plan.last_write_succeeded = errors.is_empty();
             plan.critical_thread_stats.clear();
             let (actual_uclamp, actual_big) = backend.readback_controls_with_topology(topology);
             plan.actual_top_app_uclamp_min_pct = actual_uclamp;
@@ -753,9 +759,12 @@ impl HardwareArbiter {
         let mut clamped_tids_count = 0usize;
         let mut clamped_thread_names = Vec::new();
         let mut applied_uclamp = 0u32;
+        let mut final_target_uclamp = 0u32;
+        let mut uclamp_write_ok = true;
 
         if hw_cfg.allow_task_uclamp {
             if plan.target_uclamp_min > 0 {
+                final_target_uclamp = plan.target_uclamp_min;
                 let outcome = backend.apply_task_uclamp_v3(
                     pid,
                     now_ms,
@@ -769,6 +778,7 @@ impl HardwareArbiter {
                 clamped_tids_count = outcome.clamped_tids_count;
                 clamped_thread_names = outcome.clamped_thread_names;
                 applied_uclamp = outcome.effective_uclamp_min;
+                uclamp_write_ok = !outcome.write_failed && clamped_tids_count > 0;
                 plan.critical_thread_stats = outcome.thread_stats;
                 errors.extend(outcome.warnings);
             } else {
@@ -794,6 +804,8 @@ impl HardwareArbiter {
             plan.explanation =
                 "Critical game threads were not identified (degraded monitor-only)".to_string();
             plan.applied_uclamp_min = 0;
+            plan.final_target_uclamp_min = 0;
+            plan.last_write_succeeded = false;
             plan.clamped_tids_count = 0;
             plan.clamped_thread_names.clear();
             let (actual_uclamp, actual_big) = backend.readback_controls_with_topology(topology);
@@ -814,6 +826,12 @@ impl HardwareArbiter {
             } else {
                 backend.apply_cgroup_uclamp(cgroup_min, plan.latency_sensitive)
             };
+            if !hw_cfg.allow_task_uclamp {
+                final_target_uclamp = cgroup_min;
+                uclamp_write_ok = res.is_ok();
+            } else if res.is_err() {
+                uclamp_write_ok = false;
+            }
             if let Err(e) = res {
                 errors.push(e);
             }
@@ -861,6 +879,8 @@ impl HardwareArbiter {
 
         plan.degraded_reason = None;
         plan.applied_uclamp_min = applied_uclamp;
+        plan.final_target_uclamp_min = final_target_uclamp;
+        plan.last_write_succeeded = uclamp_write_ok;
         plan.clamped_tids_count = clamped_tids_count;
         plan.clamped_thread_names = clamped_thread_names;
         let (actual_uclamp, actual_big) = backend.readback_controls_with_topology(topology);

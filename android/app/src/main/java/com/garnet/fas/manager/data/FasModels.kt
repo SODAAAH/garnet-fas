@@ -305,6 +305,14 @@ data class GpuTelemetry(
 )
 
 @Serializable
+enum class BatteryPowerDirection {
+    @SerialName("charging") CHARGING,
+    @SerialName("discharging") DISCHARGING,
+    @SerialName("zero") ZERO,
+    @SerialName("unavailable") UNAVAILABLE
+}
+
+@Serializable
 data class ThermalTelemetry(
     val cpu_max_c: Double = 0.0,
     val cpu_max_sensor: String = "",
@@ -326,6 +334,7 @@ data class ThermalTelemetry(
     val predictive_taper_active: Boolean = false,
     val battery_voltage_uv: Long? = null,
     val battery_watts: Float = 0f,
+    val battery_power_dir: BatteryPowerDirection = BatteryPowerDirection.UNAVAILABLE,
     val thermal_stage: ThermalStage = ThermalStage.NOMINAL,
     val stage2_supported: Boolean = false,
     val stale_sensor_count: Int = 0

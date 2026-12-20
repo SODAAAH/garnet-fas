@@ -1,4 +1,4 @@
-# Recovery & Uninstall Guide — Garnet FAS (`v3.2.0`)
+# Recovery & Uninstall Guide — Garnet FAS (`v3.2.2`)
 
 ## Directories
 
@@ -9,8 +9,9 @@
 
 1. **From Garnet FAS Manager:** Open **System** tab → tap **Turn Off & Restore Defaults**. `garnet-fasd` immediately restores all tracked per-task `uclamp.min` (`tracked_tids`), `macro_orch/` state, and journaled sysfs/cgroup/setting baselines from `recovery_journal.json`, and switches to `DISABLED`.
 2. **From KernelSU Next Manager:** Disable **Garnet FAS** (creates `/data/adb/modules/garnet_fas/disable`) and reboot.
-3. **Crash / `SIGKILL` Recovery:** On boot, unexpected crash, or uninstall, `garnet-fasd --restore-backup` runs idempotent two-phase recovery for `/data/adb/garnet-fas/run/recovery_journal.json` and read-only legacy cleanup for `overrides_backup.json` (retired for new writes in `v3.2.0`). A corrupt or failed recovery journal triggers **`ErrorSafeMode`**, **preserves the diagnostic file on disk**, and halts actuation without blind writes.
-4. **Automatic Bootloop Protection:** Two consecutive failed boots before `sys.boot_completed=1` trigger `post-fs-data.sh` to create `/data/adb/modules/garnet_fas/disable`.
+3. **Crash / `SIGKILL` Recovery:** On boot, unexpected crash, or uninstall, `garnet-fasd --restore-backup` runs idempotent two-phase recovery for `/data/adb/garnet-fas/run/recovery_journal.json` (`schema_version = 4`, preserving `recovery_journal.v3.bak` on migration) and read-only legacy cleanup for `overrides_backup.json` (retired for new writes in `v3.2.0`). Prior-boot and prior-instance `EphemeralThread` entries are retired without writes (single-daemon-lifetime scope). A corrupt, future-version, or failed recovery journal triggers **`ErrorSafeMode`**, **preserves the diagnostic file on disk**, and halts actuation without blind writes.
+4. **Supported Downgrade (`v3.2.2` → `<= v3.2.1`):** Restore all owned settings cleanly under `v3.2.2` (or run `garnet-fasd --restore-backup`) before downgrading. Older binaries do not understand `schema_version = 4` and must not rewrite it.
+5. **Automatic Bootloop Protection:** Two consecutive failed boots before `sys.boot_completed=1` trigger `post-fs-data.sh` to create `/data/adb/modules/garnet_fas/disable`.
 
 ## Complete Uninstall
 

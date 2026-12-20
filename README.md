@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-v3.2.0-blue" alt="Version v3.2.0" />
+  <img src="https://img.shields.io/badge/version-v3.2.2-blue" alt="Version v3.2.2" />
   <img src="https://img.shields.io/badge/device-POCO%20X6%205G%20(garnet)-2ea44f" alt="POCO X6 5G" />
   <img src="https://img.shields.io/badge/root-KernelSU%20Next-orange" alt="KernelSU Next" />
   <img src="https://img.shields.io/badge/license-Apache--2.0-lightgrey" alt="Apache-2.0" />
@@ -34,21 +34,22 @@ Most Android "gaming boosters" blindly max out your CPU and GPU clocks, which ma
 
 ## Features at a Glance
 
-| Area | Status in `v3.2.0` | What It Does |
+| Area | Status in `v3.2.2` | What It Does |
 | :--- | :---: | :--- |
 | **Live Frame Tracking (eBPF)** | Active | Watches real game frames with very low CPU usage and switches to Android's built-in tracker automatically if needed. |
 | **Smooth Adaptive Boost** | Active | Raises CPU boost only when frames slow down and relaxes it when gameplay is smooth, consistent at any poll speed. |
 | **Smart GPU Support** | Active | Lifts minimum GPU speed when GPU-bound and drops it immediately if the phone gets warm. |
 | **Heat Protection** | Active | Monitors CPU, GPU, skin, and battery temperatures and eases off early before overheating. |
-| **Live Backup & Restore** | Active | Tracks every system tweak in a recovery journal and restores exact original values on exit, crash, or reboot. |
-| **4-Tab Manager App** | Active | Simple **Monitor**, **Tune**, **Games**, and **System** app (no root permission needed by the UI) plus a Quick Settings tile. |
-| **Extra Gaming Controls** | Optional | Standalone toggles for WALT, storage read-ahead, background app limits, file preload, thread priority, DND, refresh rate, ANGLE, resolution scaling, and graphics renderer. Color boost and charging bypass remain locked for safety. |
+| **Ownership & Recovery Journal (`v4`)** | Active | Tracks persistent tweaks (`gamemanager`, Android settings) in `recovery_journal.json` with typed snapshots, atomic `v3 → v4` backup migration, and fail-closed `ExternalOverride` protection. Thread priority (`nice`/`ioprio`) restoration is guaranteed within a single daemon lifetime. |
+| **4-Tab Manager App (`v3.2.2`)** | Active | **Monitor**, **Tune**, **Games**, and **System** app (no root permission needed) with truthful battery charge/draw direction, separate Manager/Engine version badges, and a Quick Settings tile. |
+| **Extra Gaming Controls** | Optional | Standalone toggles for WALT, storage read-ahead, background app limits, file preload, thread priority, DND (`cmd notification set_dnd`), refresh rate, ANGLE, resolution scaling, and graphics renderer. Color boost and charging bypass remain locked for safety. |
+| **Telemetry & CSV Diagnostics** | Active | Exports 38 columns (20 legacy + 18 additive) with `CLOCK_BOOTTIME` zero-order-hold weighting, thermal recovery blockers, effective `uclamp` flag, and status-aware battery power direction. |
 
 ---
 
-## Tested Live on POCO X6 5G (`v3.2.0`)
+## Tested Live on POCO X6 5G (`v3.2.0` Baseline; `v3.2.2` Host-Verified)
 
-Verified on **POCO X6 5G (`garnet`, Android 16)** in **Mobile Legends: Bang Bang**:
+Prior `v3.2.0` runtime verification on **POCO X6 5G (`garnet`, Android 16)** in **Mobile Legends: Bang Bang** *(note: `v3.2.2` is host-verified with 69 Rust tests, 15 Android tests, lint, and ARM64/APK release builds; live soak checks for `thermal_recovery_blockers` and daemon-context `cmd notification set_dnd` are pending on-device)*:
 
 | Check | Result |
 | :--- | :--- |
@@ -82,13 +83,13 @@ Prior `v3.1.1` → `v3.1.2` eBPF comparison (`120 Hz` Practice Mode):
 
 ### Step 1: Download
 Go to the **[Releases](https://github.com/SODAAAH/garnet-fas/releases)** page and grab:
-- **`GarnetFAS-KernelSU-v3.2.0.zip`** *(all-in-one installer — includes the daemon, eBPF probe, and Manager app)*
+- **`GarnetFAS-KernelSU-v3.2.2.zip`** *(all-in-one installer — includes the `v3.2.2` daemon, eBPF probe, and Manager app)*
 
-*(You can also install `GarnetFAS-Manager-v3.2.0.apk` separately if you ever want to update just the app.)*
+*(You can also install `GarnetFAS-Manager-v3.2.2.apk` separately if you ever want to update just the app.)*
 
 ### Step 2: Flash & Reboot
 1. Open **KernelSU Next Manager** → **Modules** → **Install from storage**.
-2. Select **`GarnetFAS-KernelSU-v3.2.0.zip`**.
+2. Select **`GarnetFAS-KernelSU-v3.2.2.zip`**.
 3. Wait for *"Module installed successfully!"* and tap **Reboot**.
 
 ### Step 3: Verify & Enable When Ready
@@ -131,8 +132,8 @@ No. The app talks to the root daemon over a locked-down local IPC channel using 
 </details>
 
 <details>
-<summary><strong>Why are some toggles disabled and labeled "Pending v3.2 Runtime Wiring"?</strong></summary>
-Those extra macro and per-app controls (WALT, UFS, preload, ANGLE, DND, refresh override, etc.) are planned for <code>v3.2.0</code>. Rather than showing fake switches that do nothing, Garnet FAS disables and badges them honestly until their runtime wiring is finished and device-tested.
+<summary><strong>Why are some optional controls (Color Boost, Bypass Charging) still locked?</strong></summary>
+Optional standalone controls (WALT, UFS read-ahead, background app limits, preload, thread priority, DND, refresh override, ANGLE, GameManager downscale, and HWUI renderer) are active when running standalone. <strong>Display Color Boost</strong> and <strong>Bypass Charging Guard</strong> remain safely locked until verified safe on real hardware.
 </details>
 
 <details>
@@ -152,9 +153,9 @@ Remove <strong>Garnet FAS</strong> from KernelSU Next Manager and reboot. The un
 ### For Users
 - [Installation & Setup Guide](docs/INSTALLATION.md) — first-time install, config migration, and safe defaults
 - [Recovery & Uninstall Guide](docs/RECOVERY_AND_UNINSTALL.md) — Safe Disable, crash recovery, and clean removal
-- [Known Limitations](docs/KNOWN_LIMITATIONS.md) — honest parity notes and what is coming in `v3.2.0`
+- [Known Limitations](docs/KNOWN_LIMITATIONS.md) — honest parity notes, `v3.2.2` caveats, and deferred checks
 - [Safety & Resource Protection](SAFETY.md) — hard prohibitions, journal protocol, and bootloop guard
-- [Changelog](CHANGELOG.md) — full version history from `v1.0.0` to `v3.2.0`
+- [Changelog](CHANGELOG.md) — full version history from `v1.0.0` to `v3.2.2`
 
 ### For Developers & Tinkerers
 - [Architecture Overview](ARCHITECTURE.md) — how the daemon, eBPF probe, IPC, and Manager fit together
@@ -173,7 +174,7 @@ garnet-fas/
 ├── config/       # Default TOML configs (garnet-fas.toml, games.toml)
 ├── docs/         # User guides & deep technical references
 ├── ebpf/         # Non-CO-RE eBPF uprobe (frame_uprobe.c + compiled frame_uprobe.o)
-├── engine/       # Rust daemon & library (garnet-fasd, 48 integration tests)
+├── engine/       # Rust daemon & library (garnet-fasd v3.2.2, 1 unit + 68 integration tests)
 ├── module/       # KernelSU Next module scripts (service, post-fs-data, customize, uninstall)
 ├── perf-lab/     # Optional Windows Python telemetry & benchmark analyzer
 ├── tools/        # Release packaging & benchmark automation scripts

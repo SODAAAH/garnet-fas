@@ -25,6 +25,7 @@ pub struct TaskUclampOutcome {
     pub clamped_tids_count: usize,
     pub clamped_thread_names: Vec<String>,
     pub effective_uclamp_min: u32,
+    pub write_failed: bool,
     pub thread_stats: Vec<CriticalThreadStat>,
     pub warnings: Vec<String>,
 }
@@ -1037,16 +1038,24 @@ pub fn apply_task_uclamp_cached_with_caps(
                             .eperm_backoff_until_ms
                             .insert(tid, now_ms.saturating_add(15_000));
                     }
+                    outcome.write_failed = true;
                     outcome
                         .warnings
                         .push(format!("tid {} ({}): {}", tid, state.comm, msg));
                 }
             }
+        } else if backed_off && state.last_min != requested_min {
+            outcome.write_failed = true;
         } else if do_periodic_verify {
-            if let Ok((actual_k_min, _)) = get_tid_uclamp(tid) {
-                verified_min = actual_k_min;
-                state.last_min = actual_k_min;
-                cache.last_applied_uclamp.insert(tid, actual_k_min);
+            match get_tid_uclamp(tid) {
+                Ok((actual_k_min, _)) => {
+                    verified_min = actual_k_min;
+                    state.last_min = actual_k_min;
+                    cache.last_applied_uclamp.insert(tid, actual_k_min);
+                }
+                Err(_) => {
+                    outcome.write_failed = true;
+                }
             }
         }
 

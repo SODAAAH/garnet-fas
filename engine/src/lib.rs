@@ -23,3 +23,32 @@ pub fn monotonic_ms() -> u64 {
     let start = START.get_or_init(Instant::now);
     (start.elapsed().as_millis() as u64).saturating_add(1)
 }
+
+/// Returns milliseconds since boot using `CLOCK_BOOTTIME` on Linux/Android so suspend time
+/// is accounted for consistently across telemetry sample boundaries.
+/// Falls back to `monotonic_ms()` on non-Linux development hosts.
+pub fn boottime_ms() -> u64 {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        #[repr(C)]
+        struct Timespec {
+            tv_sec: i64,
+            tv_nsec: i64,
+        }
+        const CLOCK_BOOTTIME: i32 = 7;
+        extern "C" {
+            fn clock_gettime(clk_id: i32, tp: *mut Timespec) -> i32;
+        }
+        let mut ts = Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let rc = unsafe { clock_gettime(CLOCK_BOOTTIME, &mut ts) };
+        if rc == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0 {
+            return (ts.tv_sec as u64)
+                .saturating_mul(1000)
+                .saturating_add((ts.tv_nsec as u64) / 1_000_000);
+        }
+    }
+    monotonic_ms()
+}

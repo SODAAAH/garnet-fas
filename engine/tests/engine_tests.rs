@@ -624,6 +624,7 @@ fn test_ipc_dispatch_protocol_and_safe_disable() {
             engine_version: "1.0.0".to_string(),
             protocol_version: PROTOCOL_VERSION,
             timestamp_ms: 1000,
+            elapsed_realtime_ms: 1000,
             device_codename: "garnet".to_string(),
             device_model: "23122PCD1G".to_string(),
             operating_mode: OperatingMode::MonitoringOnly,
@@ -2392,15 +2393,19 @@ presentToPresent
     assert!(m.p99_frame_time_ms >= 16.0);
     assert!(m.low_1pct_fps > 0.0 && m.low_1pct_fps < m.avg_fps);
 
-    // Battery wattage normalization (uA/uV, mA/mV, charging -> 0.0)
+    // Battery wattage deterministic uA/uV scaling & status-aware polarity
     assert!(
         (compute_battery_watts("Discharging", Some(-1_200_000), Some(4_000_000)) - 4.8).abs()
             < 0.05
     );
-    assert!((compute_battery_watts("Discharging", Some(1_000), Some(4_000)) - 4.0).abs() < 0.05);
+    // Low current (1_000 uA = 1 mA) stays inside zero-current deadband -> 0.0 W (no 1000x spike)
     assert_eq!(
-        compute_battery_watts("Charging", Some(2_000_000), Some(4_200_000)),
+        compute_battery_watts("Discharging", Some(1_000), Some(4_000_000)),
         0.0
+    );
+    // Charging magnitude is preserved regardless of sign (direction carries polarity)
+    assert!(
+        (compute_battery_watts("Charging", Some(2_000_000), Some(4_200_000)) - 8.4).abs() < 0.05
     );
 
     // SessionScorecard FPS/W persistence
@@ -2413,7 +2418,8 @@ presentToPresent
     let snap = DaemonSnapshot {
         engine_version: "2.0.0".to_string(),
         protocol_version: PROTOCOL_VERSION,
-        timestamp_ms: 11_000,
+        timestamp_ms: 10_000,
+        elapsed_realtime_ms: 10_000,
         device_codename: "garnet".to_string(),
         device_model: "23122PCD1G".to_string(),
         operating_mode: OperatingMode::Adaptive,
@@ -2436,6 +2442,7 @@ presentToPresent
             cpu_max_c: 68.0,
             skin_c: 41.5,
             battery_watts: 4.0,
+            battery_power_dir: garnet_fas::types::BatteryPowerDirection::Discharging,
             ..Default::default()
         },
         azenith: AzState::default(),
@@ -2735,8 +2742,10 @@ fn test_v300_two_phase_journal_recovery_paired_and_cross_boot() {
                 target: "tid:42".to_string(),
                 kind: JournalKind::EphemeralThread,
                 boot_id: "boot-OLD".to_string(),
+                daemon_instance_id: None,
                 original_value: "0".to_string(),
                 confirmed_value: Some("384".to_string()),
+                last_live_value: None,
                 pending_write: None,
                 ownership_state: OwnershipState::Owned,
                 thread_identity: Some(ThreadIdentity {
@@ -2746,6 +2755,7 @@ fn test_v300_two_phase_journal_recovery_paired_and_cross_boot() {
                     tid_start_ticks: 11,
                 }),
                 paired: None,
+                gamemanager: None,
             },
         );
         jm.save().unwrap();
@@ -3278,8 +3288,10 @@ fn test_v300_audit_journal_value_corrupt_preserve_and_paired_relinquish() {
             target: "tid:777".to_string(),
             kind: JournalKind::EphemeralThread,
             boot_id: "b1".to_string(),
+            daemon_instance_id: None,
             original_value: "0".to_string(),
             confirmed_value: Some("384".to_string()),
+            last_live_value: None,
             pending_write: None,
             ownership_state: OwnershipState::Owned,
             thread_identity: Some(ThreadIdentity {
@@ -3289,6 +3301,7 @@ fn test_v300_audit_journal_value_corrupt_preserve_and_paired_relinquish() {
                 tid_start_ticks: 20,
             }),
             paired: None,
+            gamemanager: None,
         },
     );
     let mut tid_writes = 0usize;
@@ -4080,8 +4093,10 @@ fn test_v310_paired_recovery_intermediate_and_ipc_security() {
             target: "angle:com.example.game".to_string(),
             kind: JournalKind::PairedAndroidSetting,
             boot_id: "boot-1".to_string(),
+            daemon_instance_id: None,
             original_value: "null||null".to_string(),
             confirmed_value: Some("com.example.game||angle".to_string()),
+            last_live_value: None,
             pending_write: None,
             ownership_state: OwnershipState::Recovering,
             thread_identity: None,
@@ -4097,6 +4112,7 @@ fn test_v310_paired_recovery_intermediate_and_ipc_security() {
                 valid_intermediates: Vec::new(),
                 pending_gen: None,
             }),
+            gamemanager: None,
         },
     );
     jm.save().unwrap();
@@ -5146,18 +5162,27 @@ fn test_v320_gamemanager_roundtrip_and_sanitization() {
     .is_err());
 
     let mut exec_log: Vec<Vec<String>> = Vec::new();
+    let applied_flag = std::cell::Cell::new(false);
     let snap = apply_gamemanager_downscale_with_ops(
         &mut jm,
         "com.example.game",
         0.80,
         |_| {
-            Ok((
-                "Current mode: standard\nSupported modes: standard, custom\n".to_string(),
-                "mode=custom, scaling=0.90, fps=60\n".to_string(),
-            ))
+            if applied_flag.get() {
+                Ok((
+                    "Current mode: custom\nSupported modes: standard, custom\n".to_string(),
+                    "mode=custom, scaling=0.80, fps=60\n".to_string(),
+                ))
+            } else {
+                Ok((
+                    "Current mode: standard\nSupported modes: standard, custom\n".to_string(),
+                    "mode=custom, scaling=0.90, fps=60\n".to_string(),
+                ))
+            }
         },
         |args| {
             exec_log.push(args.to_vec());
+            applied_flag.set(true);
             Ok(())
         },
     )
@@ -5363,4 +5388,1661 @@ fn test_v320_battery_saver_monitor_and_live_journal_summary() {
     assert_eq!(jm.summary().owned_count, 0);
     assert_eq!(jm.summary().restored_count, 1);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_v322_stage1_ioprio_normalization_and_canonical_compare() {
+    use garnet_fas::journal::{JournalManager, OwnershipState};
+    use garnet_fas::macro_orch::containment::{
+        apply_tier1_priority_with_ops, ioprio_matches, normalize_ioprio_for_set,
+        restore_tier1_priority_checked_with_ops, IOPRIO_PRIO_BE_0, TIER1_TARGET_NICE,
+    };
+
+    assert_eq!(normalize_ioprio_for_set(0), 0);
+    assert_eq!(normalize_ioprio_for_set(4), 0); // IOPRIO_CLASS_NONE | 4 -> 0
+    assert_eq!(normalize_ioprio_for_set(16384), 16384); // BE/0 preserved
+    assert_eq!(normalize_ioprio_for_set(16388), 16388); // BE/4 preserved
+    assert!(ioprio_matches(0, 4));
+    assert!(ioprio_matches(4, 0));
+    assert!(!ioprio_matches(16384, 16388));
+
+    // Cases: orig=4 (NONE|4), orig=16384 (BE|0), orig=16388 (BE|4)
+    for (tid, orig_nice, orig_io, expected_set_io, readback_io) in [
+        (5001, 0, 4, 0, 4), // kernel reads back 4 after set(0)
+        (5002, -2, 16384, 16384, 16384),
+        (5003, -10, 16388, 16388, 16388),
+    ] {
+        let (dir, mut jm) = make_temp_journal(&format!("s1_ioprio_{}", tid));
+        let live = std::cell::Cell::new((orig_nice, orig_io));
+        let recorded_set = std::cell::Cell::new(None::<(i32, i32)>);
+
+        let snap = apply_tier1_priority_with_ops(
+            &mut jm,
+            900,
+            tid,
+            0,
+            1000,
+            2000 + tid as u64,
+            |_| Ok(live.get()),
+            |_, n, io| {
+                live.set((n, io));
+                Ok(())
+            },
+        )
+        .unwrap()
+        .expect("should apply SCHED_OTHER");
+        assert_eq!(live.get(), (TIER1_TARGET_NICE, IOPRIO_PRIO_BE_0));
+
+        let restored = restore_tier1_priority_checked_with_ops(
+            &mut jm,
+            &snap,
+            |_, _, _, _| true,
+            |_| Ok((orig_nice, readback_io)),
+            |_, n, io| {
+                recorded_set.set(Some((n, io)));
+                live.set((n, readback_io));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(restored);
+        assert_eq!(recorded_set.get(), Some((orig_nice, expected_set_io)));
+        let key = format!("thread_prio:{}", tid);
+        let entry = jm.journal.entries.get(&key).unwrap();
+        assert_eq!(entry.ownership_state, OwnershipState::Restored);
+        assert_ne!(entry.ownership_state, OwnershipState::ExternalOverride);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Silence unused import warning
+    let _ = std::any::type_name::<JournalManager>();
+}
+
+#[test]
+fn test_v322_stage1_partial_restore_retains_snapshot_and_retries_without_external_override() {
+    use garnet_fas::config::{GameProfileEntry, MacroConfig};
+    use garnet_fas::journal::OwnershipState;
+    use garnet_fas::macro_orch::{MacroOrchestrator, MacroReconcileContext};
+    use garnet_fas::types::{ActivationTier, MacroCapabilities, OwnershipMode, SystemProfileMode};
+
+    let (dir, mut jm) = make_temp_journal("s1_partial_restore");
+    let mut ops = MockMacroOps::default();
+    ops.nice_ioprio.insert(7001, (0, 16384));
+    ops.valid_threads.insert((4242, 7001, 50, 51));
+
+    let game = GameProfileEntry {
+        package: "com.mobile.legends".to_string(),
+        display_name: "MLBB".to_string(),
+        enabled: true,
+        target_fps: 120,
+        profile: FasProfile::Gaming,
+        monitoring_only: false,
+        renderer_hint: String::new(),
+        critical_threads: vec![],
+        last_benchmark_avg_fps: 0.0,
+        last_benchmark_1pct_low: 0.0,
+        gl_driver: garnet_fas::types::GlDriverMode::Default,
+        lite_mode: false,
+        dnd_during_game: false,
+        display_refresh_override_hz: None,
+        gamemanager_downscale: None,
+    };
+    let mut macro_cfg = MacroConfig {
+        enable_thread_priority: true,
+        ..Default::default()
+    };
+    let mut macro_caps = MacroCapabilities::default();
+    let mut orch = MacroOrchestrator::new();
+
+    // 1. Apply priority on non-thermal tick
+    let mut ctx = MacroReconcileContext {
+        ownership: OwnershipMode::Standalone,
+        disable_all_tweaks: false,
+        tier: ActivationTier::Controlled,
+        error_safe_mode: false,
+        active_system_profile: SystemProfileMode::Gaming,
+        thermal_limited: false,
+        active_game: Some((&game, 4242)),
+        tier1_tids: vec![(7001, 0, 50, 51)],
+        macro_cfg: &macro_cfg,
+        macro_caps: &mut macro_caps,
+    };
+    let errs = orch.reconcile(&mut jm, &mut ops, &mut ctx);
+    assert!(errs.is_empty(), "apply errs: {:?}", errs);
+    assert_eq!(ops.nice_ioprio.get(&7001), Some(&(-6, 16384)));
+
+    // 2. Inject partial restore failure (nice restored to 0, ioprio_set fails leaving 16384)
+    let mut fail_ops = PartialFailNiceIoOps {
+        inner: &mut ops,
+        fail_next_set: true,
+    };
+    let mut ctx_thermal = MacroReconcileContext {
+        ownership: OwnershipMode::Standalone,
+        disable_all_tweaks: false,
+        tier: ActivationTier::Controlled,
+        error_safe_mode: false,
+        active_system_profile: SystemProfileMode::Gaming,
+        thermal_limited: true,
+        active_game: Some((&game, 4242)),
+        tier1_tids: vec![(7001, 0, 50, 51)],
+        macro_cfg: &macro_cfg,
+        macro_caps: &mut macro_caps,
+    };
+    let errs2 = orch.reconcile(&mut jm, &mut fail_ops, &mut ctx_thermal);
+    assert_eq!(errs2.len(), 1);
+    let ent = jm.journal.entries.get("thread_prio:7001").unwrap();
+    assert_eq!(ent.ownership_state, OwnershipState::RestorePending);
+    assert_eq!(ent.last_live_value.as_deref(), Some("0:16384"));
+
+    // 3. Subsequent non-thermal tick retries restore cleanly and NEVER marks ExternalOverride
+    macro_cfg.enable_thread_priority = true;
+    let mut ctx_recover = MacroReconcileContext {
+        ownership: OwnershipMode::Standalone,
+        disable_all_tweaks: false,
+        tier: ActivationTier::Controlled,
+        error_safe_mode: false,
+        active_system_profile: SystemProfileMode::Gaming,
+        thermal_limited: false,
+        active_game: Some((&game, 4242)),
+        tier1_tids: vec![(7001, 0, 50, 51)],
+        macro_cfg: &macro_cfg,
+        macro_caps: &mut macro_caps,
+    };
+    let errs3 = orch.reconcile(&mut jm, &mut fail_ops, &mut ctx_recover);
+    assert!(errs3.is_empty(), "retry errs: {:?}", errs3);
+    assert_eq!(
+        jm.journal
+            .entries
+            .get("thread_prio:7001")
+            .unwrap()
+            .ownership_state,
+        OwnershipState::Restored
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    struct PartialFailNiceIoOps<'a> {
+        inner: &'a mut MockMacroOps,
+        fail_next_set: bool,
+    }
+    impl<'a> garnet_fas::macro_orch::MacroOps for PartialFailNiceIoOps<'a> {
+        fn read_sysfs(&mut self, path: &str) -> Result<String, String> {
+            self.inner.read_sysfs(path)
+        }
+        fn write_sysfs(&mut self, path: &str, value: &str) -> Result<(), String> {
+            self.inner.write_sysfs(path, value)
+        }
+        fn read_setting(&mut self, ns_key: &str) -> Result<String, String> {
+            self.inner.read_setting(ns_key)
+        }
+        fn write_setting(&mut self, ns_key: &str, value: &str) -> Result<(), String> {
+            self.inner.write_setting(ns_key, value)
+        }
+        fn read_prop(&mut self, key: &str) -> Result<Option<String>, String> {
+            self.inner.read_prop(key)
+        }
+        fn write_prop(&mut self, key: &str, value: Option<&str>) -> Result<(), String> {
+            self.inner.write_prop(key, value)
+        }
+        fn gm_list(&mut self, pkg: &str) -> Result<(String, String), String> {
+            self.inner.gm_list(pkg)
+        }
+        fn gm_exec(&mut self, args: &[String]) -> Result<(), String> {
+            self.inner.gm_exec(args)
+        }
+        fn gm_restore(
+            &mut self,
+            pkg: &str,
+            snap: &garnet_fas::macro_orch::per_app::GameModeConfigSnapshot,
+        ) -> Result<(), String> {
+            self.inner.gm_restore(pkg, snap)
+        }
+        fn get_nice_ioprio(&mut self, tid: i32) -> Result<(i32, i32), String> {
+            self.inner.get_nice_ioprio(tid)
+        }
+        fn set_nice_ioprio(&mut self, tid: i32, nice: i32, ioprio: i32) -> Result<(), String> {
+            if self.fail_next_set {
+                self.fail_next_set = false;
+                // Simulate nice restored before ioprio_set EINVAL
+                self.inner.nice_ioprio.insert(tid, (nice, 16384));
+                return Err("ioprio_set EINVAL".to_string());
+            }
+            self.inner.set_nice_ioprio(tid, nice, ioprio)
+        }
+        fn verify_thread_ticks(&mut self, pid: u32, tid: i32, pt: u64, tt: u64) -> bool {
+            self.inner.verify_thread_ticks(pid, tid, pt, tt)
+        }
+    }
+}
+
+#[test]
+fn test_v322_stage1_single_daemon_lifetime_ephemeral_thread_and_reused_tid() {
+    use garnet_fas::journal::{
+        JournalEntry, JournalKind, JournalManager, OwnershipState, ThreadIdentity,
+    };
+    use garnet_fas::macro_orch::containment::restore_tier1_priority_checked_with_ops;
+
+    let (dir, mut jm1) = make_temp_journal("s1_instance_lifetime");
+    let jpath = jm1.path().to_path_buf();
+    let boot = "same-boot-id";
+    jm1.journal.boot_id = boot.to_string();
+
+    // Seed old ephemeral thread, persistent setting, and gamemanager entry
+    jm1.journal.entries.insert(
+        "thread_prio:888".to_string(),
+        JournalEntry {
+            target: "thread_prio:888".to_string(),
+            kind: JournalKind::EphemeralThread,
+            boot_id: boot.to_string(),
+            daemon_instance_id: Some("old-instance-1".to_string()),
+            original_value: "0:4".to_string(),
+            confirmed_value: Some("-6:16384".to_string()),
+            last_live_value: None,
+            pending_write: None,
+            ownership_state: OwnershipState::Owned,
+            thread_identity: Some(ThreadIdentity {
+                pid: 100,
+                tid: 888,
+                proc_start_ticks: 10,
+                tid_start_ticks: 11,
+            }),
+            paired: None,
+            gamemanager: None,
+        },
+    );
+    jm1.journal.entries.insert(
+        "thread_prio:889".to_string(),
+        JournalEntry {
+            target: "thread_prio:889".to_string(),
+            kind: JournalKind::EphemeralThread,
+            boot_id: "prior-boot-id".to_string(),
+            daemon_instance_id: None,
+            original_value: "0:0".to_string(),
+            confirmed_value: Some("-6:16384".to_string()),
+            last_live_value: None,
+            pending_write: None,
+            ownership_state: OwnershipState::Owned,
+            thread_identity: Some(ThreadIdentity {
+                pid: 101,
+                tid: 889,
+                proc_start_ticks: 10,
+                tid_start_ticks: 12,
+            }),
+            paired: None,
+            gamemanager: None,
+        },
+    );
+    jm1.journal.entries.insert(
+        "global:zen_mode".to_string(),
+        JournalEntry {
+            target: "global:zen_mode".to_string(),
+            kind: JournalKind::PersistentAndroidSetting,
+            boot_id: "prior-boot-id".to_string(),
+            daemon_instance_id: None,
+            original_value: "0".to_string(),
+            confirmed_value: Some("1".to_string()),
+            last_live_value: None,
+            pending_write: None,
+            ownership_state: OwnershipState::Owned,
+            thread_identity: None,
+            paired: None,
+            gamemanager: None,
+        },
+    );
+    jm1.journal.entries.insert(
+        "gamemanager:com.mobile.legends".to_string(),
+        JournalEntry {
+            target: "gamemanager:com.mobile.legends".to_string(),
+            kind: JournalKind::PersistentAndroidSetting,
+            boot_id: "prior-boot-id".to_string(),
+            daemon_instance_id: None,
+            original_value: "{\"active_mode\":\"standard\",\"mode_configs\":[]}".to_string(),
+            confirmed_value: Some("downscale:0.90".to_string()),
+            last_live_value: None,
+            pending_write: None,
+            ownership_state: OwnershipState::Owned,
+            thread_identity: None,
+            paired: None,
+            gamemanager: None,
+        },
+    );
+    jm1.save().unwrap();
+
+    // Same-boot, different-daemon_instance_id restart retires BOTH ephemeral threads
+    // while preserving persistent and gamemanager entries and performing zero writes.
+    let mut jm2 = JournalManager::open_with_instance_id(&jpath, boot, "new-instance-2").unwrap();
+    assert_eq!(jm2.retired_ephemeral_threads, 2);
+    assert!(!jm2.journal.entries.contains_key("thread_prio:888"));
+    assert!(!jm2.journal.entries.contains_key("thread_prio:889"));
+    assert!(jm2.journal.entries.contains_key("global:zen_mode"));
+    assert!(jm2
+        .journal
+        .entries
+        .contains_key("gamemanager:com.mobile.legends"));
+
+    // Reused-TID mismatch skips writes safely and retires the stale entry.
+    let snap = garnet_fas::macro_orch::containment::ThreadPrioritySnapshot {
+        pid: 200,
+        tid: 900,
+        proc_start_ticks: 50,
+        tid_start_ticks: 51,
+        orig_nice: 0,
+        orig_ioprio: 4,
+    };
+    let mut writes = 0usize;
+    jm2.journal.entries.insert(
+        "thread_prio:900".to_string(),
+        JournalEntry {
+            target: "thread_prio:900".to_string(),
+            kind: JournalKind::EphemeralThread,
+            boot_id: boot.to_string(),
+            daemon_instance_id: Some("new-instance-2".to_string()),
+            original_value: "0:4".to_string(),
+            confirmed_value: Some("-6:16384".to_string()),
+            last_live_value: None,
+            pending_write: None,
+            ownership_state: OwnershipState::Owned,
+            thread_identity: Some(ThreadIdentity {
+                pid: 200,
+                tid: 900,
+                proc_start_ticks: 50,
+                tid_start_ticks: 51,
+            }),
+            paired: None,
+            gamemanager: None,
+        },
+    );
+    let ok = restore_tier1_priority_checked_with_ops(
+        &mut jm2,
+        &snap,
+        |_, _, _, _| false,
+        |_| Ok((0, 0)),
+        |_, _, _| {
+            writes += 1;
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(!ok);
+    assert_eq!(writes, 0);
+    assert!(!jm2.journal.entries.contains_key("thread_prio:900"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn gm_test_game(pkg: &str, downscale: Option<f32>) -> garnet_fas::config::GameProfileEntry {
+    garnet_fas::config::GameProfileEntry {
+        package: pkg.to_string(),
+        display_name: pkg.to_string(),
+        enabled: true,
+        target_fps: 120,
+        profile: FasProfile::Gaming,
+        monitoring_only: false,
+        renderer_hint: String::new(),
+        critical_threads: vec![],
+        last_benchmark_avg_fps: 0.0,
+        last_benchmark_1pct_low: 0.0,
+        gl_driver: garnet_fas::types::GlDriverMode::Default,
+        lite_mode: false,
+        dnd_during_game: false,
+        display_refresh_override_hz: None,
+        gamemanager_downscale: downscale,
+    }
+}
+
+struct StatefulGmOps {
+    modes_out: String,
+    configs_out: String,
+    list_calls: usize,
+    exec_calls: Vec<Vec<String>>,
+    fail_list: bool,
+    fail_exec: bool,
+}
+
+impl StatefulGmOps {
+    fn new(modes: &str, cfgs: &str) -> Self {
+        Self {
+            modes_out: modes.to_string(),
+            configs_out: cfgs.to_string(),
+            list_calls: 0,
+            exec_calls: Vec::new(),
+            fail_list: false,
+            fail_exec: false,
+        }
+    }
+}
+
+impl garnet_fas::macro_orch::MacroOps for StatefulGmOps {
+    fn read_sysfs(&mut self, _: &str) -> Result<String, String> {
+        Err("unused".to_string())
+    }
+    fn write_sysfs(&mut self, _: &str, _: &str) -> Result<(), String> {
+        Err("unused".to_string())
+    }
+    fn read_setting(&mut self, _: &str) -> Result<String, String> {
+        Ok("0".to_string())
+    }
+    fn write_setting(&mut self, _: &str, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn read_prop(&mut self, _: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+    fn write_prop(&mut self, _: &str, _: Option<&str>) -> Result<(), String> {
+        Ok(())
+    }
+    fn gm_list(&mut self, _: &str) -> Result<(String, String), String> {
+        self.list_calls += 1;
+        if self.fail_list {
+            return Err("cmd game unavailable".to_string());
+        }
+        Ok((self.modes_out.clone(), self.configs_out.clone()))
+    }
+    fn gm_exec(&mut self, args: &[String]) -> Result<(), String> {
+        if self.fail_exec {
+            return Err("cmd game failed".to_string());
+        }
+        self.exec_calls.push(args.to_vec());
+        if args.get(1).map(String::as_str) == Some("set") {
+            let ds = args
+                .windows(2)
+                .find(|w| w[0] == "--downscale")
+                .map(|w| w[1].clone())
+                .unwrap_or_default();
+            self.modes_out =
+                "com.mobile.legends current mode: custom, available game modes: [standard,custom]\n"
+                    .to_string();
+            if ds == "disable" {
+                self.configs_out =
+                    "com.mobile.legends interventions: \n No intervention found\n".to_string();
+            } else {
+                self.configs_out = format!(
+                    "com.mobile.legends interventions: \n[Name:com.mobile.legends Modes: {{4=[Game Mode:4,Scaling:{},Use Angle:false,Fps:-1,Loading Boost Duration:-1]}}]\n",
+                    ds
+                );
+            }
+        } else if args.get(1).map(String::as_str) == Some("reset") {
+            self.modes_out =
+                "com.mobile.legends current mode: standard, available game modes: [standard,custom]\n"
+                    .to_string();
+            self.configs_out =
+                "com.mobile.legends interventions: \n No intervention found\n".to_string();
+        }
+        Ok(())
+    }
+    fn gm_restore(
+        &mut self,
+        _: &str,
+        _: &garnet_fas::macro_orch::per_app::GameModeConfigSnapshot,
+    ) -> Result<(), String> {
+        panic!("direct gm_restore() bypass must never be called!");
+    }
+    fn get_nice_ioprio(&mut self, _: i32) -> Result<(i32, i32), String> {
+        Err("unused".to_string())
+    }
+    fn set_nice_ioprio(&mut self, _: i32, _: i32, _: i32) -> Result<(), String> {
+        Err("unused".to_string())
+    }
+    fn verify_thread_ticks(&mut self, _: u32, _: i32, _: u64, _: u64) -> bool {
+        false
+    }
+}
+
+#[test]
+fn test_v322_stage2_gamemanager_restart_and_no_double_restore() {
+    use garnet_fas::config::MacroConfig;
+    use garnet_fas::journal::OwnershipState;
+    use garnet_fas::macro_orch::{MacroOrchestrator, MacroReconcileContext};
+    use garnet_fas::types::{ActivationTier, MacroCapabilities, OwnershipMode, SystemProfileMode};
+
+    let (dir, mut jm) = make_temp_journal("s2_gm_restart");
+    let mut ops = StatefulGmOps::new(
+        "com.mobile.legends current mode: standard, available game modes: [standard,custom]\n",
+        "com.mobile.legends interventions: \n No intervention found\n",
+    );
+    let game = gm_test_game("com.mobile.legends", Some(0.85));
+    let macro_cfg = MacroConfig::default();
+    let mut caps = MacroCapabilities {
+        gamemanager_downscale_available: true,
+        ..Default::default()
+    };
+
+    let mut orch1 = MacroOrchestrator::new();
+    let mut ctx = MacroReconcileContext {
+        ownership: OwnershipMode::Standalone,
+        disable_all_tweaks: false,
+        tier: ActivationTier::Controlled,
+        error_safe_mode: false,
+        active_system_profile: SystemProfileMode::Gaming,
+        thermal_limited: false,
+        active_game: Some((&game, 1000)),
+        tier1_tids: vec![],
+        macro_cfg: &macro_cfg,
+        macro_caps: &mut caps,
+    };
+    let e1 = orch1.reconcile(&mut jm, &mut ops, &mut ctx);
+    assert!(e1.is_empty(), "apply errs: {:?}", e1);
+    assert_eq!(
+        jm.entry_ownership_state("gamemanager:com.mobile.legends"),
+        Some(OwnershipState::Owned)
+    );
+
+    // restore_all_with_ops goes through journal (NOT direct gm_restore) and marks Restored
+    let r_errs = orch1.restore_all_with_ops(&mut jm, &mut ops);
+    assert!(r_errs.is_empty(), "restore errs: {:?}", r_errs);
+    assert_eq!(
+        jm.entry_ownership_state("gamemanager:com.mobile.legends"),
+        Some(OwnershipState::Restored)
+    );
+    assert_eq!(ops.exec_calls.len(), 2); // set + reset
+
+    // Restart: new MacroOrchestrator on same journal re-applies cleanly with ZERO false ExternalOverride
+    let mut orch2 = MacroOrchestrator::new();
+    let startup_errs = orch2.reconcile_persistent_on_startup(&mut jm, &mut ops);
+    assert!(startup_errs.is_empty());
+    let mut ctx2 = MacroReconcileContext {
+        ownership: OwnershipMode::Standalone,
+        disable_all_tweaks: false,
+        tier: ActivationTier::Controlled,
+        error_safe_mode: false,
+        active_system_profile: SystemProfileMode::Gaming,
+        thermal_limited: false,
+        active_game: Some((&game, 1001)),
+        tier1_tids: vec![],
+        macro_cfg: &macro_cfg,
+        macro_caps: &mut caps,
+    };
+    let e2 = orch2.reconcile(&mut jm, &mut ops, &mut ctx2);
+    assert!(e2.is_empty(), "restart errs: {:?}", e2);
+    assert_eq!(
+        jm.entry_ownership_state("gamemanager:com.mobile.legends"),
+        Some(OwnershipState::Owned)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_v322_stage2_v3_to_v4_migration_backup_and_four_branches() {
+    use garnet_fas::journal::{
+        JournalManager, OwnershipState, JOURNAL_SCHEMA_VERSION, JOURNAL_V3_BACKUP_FILENAME,
+    };
+
+    let dir = std::env::temp_dir().join(format!(
+        "garnet_fas_s2_mig_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let jpath = dir.join("recovery_journal.json");
+
+    let v3_raw = serde_json::json!({
+        "schema_version": 3,
+        "boot_id": "old-boot",
+        "next_generation": 5,
+        "error_safe_mode": false,
+        "error_safe_reason": null,
+        "entries": {
+            "gamemanager:com.mobile.legends": {
+                "target": "gamemanager:com.mobile.legends",
+                "kind": "persistent_android_setting",
+                "boot_id": "old-boot",
+                "original_value": "{\"active_mode\":\"standard\",\"mode_configs\":[]}",
+                "confirmed_value": "downscale:0.90",
+                "pending_write": null,
+                "ownership_state": "owned",
+                "thread_identity": null,
+                "paired": null
+            }
+        }
+    });
+    std::fs::write(&jpath, serde_json::to_vec_pretty(&v3_raw).unwrap()).unwrap();
+
+    // Load triggers backup + atomic migration v3 -> v4
+    let jm = JournalManager::open(&jpath).unwrap();
+    assert_eq!(jm.journal.schema_version, JOURNAL_SCHEMA_VERSION);
+    let bak = dir.join(JOURNAL_V3_BACKUP_FILENAME);
+    assert!(bak.exists(), "v3 backup must be preserved");
+    let bak_val: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&bak).unwrap()).unwrap();
+    assert_eq!(bak_val["schema_version"], 3);
+    let gm_state = jm
+        .gamemanager_state("gamemanager:com.mobile.legends")
+        .expect("typed GameManager state migrated");
+    assert_eq!(gm_state.requested_ratio_hundredths, 90);
+    assert_eq!(gm_state.applied.active_mode, "custom");
+
+    // Branch 1: matches original -> Restored (zero exec writes)
+    {
+        let mut jm1 = JournalManager::open(&jpath).unwrap();
+        let mut execs = 0usize;
+        let ok = jm1
+            .restore_gamemanager_entry_with_ops(
+                "gamemanager:com.mobile.legends",
+                |_| {
+                    Ok((
+                        "com.mobile.legends current mode: standard, available game modes: [standard,custom]".to_string(),
+                        "No intervention found".to_string(),
+                    ))
+                },
+                |_| {
+                    execs += 1;
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert!(ok);
+        assert_eq!(execs, 0);
+        assert_eq!(
+            jm1.entry_ownership_state("gamemanager:com.mobile.legends"),
+            Some(OwnershipState::Restored)
+        );
+    }
+
+    // Branch 2: matches applied -> restores original
+    {
+        std::fs::write(&jpath, serde_json::to_vec_pretty(&v3_raw).unwrap()).unwrap();
+        let mut jm2 = JournalManager::open(&jpath).unwrap();
+        let ops_cell = std::cell::RefCell::new(StatefulGmOps::new(
+            "com.mobile.legends current mode: custom, available game modes: [standard,custom]",
+            "[Name:com.mobile.legends Modes: {4=[Game Mode:4,Scaling:0.9,Use Angle:false,Fps:-1,Loading Boost Duration:-1]}]",
+        ));
+        let ok = jm2
+            .restore_gamemanager_entry_with_ops(
+                "gamemanager:com.mobile.legends",
+                |p| garnet_fas::macro_orch::MacroOps::gm_list(&mut *ops_cell.borrow_mut(), p),
+                |a| garnet_fas::macro_orch::MacroOps::gm_exec(&mut *ops_cell.borrow_mut(), a),
+            )
+            .unwrap();
+        assert!(ok);
+        assert_eq!(ops_cell.borrow().exec_calls.len(), 1);
+        assert_eq!(
+            jm2.entry_ownership_state("gamemanager:com.mobile.legends"),
+            Some(OwnershipState::Restored)
+        );
+    }
+
+    // Branch 3: external change -> ExternalOverride (zero writes)
+    {
+        std::fs::write(&jpath, serde_json::to_vec_pretty(&v3_raw).unwrap()).unwrap();
+        let mut jm3 = JournalManager::open(&jpath).unwrap();
+        let mut execs = 0usize;
+        let ok = jm3
+            .restore_gamemanager_entry_with_ops(
+                "gamemanager:com.mobile.legends",
+                |_| {
+                    Ok((
+                        "com.mobile.legends current mode: custom, available game modes: [standard,custom]".to_string(),
+                        "[Name:com.mobile.legends Modes: {4=[Game Mode:4,Scaling:0.75,Use Angle:false,Fps:60,Loading Boost Duration:-1]}]".to_string(),
+                    ))
+                },
+                |_| {
+                    execs += 1;
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert!(!ok);
+        assert_eq!(execs, 0);
+        assert_eq!(
+            jm3.entry_ownership_state("gamemanager:com.mobile.legends"),
+            Some(OwnershipState::ExternalOverride)
+        );
+    }
+
+    // Branch 4: unreadable -> Unresolved (NOT ExternalOverride)
+    {
+        std::fs::write(&jpath, serde_json::to_vec_pretty(&v3_raw).unwrap()).unwrap();
+        let mut jm4 = JournalManager::open(&jpath).unwrap();
+        let err = jm4.restore_gamemanager_entry_with_ops(
+            "gamemanager:com.mobile.legends",
+            |_| Ok(("garbled garbage".to_string(), "".to_string())),
+            |_| Ok(()),
+        );
+        assert!(err.is_err());
+        assert_eq!(
+            jm4.entry_ownership_state("gamemanager:com.mobile.legends"),
+            Some(OwnershipState::Unresolved)
+        );
+    }
+
+    // Future schema version 99 refuses to load without mutating file
+    let v99 = dir.join("future_journal.json");
+    let v99_bytes = br#"{"schema_version":99,"boot_id":"b","entries":{}}"#;
+    std::fs::write(&v99, v99_bytes).unwrap();
+    assert!(JournalManager::open(&v99).is_err());
+    assert_eq!(std::fs::read(&v99).unwrap(), v99_bytes);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_v322_stage2_external_override_suppression_unresolved_backoff_and_restore_backup() {
+    use garnet_fas::config::MacroConfig;
+    use garnet_fas::journal::{JournalEntry, JournalKind, OwnershipState};
+    use garnet_fas::macro_orch::{MacroOrchestrator, MacroReconcileContext};
+    use garnet_fas::types::{ActivationTier, MacroCapabilities, OwnershipMode, SystemProfileMode};
+
+    // G-3: Genuine ExternalOverride -> zero gm_list calls on subsequent ticks, single transition WARN
+    let (dir, mut jm) = make_temp_journal("s2_g3_suppress");
+    let mut ops = StatefulGmOps::new(
+        "com.mobile.legends current mode: standard, available game modes: [standard,custom]",
+        "No intervention found",
+    );
+    let game = gm_test_game("com.mobile.legends", Some(0.85));
+    let macro_cfg = MacroConfig::default();
+    let mut caps = MacroCapabilities {
+        gamemanager_downscale_available: true,
+        ..Default::default()
+    };
+    let mut orch = MacroOrchestrator::new();
+    let mut ctx = MacroReconcileContext {
+        ownership: OwnershipMode::Standalone,
+        disable_all_tweaks: false,
+        tier: ActivationTier::Controlled,
+        error_safe_mode: false,
+        active_system_profile: SystemProfileMode::Gaming,
+        thermal_limited: false,
+        active_game: Some((&game, 1000)),
+        tier1_tids: vec![],
+        macro_cfg: &macro_cfg,
+        macro_caps: &mut caps,
+    };
+    assert!(orch.reconcile(&mut jm, &mut ops, &mut ctx).is_empty());
+
+    // Simulate external change + fresh restart
+    ops.modes_out =
+        "com.mobile.legends current mode: custom, available game modes: [standard,custom]"
+            .to_string();
+    ops.configs_out =
+        "[Name:com.mobile.legends Modes: {4=[Game Mode:4,Scaling:0.7,Use Angle:false,Fps:60,Loading Boost Duration:-1]}]"
+            .to_string();
+    ops.list_calls = 0;
+
+    let mut orch_re = MacroOrchestrator::new();
+    let s_errs = orch_re.reconcile_persistent_on_startup(&mut jm, &mut ops);
+    assert_eq!(s_errs.len(), 1); // single transition WARN
+    assert!(s_errs[0].contains("ExternalOverride"));
+    let calls_after_detect = ops.list_calls;
+
+    for _ in 0..5 {
+        let mut ctx_n = MacroReconcileContext {
+            ownership: OwnershipMode::Standalone,
+            disable_all_tweaks: false,
+            tier: ActivationTier::Controlled,
+            error_safe_mode: false,
+            active_system_profile: SystemProfileMode::Gaming,
+            thermal_limited: false,
+            active_game: Some((&game, 1001)),
+            tier1_tids: vec![],
+            macro_cfg: &macro_cfg,
+            macro_caps: &mut caps,
+        };
+        let en = orch_re.reconcile(&mut jm, &mut ops, &mut ctx_n);
+        assert!(en.is_empty(), "must not spam WARN per tick: {:?}", en);
+    }
+    assert_eq!(
+        ops.list_calls, calls_after_detect,
+        "must make zero gm_list calls after ExternalOverride"
+    );
+
+    // Bounded backoff for Unresolved GameManager state
+    let (dir_u, mut jm_u) = make_temp_journal("s2_unresolved_backoff");
+    let mut ops_u = StatefulGmOps::new("", "");
+    ops_u.fail_list = true;
+    let mut orch_u = MacroOrchestrator::new();
+    for _ in 0..20 {
+        let mut ctx_u = MacroReconcileContext {
+            ownership: OwnershipMode::Standalone,
+            disable_all_tweaks: false,
+            tier: ActivationTier::Controlled,
+            error_safe_mode: false,
+            active_system_profile: SystemProfileMode::Gaming,
+            thermal_limited: false,
+            active_game: Some((&game, 1002)),
+            tier1_tids: vec![],
+            macro_cfg: &macro_cfg,
+            macro_caps: &mut caps,
+        };
+        let _ = orch_u.reconcile(&mut jm_u, &mut ops_u, &mut ctx_u);
+    }
+    assert!(
+        ops_u.list_calls <= 5,
+        "Unresolved backoff must cap gm_list retries: got {}",
+        ops_u.list_calls
+    );
+
+    // G-4: recover_all_with_ops restores GameManager + non-GameManager entry cleanly without __GAMEMANAGER_SNAP__
+    let (dir_r, mut jm_r) = make_temp_journal("s2_g4_recover");
+    let orig = garnet_fas::macro_orch::per_app::GameModeConfigSnapshot {
+        active_mode: "standard".to_string(),
+        mode_configs: vec![],
+    };
+    let applied = orig.with_downscale_applied(0.85);
+    jm_r.journal.entries.insert(
+        "gamemanager:com.mobile.legends".to_string(),
+        JournalEntry {
+            target: "gamemanager:com.mobile.legends".to_string(),
+            kind: JournalKind::PersistentAndroidSetting,
+            boot_id: "b1".to_string(),
+            daemon_instance_id: None,
+            original_value: serde_json::to_string(&orig).unwrap(),
+            confirmed_value: Some("downscale:0.85".to_string()),
+            last_live_value: None,
+            pending_write: None,
+            ownership_state: OwnershipState::Owned,
+            thread_identity: None,
+            paired: None,
+            gamemanager: Some(garnet_fas::journal::GameManagerJournalState {
+                original: orig.clone(),
+                applied: applied.clone(),
+                requested_ratio_hundredths: 85,
+            }),
+        },
+    );
+    jm_r.journal.entries.insert(
+        "/sys/devices/system/cpu/cpufreq/policy4/walt/up_rate_limit_us".to_string(),
+        JournalEntry {
+            target: "/sys/devices/system/cpu/cpufreq/policy4/walt/up_rate_limit_us".to_string(),
+            kind: JournalKind::EphemeralSysfs,
+            boot_id: "b1".to_string(),
+            daemon_instance_id: None,
+            original_value: "2000".to_string(),
+            confirmed_value: Some("500".to_string()),
+            last_live_value: None,
+            pending_write: None,
+            ownership_state: OwnershipState::Owned,
+            thread_identity: None,
+            paired: None,
+            gamemanager: None,
+        },
+    );
+    let mut writes: Vec<(String, String)> = Vec::new();
+    let rep = jm_r.recover_all_with_ops(
+        "b1",
+        |_, t| {
+            if t.starts_with("gamemanager:") {
+                Ok(serde_json::to_string(&applied).unwrap())
+            } else {
+                Ok("500".to_string())
+            }
+        },
+        |_, t, v| {
+            assert_ne!(v, "__GAMEMANAGER_SNAP__");
+            writes.push((t.to_string(), v.to_string()));
+            Ok(())
+        },
+        |_| true,
+    );
+    assert!(rep.is_ok(), "recover errs: {:?}", rep.errors);
+    assert_eq!(rep.restored, 2);
+    assert_eq!(
+        jm_r.entry_ownership_state("gamemanager:com.mobile.legends"),
+        Some(OwnershipState::Restored)
+    );
+    assert_eq!(
+        jm_r.entry_ownership_state("/sys/devices/system/cpu/cpufreq/policy4/walt/up_rate_limit_us"),
+        Some(OwnershipState::Restored)
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&dir_u);
+    let _ = std::fs::remove_dir_all(&dir_r);
+}
+
+#[test]
+fn test_v322_stage3_apply_and_restore_decision_tables() {
+    use garnet_fas::journal::{
+        classify_apply_readback, classify_restore_readback, ApplyReadbackOutcome,
+        RestoreReadbackOutcome,
+    };
+
+    // Generic Apply decision table (all 4 branches)
+    assert_eq!(
+        classify_apply_readback(Ok("0"), "0", "1", &[]),
+        ApplyReadbackOutcome::RevertedToOriginal
+    );
+    assert_eq!(
+        classify_apply_readback(Ok("1"), "0", "1", &[]),
+        ApplyReadbackOutcome::ConfirmedApplied
+    );
+    assert_eq!(
+        classify_apply_readback(Ok("2"), "0", "1", &[]),
+        ApplyReadbackOutcome::ExternalOverride
+    );
+    assert_eq!(
+        classify_apply_readback(Err("read failed"), "0", "1", &[]),
+        ApplyReadbackOutcome::Unresolved
+    );
+    // Recorded apply intermediate stays Unresolved (not ExternalOverride)
+    assert_eq!(
+        classify_apply_readback(Ok("partial"), "orig", "done", &["partial"]),
+        ApplyReadbackOutcome::Unresolved
+    );
+
+    // Generic Restore decision table (all branches including recorded partial-restore intermediate)
+    assert_eq!(
+        classify_restore_readback(Ok("0"), "0", Some("1"), &[]),
+        RestoreReadbackOutcome::RestoredToOriginal
+    );
+    assert_eq!(
+        classify_restore_readback(Ok("1"), "0", Some("1"), &[]),
+        RestoreReadbackOutcome::RestorePending
+    );
+    assert_eq!(
+        classify_restore_readback(Ok("60||120"), "60||60", Some("120||120"), &["60||120"]),
+        RestoreReadbackOutcome::RestorePending
+    );
+    assert_eq!(
+        classify_restore_readback(Ok("90||90"), "60||60", Some("120||120"), &["60||120"]),
+        RestoreReadbackOutcome::ExternalOverride
+    );
+    assert_eq!(
+        classify_restore_readback(Err("io error"), "0", Some("1"), &[]),
+        RestoreReadbackOutcome::Unresolved
+    );
+}
+
+#[test]
+fn test_v322_stage3_dnd_set_dnd_args_precondition_and_restore_table() {
+    use garnet_fas::config::MacroConfig;
+    use garnet_fas::journal::OwnershipState;
+    use garnet_fas::macro_orch::per_app::{apply_dnd_during_game_with_ops, build_dnd_set_args};
+    use garnet_fas::macro_orch::{MacroOrchestrator, MacroReconcileContext};
+    use garnet_fas::types::{ActivationTier, MacroCapabilities, OwnershipMode, SystemProfileMode};
+
+    assert_eq!(
+        build_dnd_set_args("1").unwrap(),
+        vec!["notification", "set_dnd", "priority"]
+    );
+    assert_eq!(
+        build_dnd_set_args("0").unwrap(),
+        vec!["notification", "set_dnd", "off"]
+    );
+    assert!(build_dnd_set_args("2").is_err());
+
+    // 1. Happy path: 0 -> priority (1) -> off (0) -> Restored, active_dnd cleared
+    {
+        let (dir, mut jm) = make_temp_journal("s3_dnd_happy");
+        let mut ops = MockMacroOps::default();
+        ops.settings
+            .insert("global:zen_mode".to_string(), "0".to_string());
+        let mut orch = MacroOrchestrator::new();
+        let mut game = gm_test_game("com.example.dnd", None);
+        game.dnd_during_game = true;
+        let macro_cfg = MacroConfig::default();
+        let mut caps = MacroCapabilities::default();
+        let mut ctx = MacroReconcileContext {
+            ownership: OwnershipMode::Standalone,
+            disable_all_tweaks: false,
+            tier: ActivationTier::Controlled,
+            error_safe_mode: false,
+            active_system_profile: SystemProfileMode::Gaming,
+            thermal_limited: false,
+            active_game: Some((&game, 1000)),
+            tier1_tids: vec![],
+            macro_cfg: &macro_cfg,
+            macro_caps: &mut caps,
+        };
+        assert!(orch.reconcile(&mut jm, &mut ops, &mut ctx).is_empty());
+        assert_eq!(
+            ops.settings.get("global:zen_mode").map(String::as_str),
+            Some("1")
+        );
+        assert!(orch.active_macro_labels().iter().any(|l| l == "dnd"));
+
+        let r_errs = orch.restore_all_with_ops(&mut jm, &mut ops);
+        assert!(r_errs.is_empty());
+        assert_eq!(
+            ops.settings.get("global:zen_mode").map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            jm.entry_ownership_state("global:zen_mode"),
+            Some(OwnershipState::Restored)
+        );
+        assert!(!orch.active_macro_labels().iter().any(|l| l == "dnd"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 2. Non-zero initial state (2 / 3) is strict no-op (zero writes)
+    for initial in ["2", "3"] {
+        let (dir, mut jm) = make_temp_journal(&format!("s3_dnd_noop_{}", initial));
+        let mut writes = 0usize;
+        let applied = apply_dnd_during_game_with_ops(
+            &mut jm,
+            || Ok(initial.to_string()),
+            |_| {
+                writes += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(!applied);
+        assert_eq!(writes, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 3. Apply read-back mismatch (stays "0") -> Restored/abort with ZERO dangling pending_write
+    {
+        let (dir, mut jm) = make_temp_journal("s3_dnd_apply_mismatch");
+        let res = apply_dnd_during_game_with_ops(
+            &mut jm,
+            || Ok("0".to_string()),
+            |_| Ok(()), // ROM silently ignores write
+        );
+        assert!(res.is_err());
+        let ent = jm.journal.entries.get("global:zen_mode").unwrap();
+        assert_eq!(ent.ownership_state, OwnershipState::Restored);
+        assert!(ent.pending_write.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 4. Restore when live is already "0" -> ZERO writes, Restored (NOT ExternalOverride), active_dnd=false
+    {
+        let (dir, mut jm) = make_temp_journal("s3_dnd_restore_already0");
+        let mut ops = MockMacroOps::default();
+        ops.settings
+            .insert("global:zen_mode".to_string(), "0".to_string());
+        let mut orch = MacroOrchestrator::new();
+        let mut game = gm_test_game("com.example.dnd", None);
+        game.dnd_during_game = true;
+        let macro_cfg = MacroConfig::default();
+        let mut caps = MacroCapabilities::default();
+        let mut ctx = MacroReconcileContext {
+            ownership: OwnershipMode::Standalone,
+            disable_all_tweaks: false,
+            tier: ActivationTier::Controlled,
+            error_safe_mode: false,
+            active_system_profile: SystemProfileMode::Gaming,
+            thermal_limited: false,
+            active_game: Some((&game, 1000)),
+            tier1_tids: vec![],
+            macro_cfg: &macro_cfg,
+            macro_caps: &mut caps,
+        };
+        assert!(orch.reconcile(&mut jm, &mut ops, &mut ctx).is_empty());
+        ops.settings
+            .insert("global:zen_mode".to_string(), "0".to_string());
+        let before = ops.write_count;
+        assert!(orch.restore_all_with_ops(&mut jm, &mut ops).is_empty());
+        assert_eq!(ops.write_count, before);
+        assert_eq!(
+            jm.entry_ownership_state("global:zen_mode"),
+            Some(OwnershipState::Restored)
+        );
+        assert!(!orch.active_macro_labels().iter().any(|l| l == "dnd"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 5. Restore when live is "2" or "3" -> ZERO writes, ExternalOverride, active_dnd=false
+    for ext in ["2", "3"] {
+        let (dir, mut jm) = make_temp_journal(&format!("s3_dnd_ext_{}", ext));
+        let mut ops = MockMacroOps::default();
+        ops.settings
+            .insert("global:zen_mode".to_string(), "0".to_string());
+        let mut orch = MacroOrchestrator::new();
+        let mut game = gm_test_game("com.example.dnd", None);
+        game.dnd_during_game = true;
+        let macro_cfg = MacroConfig::default();
+        let mut caps = MacroCapabilities::default();
+        let mut ctx = MacroReconcileContext {
+            ownership: OwnershipMode::Standalone,
+            disable_all_tweaks: false,
+            tier: ActivationTier::Controlled,
+            error_safe_mode: false,
+            active_system_profile: SystemProfileMode::Gaming,
+            thermal_limited: false,
+            active_game: Some((&game, 1000)),
+            tier1_tids: vec![],
+            macro_cfg: &macro_cfg,
+            macro_caps: &mut caps,
+        };
+        assert!(orch.reconcile(&mut jm, &mut ops, &mut ctx).is_empty());
+        ops.settings
+            .insert("global:zen_mode".to_string(), ext.to_string());
+        let before = ops.write_count;
+        assert!(orch.restore_all_with_ops(&mut jm, &mut ops).is_empty());
+        assert_eq!(ops.write_count, before);
+        assert_eq!(
+            jm.entry_ownership_state("global:zen_mode"),
+            Some(OwnershipState::ExternalOverride)
+        );
+        assert!(!orch.active_macro_labels().iter().any(|l| l == "dnd"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 6. Failed set_dnd off leaving live "1" -> RestorePending + active_dnd retained;
+    //    unreadable -> Unresolved + active_dnd retained.
+    {
+        struct FailDndOps {
+            mode: u8, // 0 = fail write leaving "1", 1 = fail read
+        }
+        impl garnet_fas::macro_orch::MacroOps for FailDndOps {
+            fn read_sysfs(&mut self, _: &str) -> Result<String, String> {
+                Err("unused".to_string())
+            }
+            fn write_sysfs(&mut self, _: &str, _: &str) -> Result<(), String> {
+                Err("unused".to_string())
+            }
+            fn read_setting(&mut self, _: &str) -> Result<String, String> {
+                if self.mode == 1 {
+                    Err("settings unreadable".to_string())
+                } else {
+                    Ok("1".to_string())
+                }
+            }
+            fn write_setting(&mut self, _: &str, _: &str) -> Result<(), String> {
+                Err("cmd notification set_dnd off failed".to_string())
+            }
+            fn read_prop(&mut self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn write_prop(&mut self, _: &str, _: Option<&str>) -> Result<(), String> {
+                Ok(())
+            }
+            fn gm_list(&mut self, _: &str) -> Result<(String, String), String> {
+                Err("unused".to_string())
+            }
+            fn gm_exec(&mut self, _: &[String]) -> Result<(), String> {
+                Err("unused".to_string())
+            }
+            fn gm_restore(
+                &mut self,
+                _: &str,
+                _: &garnet_fas::macro_orch::per_app::GameModeConfigSnapshot,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+            fn get_nice_ioprio(&mut self, _: i32) -> Result<(i32, i32), String> {
+                Err("unused".to_string())
+            }
+            fn set_nice_ioprio(&mut self, _: i32, _: i32, _: i32) -> Result<(), String> {
+                Err("unused".to_string())
+            }
+            fn verify_thread_ticks(&mut self, _: u32, _: i32, _: u64, _: u64) -> bool {
+                false
+            }
+        }
+
+        let (dir, mut jm) = make_temp_journal("s3_dnd_fail_restore");
+        let mut ops = MockMacroOps::default();
+        ops.settings
+            .insert("global:zen_mode".to_string(), "0".to_string());
+        let mut orch = MacroOrchestrator::new();
+        let mut game = gm_test_game("com.example.dnd", None);
+        game.dnd_during_game = true;
+        let macro_cfg = MacroConfig::default();
+        let mut caps = MacroCapabilities::default();
+        let mut ctx = MacroReconcileContext {
+            ownership: OwnershipMode::Standalone,
+            disable_all_tweaks: false,
+            tier: ActivationTier::Controlled,
+            error_safe_mode: false,
+            active_system_profile: SystemProfileMode::Gaming,
+            thermal_limited: false,
+            active_game: Some((&game, 1000)),
+            tier1_tids: vec![],
+            macro_cfg: &macro_cfg,
+            macro_caps: &mut caps,
+        };
+        assert!(orch.reconcile(&mut jm, &mut ops, &mut ctx).is_empty());
+
+        let mut fail_write = FailDndOps { mode: 0 };
+        let e1 = orch.restore_all_with_ops(&mut jm, &mut fail_write);
+        assert!(!e1.is_empty());
+        assert_eq!(
+            jm.entry_ownership_state("global:zen_mode"),
+            Some(OwnershipState::RestorePending)
+        );
+        assert!(orch.active_macro_labels().iter().any(|l| l == "dnd"));
+
+        let mut fail_read = FailDndOps { mode: 1 };
+        let e2 = orch.restore_all_with_ops(&mut jm, &mut fail_read);
+        assert!(!e2.is_empty());
+        assert_eq!(
+            jm.entry_ownership_state("global:zen_mode"),
+            Some(OwnershipState::Unresolved)
+        );
+        assert!(orch.active_macro_labels().iter().any(|l| l == "dnd"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn test_v322_stage4_battery_polarity_deadband_and_ipc_json() {
+    use garnet_fas::thermal::monitor::{compute_battery_power, BATTERY_ZERO_CURRENT_DEADBAND_UA};
+    use garnet_fas::types::{BatteryPowerDirection, ThermalTelemetry};
+
+    // "Charging" + -5.66 A (garnet observed polarity) -> Charging
+    let (w_chg_neg, d_chg_neg) =
+        compute_battery_power("Charging", Some(-5_660_000), Some(4_200_000));
+    assert_eq!(d_chg_neg, BatteryPowerDirection::Charging);
+    assert!((w_chg_neg - 23.772).abs() < 0.05);
+
+    // "Charging" + positive current -> Charging
+    let (w_chg_pos, d_chg_pos) =
+        compute_battery_power("Charging", Some(2_000_000), Some(4_200_000));
+    assert_eq!(d_chg_pos, BatteryPowerDirection::Charging);
+    assert!((w_chg_pos - 8.4).abs() < 0.05);
+
+    // "Discharging" -> Discharging
+    let (w_dis, d_dis) = compute_battery_power("Discharging", Some(-1_200_000), Some(4_000_000));
+    assert_eq!(d_dis, BatteryPowerDirection::Discharging);
+    assert!((w_dis - 4.8).abs() < 0.05);
+
+    // Deadband boundaries: deadband-1, exact deadband, deadband+1
+    assert_eq!(
+        compute_battery_power(
+            "Charging",
+            Some(BATTERY_ZERO_CURRENT_DEADBAND_UA - 1),
+            Some(4_000_000)
+        ),
+        (0.0, BatteryPowerDirection::Zero)
+    );
+    assert_eq!(
+        compute_battery_power(
+            "Discharging",
+            Some(-BATTERY_ZERO_CURRENT_DEADBAND_UA),
+            Some(4_000_000)
+        ),
+        (0.0, BatteryPowerDirection::Zero)
+    );
+    let (w_above, d_above) = compute_battery_power(
+        "Discharging",
+        Some(-(BATTERY_ZERO_CURRENT_DEADBAND_UA + 1)),
+        Some(4_000_000),
+    );
+    assert_eq!(d_above, BatteryPowerDirection::Discharging);
+    assert!(w_above > 0.0 && w_above < 0.1);
+
+    // "Not charging": below deadband -> Zero, above -> Unavailable (honest)
+    assert_eq!(
+        compute_battery_power("Not charging", Some(5_000), Some(4_000_000)),
+        (0.0, BatteryPowerDirection::Zero)
+    );
+    let (w_nc, d_nc) = compute_battery_power("Not charging", Some(500_000), Some(4_000_000));
+    assert_eq!(d_nc, BatteryPowerDirection::Unavailable);
+    assert!(w_nc > 1.9);
+
+    // "Full": below deadband -> Zero; above deadband -> NOT blindly forced to 0.0 W
+    assert_eq!(
+        compute_battery_power("Full", Some(2_000), Some(4_300_000)),
+        (0.0, BatteryPowerDirection::Zero)
+    );
+    let (w_full, d_full) = compute_battery_power("Full", Some(300_000), Some(4_300_000));
+    assert_eq!(d_full, BatteryPowerDirection::Unavailable);
+    assert!(w_full > 1.0);
+
+    // Missing / invalid sysfs -> Unavailable
+    assert_eq!(
+        compute_battery_power("Discharging", None, Some(4_000_000)),
+        (0.0, BatteryPowerDirection::Unavailable)
+    );
+    assert_eq!(
+        compute_battery_power("Charging", Some(-1_000_000), Some(0)),
+        (0.0, BatteryPowerDirection::Unavailable)
+    );
+
+    // IPC JSON wire serialization values
+    for (dir, wire) in [
+        (BatteryPowerDirection::Charging, "charging"),
+        (BatteryPowerDirection::Discharging, "discharging"),
+        (BatteryPowerDirection::Zero, "zero"),
+        (BatteryPowerDirection::Unavailable, "unavailable"),
+    ] {
+        let t = ThermalTelemetry {
+            battery_power_dir: dir,
+            ..Default::default()
+        };
+        let v: serde_json::Value = serde_json::to_value(&t).unwrap();
+        assert_eq!(v["battery_power_dir"], wire);
+    }
+}
+
+#[test]
+fn test_v322_stage5_csv_schema_blockers_effective_uclamp_and_zoh() {
+    use garnet_fas::config::ThermalConfig;
+    use garnet_fas::controller::state_machine::evaluate_thermal_recovery_blockers;
+    use garnet_fas::diagnostics::recorder::{
+        SessionRecorder, CSV_HEADER_PREFIX_20, CSV_HEADER_V322, MAX_SAMPLE_DT_MS,
+    };
+    use garnet_fas::types::{
+        ActivationTier, ActuationPlan, BatteryPowerDirection, BottleneckClass, BottleneckSignals,
+        ControllerState, CpuTelemetry, DaemonSnapshot, FrameMetrics, GpuTelemetry,
+        MetricConfidence, OperatingMode, OwnershipMode, ScreenState, SystemProfileMode,
+        ThermalTelemetry,
+    };
+
+    // 1. Prefix-20 verbatim compatibility + 18 appended columns (38 total)
+    assert!(CSV_HEADER_V322.starts_with(CSV_HEADER_PREFIX_20));
+    assert_eq!(CSV_HEADER_PREFIX_20.split(',').count(), 20);
+    assert_eq!(CSV_HEADER_V322.split(',').count(), 38);
+    assert_eq!(MAX_SAMPLE_DT_MS, 3_000);
+
+    // 2. Shared thermal_recovery_blockers helper parity (each gate independently + combined)
+    let tcfg = FasConfig::default().thermal;
+    let _ = std::any::type_name::<ThermalConfig>();
+    let cool_th = ThermalTelemetry {
+        cpu_max_c: tcfg.cpu_warn_temp_c - tcfg.recovery_hysteresis_c,
+        gpu_max_c: tcfg.gpu_warn_temp_c - tcfg.recovery_hysteresis_c,
+        skin_c: tcfg.skin_warn_temp_c - tcfg.recovery_hysteresis_c,
+        battery_c: tcfg.battery_warn_temp_c - tcfg.recovery_hysteresis_c,
+        thermal_throttling_active: false,
+        sensor_confidence: MetricConfidence::Measured,
+        ..Default::default()
+    };
+    let cool_gpu = GpuTelemetry {
+        thermal_pwrlevel: 0,
+        ..Default::default()
+    };
+    assert!(evaluate_thermal_recovery_blockers(&cool_th, &cool_gpu, &tcfg).is_empty());
+    assert_eq!(
+        evaluate_thermal_recovery_blockers(
+            &ThermalTelemetry {
+                cpu_max_c: tcfg.cpu_warn_temp_c - tcfg.recovery_hysteresis_c + 0.1,
+                ..cool_th.clone()
+            },
+            &cool_gpu,
+            &tcfg
+        ),
+        vec!["cpu"]
+    );
+    assert_eq!(
+        evaluate_thermal_recovery_blockers(
+            &ThermalTelemetry {
+                gpu_max_c: tcfg.gpu_warn_temp_c - tcfg.recovery_hysteresis_c + 0.1,
+                ..cool_th.clone()
+            },
+            &cool_gpu,
+            &tcfg
+        ),
+        vec!["gpu"]
+    );
+    assert_eq!(
+        evaluate_thermal_recovery_blockers(
+            &ThermalTelemetry {
+                skin_c: tcfg.skin_warn_temp_c - tcfg.recovery_hysteresis_c + 0.1,
+                ..cool_th.clone()
+            },
+            &cool_gpu,
+            &tcfg
+        ),
+        vec!["skin"]
+    );
+    assert_eq!(
+        evaluate_thermal_recovery_blockers(
+            &ThermalTelemetry {
+                battery_c: tcfg.battery_warn_temp_c - tcfg.recovery_hysteresis_c + 0.1,
+                ..cool_th.clone()
+            },
+            &cool_gpu,
+            &tcfg
+        ),
+        vec!["battery"]
+    );
+    assert_eq!(
+        evaluate_thermal_recovery_blockers(
+            &ThermalTelemetry {
+                thermal_throttling_active: true,
+                ..cool_th.clone()
+            },
+            &cool_gpu,
+            &tcfg
+        ),
+        vec!["thermal_throttling_active"]
+    );
+    assert_eq!(
+        evaluate_thermal_recovery_blockers(
+            &cool_th,
+            &GpuTelemetry {
+                thermal_pwrlevel: 2,
+                ..cool_gpu.clone()
+            },
+            &tcfg
+        ),
+        vec!["gpu_thermal_pwrlevel"]
+    );
+    assert_eq!(
+        evaluate_thermal_recovery_blockers(
+            &ThermalTelemetry {
+                sensor_confidence: MetricConfidence::Unavailable,
+                ..cool_th.clone()
+            },
+            &cool_gpu,
+            &tcfg
+        ),
+        vec!["sensor_confidence_unavailable"]
+    );
+
+    // 3. effective_uclamp_active truth table (a-d)
+    let ok_write = ActuationPlan {
+        final_target_uclamp_min: 384,
+        last_write_succeeded: true,
+        applied_uclamp_min: 384,
+        ..Default::default()
+    };
+    assert!(ok_write.effective_uclamp_active());
+    let fail_write_stale_applied = ActuationPlan {
+        final_target_uclamp_min: 384,
+        last_write_succeeded: false,
+        applied_uclamp_min: 384, // stale non-zero retained on error
+        thermal_taper_scale: 0.7,
+        ..Default::default()
+    };
+    assert!(!fail_write_stale_applied.effective_uclamp_active());
+    let safety_gated_zero = ActuationPlan {
+        requested_uclamp_min: 512,
+        final_target_uclamp_min: 0,
+        last_write_succeeded: true,
+        ..Default::default()
+    };
+    assert!(!safety_gated_zero.effective_uclamp_active());
+
+    // 4. CLOCK_BOOTTIME variable-cadence ZOH + leading gap + long gap cap + valid 0.0 W vs Unavailable
+    let tmp = std::env::temp_dir().join(format!(
+        "garnet_v322_s5_zoh_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut rec = SessionRecorder::new(tmp.join("sessions"));
+    // Session starts at boottime 10_000; first sample at 10_500 -> 500ms leading gap -> unobserved
+    rec.start_at_boottime(
+        "com.mobile.legends",
+        "MLBB",
+        1_000_000,
+        10_000,
+        "Adaptive",
+        "Gaming",
+    )
+    .unwrap();
+
+    let make_snap = |wall: u64,
+                     boot: u64,
+                     watts: f32,
+                     dir: BatteryPowerDirection,
+                     taper: f64,
+                     act: ActuationPlan| {
+        DaemonSnapshot {
+            engine_version: "3.2.2".to_string(),
+            protocol_version: PROTOCOL_VERSION,
+            timestamp_ms: wall,
+            elapsed_realtime_ms: boot,
+            device_codename: "garnet".to_string(),
+            device_model: "23122PCD1G".to_string(),
+            operating_mode: OperatingMode::Adaptive,
+            profile: FasProfile::Gaming,
+            controller_state: ControllerState::ThermalLimited,
+            bottleneck: BottleneckClass::ThermalLimited,
+            bottleneck_signals: BottleneckSignals {
+                gpu_saturated: true,
+                simultaneous_flags: vec![
+                    "gpu_saturated".to_string(),
+                    "thermal_warning".to_string(),
+                ],
+                ..Default::default()
+            },
+            active_game: None,
+            frame: FrameMetrics {
+                sample_count: 60,
+                target_fps: 120,
+                avg_fps: 110.0,
+                low_1pct_fps: 80.0,
+                ..Default::default()
+            },
+            cpu: CpuTelemetry::default(),
+            gpu: GpuTelemetry {
+                thermal_pwrlevel: 1,
+                ..Default::default()
+            },
+            thermal: ThermalTelemetry {
+                cpu_max_c: 76.0,
+                cpu_max_sensor: "cpu-0-1".to_string(),
+                skin_c: 44.0,
+                battery_c: 41.0,
+                thermal_throttling_active: true,
+                active_cooling_reasons: vec!["cpu-cluster1=1".to_string()],
+                thermal_taper_scale: taper,
+                battery_watts: watts,
+                battery_power_dir: dir,
+                battery_status: "Charging, fast".to_string(), // comma tests CSV escaping
+                battery_current_ua: Some(-2_000_000),
+                battery_voltage_uv: Some(4_000_000),
+                usb_online: Some(true),
+                ..Default::default()
+            },
+            azenith: AzState::default(),
+            actuation: act,
+            resource_ownership: vec![],
+            observer_status: "active".to_string(),
+            ebpf_status: "active".to_string(),
+            daemon_rss_kb: 2048,
+            daemon_cpu_pct: 0.4,
+            daemon_affinity: None,
+            session_recording: true,
+            last_error: None,
+            observer_backend: "dual_plane_ebpf".to_string(),
+            ebpf_fallback_reason: None,
+            activation_tier: ActivationTier::Controlled,
+            system_profile_mode: SystemProfileMode::Gaming,
+            active_system_profile: SystemProfileMode::Gaming,
+            disable_all_tweaks: false,
+            ownership_mode: OwnershipMode::Standalone,
+            screen_state: ScreenState::On,
+            journal_summary: Default::default(),
+            macro_caps: Default::default(),
+        }
+    };
+
+    // Sample 1 at 10_500 -> owns 557 ms (until 11_057): valid 0.0 W (Zero), taper active
+    rec.record_tick_with_intervals(
+        &make_snap(
+            1_000_500,
+            10_500,
+            0.0,
+            BatteryPowerDirection::Zero,
+            0.70,
+            ActuationPlan {
+                thermal_taper_scale: 0.70,
+                final_target_uclamp_min: 384,
+                last_write_succeeded: true,
+                thermal_recovery_blockers: vec!["skin".to_string(), "cpu".to_string()],
+                ..Default::default()
+            },
+        ),
+        &[8.3, 8.4, 300.0], // 300ms excluded frame interval
+    );
+    // Sample 2 at 11_057 -> owns 915 ms (until 11_972): 10.0 W (Charging), taper inactive
+    rec.record_tick_with_intervals(
+        &make_snap(
+            1_001_057,
+            11_057,
+            10.0,
+            BatteryPowerDirection::Charging,
+            1.0,
+            ActuationPlan {
+                thermal_taper_scale: 1.0,
+                final_target_uclamp_min: 384,
+                last_write_succeeded: false, // write failed -> effective_uclamp_active = 0
+                applied_uclamp_min: 384,
+                ..Default::default()
+            },
+        ),
+        &[8.5],
+    );
+    // Sample 3 at 11_972 -> gap to 16_972 is 5_000 ms (> 3_000 cap -> 3_000 attributed, 2_000 unobserved)
+    rec.record_tick_with_intervals(
+        &make_snap(
+            1_001_972,
+            11_972,
+            99.0,
+            BatteryPowerDirection::Unavailable, // excluded from avg_watts
+            1.0,
+            ActuationPlan {
+                thermal_taper_scale: 1.0,
+                ..Default::default()
+            },
+        ),
+        &[],
+    );
+    // Sample 4 at 16_972 -> trailing boundary at 17_472 -> owns 500 ms
+    rec.record_tick_with_intervals(
+        &make_snap(
+            1_006_972,
+            16_972,
+            5.0,
+            BatteryPowerDirection::Discharging,
+            1.0,
+            ActuationPlan::default(),
+        ),
+        &[],
+    );
+
+    let (summary, card) = rec
+        .stop_with_scorecard_at_boottime(1_007_472, 17_472)
+        .expect("scorecard produced");
+
+    // Unobserved = 500ms leading + 2000ms excess polling gap = 2.5s (separate from 0.3s frame exclusion!)
+    assert!(
+        (card.unobserved_s - 2.5).abs() < 0.01,
+        "unobserved_s={}",
+        card.unobserved_s
+    );
+    assert!(
+        (card.excluded_frame_interval_s - 0.3).abs() < 0.01,
+        "excluded_frame_interval_s={}",
+        card.excluded_frame_interval_s
+    );
+    // Time-weighted avg_watts includes valid 0.0 W (557ms * 0 + 915ms * 10 + 500ms * 5) / (557 + 915 + 500)
+    let expected_w = (915.0 * 10.0 + 500.0 * 5.0) / (557.0 + 915.0 + 500.0);
+    assert!(
+        (card.avg_watts as f64 - expected_w).abs() < 0.05,
+        "expected avg_watts={}, got {}",
+        expected_w,
+        card.avg_watts
+    );
+    // Time-weighted taper_active_pct = 557 / (557 + 915 + 3000 + 500)
+    let expected_taper = (557.0 / (557.0 + 915.0 + 3000.0 + 500.0)) * 100.0;
+    assert!(
+        (card.taper_active_pct as f64 - expected_taper).abs() < 0.2,
+        "expected taper_pct={}, got {}",
+        expected_taper,
+        card.taper_active_pct
+    );
+
+    // Verify CSV header + 4 rows + escaped quoted field + empty watts on Unavailable
+    let csv = std::fs::read_to_string(&summary.csv_path).unwrap();
+    let lines: Vec<&str> = csv.lines().collect();
+    assert_eq!(lines[0], CSV_HEADER_V322);
+    assert_eq!(lines.len(), 5);
+    assert!(lines[1].contains("\"Charging, fast\""));
+    assert!(lines[1].contains(",zero,"));
+    assert!(lines[2].contains(",0,gpu_saturated|thermal_warning,")); // effective_uclamp_active=0
+    assert!(lines[3].contains(",,unavailable,")); // empty watts when Unavailable
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }

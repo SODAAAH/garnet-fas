@@ -1,4 +1,6 @@
+import hashlib
 import os
+import re
 import shutil
 import zipfile
 
@@ -13,9 +15,28 @@ def read_module_version() -> str:
             for line in f:
                 if line.startswith("version="):
                     return line.split("=", 1)[1].strip()
-    return "v1.1.0"
+    return "v3.2.0"
 
-VERSION_TAG = read_module_version()
+def read_manager_version() -> str:
+    gradle_path = os.path.join(ROOT, "android", "app", "build.gradle.kts")
+    if os.path.exists(gradle_path):
+        with open(gradle_path, "r", encoding="utf-8") as f:
+            content = f.read()
+        m = re.search(r'versionName\s*=\s*"([^"]+)"', content)
+        if m:
+            return f"v{m.group(1)}"
+    return read_module_version()
+
+def sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest().upper()
+
+ENGINE_VERSION_TAG = read_module_version()
+MANAGER_VERSION_TAG = read_manager_version()
+VERSION_TAG = MANAGER_VERSION_TAG
 
 # 1. Copy compiled release APK (fail loudly if missing — never downgrade to unsigned/debug)
 apk_src = os.path.join(ROOT, "android", "app", "build", "outputs", "apk", "release", "app-release.apk")
@@ -82,7 +103,13 @@ with zipfile.ZipFile(ksu_zip, "w") as zf:
     zi2.external_attr = (0o100644) << 16
     zf.writestr(zi2, b"#MAGISK\n", compress_type=zipfile.ZIP_DEFLATED)
 
+print(f"Engine version: {ENGINE_VERSION_TAG} | Manager version: {MANAGER_VERSION_TAG}")
 print("Packaged KernelSU ZIP:", ksu_zip, os.path.getsize(ksu_zip), "bytes")
+if os.path.exists(bin_src):
+    print("Engine binary SHA-256 (source):", sha256_file(bin_src))
+    with zipfile.ZipFile(ksu_zip, "r") as zcheck:
+        zipped_bin = zcheck.read("bin/garnet-fasd")
+        print("Engine binary SHA-256 (zipped):", hashlib.sha256(zipped_bin).hexdigest().upper())
 
 # 3. Build Source ZIP (excluding build/target/.gradle caches, .agents/, AZenith-*, local.properties, and *.pftrace)
 src_zip = os.path.join(RELEASES, "GarnetFAS-Source.zip")

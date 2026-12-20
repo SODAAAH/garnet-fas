@@ -503,6 +503,16 @@ impl Default for GpuTelemetry {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BatteryPowerDirection {
+    Charging,
+    Discharging,
+    Zero,
+    #[default]
+    Unavailable,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ThermalTelemetry {
     pub cpu_max_c: f64,
@@ -536,6 +546,8 @@ pub struct ThermalTelemetry {
     pub battery_voltage_uv: Option<i64>,
     #[serde(default)]
     pub battery_watts: f32,
+    #[serde(default)]
+    pub battery_power_dir: BatteryPowerDirection,
     #[serde(default)]
     pub thermal_stage: ThermalStage,
     #[serde(default)]
@@ -575,6 +587,7 @@ impl Default for ThermalTelemetry {
             predictive_taper_active: false,
             battery_voltage_uv: None,
             battery_watts: 0.0,
+            battery_power_dir: BatteryPowerDirection::Unavailable,
             thermal_stage: ThermalStage::Nominal,
             stage2_supported: false,
             stale_sensor_count: 0,
@@ -656,6 +669,18 @@ pub struct ActuationPlan {
     pub requested_uclamp_min: u32,
     #[serde(default)]
     pub applied_uclamp_min: u32,
+    /// Final post-arbitration, post-safety-gating `uclamp_min` target (NOT pre-arbitration request).
+    #[serde(default)]
+    pub final_target_uclamp_min: u32,
+    /// Reset/updated on every arbitration decision: `true` when the final target was written
+    /// successfully OR confirmed already matching via no-op; `false` on write failure or when
+    /// applied state cannot be established.
+    #[serde(default)]
+    pub last_write_succeeded: bool,
+    /// Exact thermal domains/gates currently blocking exit from `ThermalLimited`
+    /// (shared directly with `state_machine.rs` recovery predicates).
+    #[serde(default)]
+    pub thermal_recovery_blockers: Vec<String>,
     #[serde(default = "default_one")]
     pub thermal_taper_scale: f64,
     #[serde(default)]
@@ -704,6 +729,16 @@ fn default_profile_gaming() -> FasProfile {
     FasProfile::Gaming
 }
 
+impl ActuationPlan {
+    /// Returns `true` iff the final post-arbitration, post-safety-gating target is non-zero AND
+    /// the last arbitration write/confirm succeeded (`last_write_succeeded && final_target_uclamp_min > 0`).
+    /// Deliberately does NOT derive from `applied_uclamp_min > 0`, because `cpu/uclamp.rs` can
+    /// retain stale non-zero values on write error.
+    pub fn effective_uclamp_active(&self) -> bool {
+        self.last_write_succeeded && self.final_target_uclamp_min > 0
+    }
+}
+
 impl Default for ActuationPlan {
     fn default() -> Self {
         Self {
@@ -716,6 +751,9 @@ impl Default for ActuationPlan {
             uclamp_tier: 0,
             requested_uclamp_min: 0,
             applied_uclamp_min: 0,
+            final_target_uclamp_min: 0,
+            last_write_succeeded: false,
+            thermal_recovery_blockers: Vec::new(),
             thermal_taper_scale: 1.0,
             clamped_tids_count: 0,
             clamped_thread_names: Vec::new(),
@@ -755,6 +793,8 @@ pub struct DaemonSnapshot {
     pub engine_version: String,
     pub protocol_version: u32,
     pub timestamp_ms: u64,
+    #[serde(default)]
+    pub elapsed_realtime_ms: u64,
     pub device_codename: String,
     pub device_model: String,
     pub operating_mode: OperatingMode,

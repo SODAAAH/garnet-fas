@@ -66,8 +66,32 @@ pub fn is_sched_other_policy(policy: u32) -> bool {
 }
 
 pub const TIER1_TARGET_NICE: i32 = -6;
+pub const IOPRIO_CLASS_NONE: i32 = 0;
 pub const IOPRIO_CLASS_BE: i32 = 2;
-pub const IOPRIO_PRIO_BE_0: i32 = IOPRIO_CLASS_BE << 13; // class=BE (2), data=0
+pub const IOPRIO_CLASS_SHIFT: i32 = 13;
+pub const IOPRIO_PRIO_BE_0: i32 = IOPRIO_CLASS_BE << IOPRIO_CLASS_SHIFT; // class=BE (2), data=0
+
+/// Normalizes captured `ioprio` values before passing to `SYS_IOPRIO_SET`.
+/// Linux 5.10 returns `IOPRIO_CLASS_NONE | IOPRIO_NORM` (`4`) for threads with no explicit
+/// I/O priority, which `ioprio_set` rejects with `EINVAL`; passing `0` resets to default.
+/// Explicit classes (e.g., `BE/0 = 16384`, `BE/4 = 16388`) are preserved unchanged.
+pub fn normalize_ioprio_for_set(ioprio: i32) -> i32 {
+    if (ioprio >> IOPRIO_CLASS_SHIFT) == IOPRIO_CLASS_NONE {
+        0
+    } else {
+        ioprio
+    }
+}
+
+/// Canonicalizes `ioprio` for read-back equality so class `NONE` values (`0`, `4`) compare
+/// equivalent without altering explicit classes.
+pub fn canonical_ioprio(ioprio: i32) -> i32 {
+    normalize_ioprio_for_set(ioprio)
+}
+
+pub fn ioprio_matches(actual: i32, expected: i32) -> bool {
+    canonical_ioprio(actual) == canonical_ioprio(expected)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ThreadPrioritySnapshot {
@@ -142,8 +166,9 @@ where
     Ok(Some(snap))
 }
 
-/// Restores a snapshotted thread's exact original `(nice, ioprio)` ONLY after verifying
+/// Restores a snapshotted thread's original `(nice, ioprio)` ONLY after verifying
 /// both `proc_start_ticks` and `tid_start_ticks` match (guards against PID/TID reuse).
+/// Normalizes class `NONE` (`0` / `4`) to `0` for `SYS_IOPRIO_SET` while preserving explicit classes.
 pub fn restore_tier1_priority_with_ops<FVerify, FSet>(
     journal: &mut JournalManager,
     snap: &ThreadPrioritySnapshot,
@@ -161,13 +186,73 @@ where
         snap.proc_start_ticks,
         snap.tid_start_ticks,
     ) {
-        journal.mark_external_override(&key);
+        journal.retire_ephemeral_entry(&key);
         return Ok(false);
     }
-    set_nice_ioprio(snap.tid, snap.orig_nice, snap.orig_ioprio)?;
-    let orig_str = format!("{}:{}", snap.orig_nice, snap.orig_ioprio);
-    let _ = journal.restore_entry_with_ops(&key, |_, _| Ok(orig_str.clone()), |_, _, _| Ok(()));
+    let set_ioprio = normalize_ioprio_for_set(snap.orig_ioprio);
+    set_nice_ioprio(snap.tid, snap.orig_nice, set_ioprio)?;
+    journal.mark_entry_restored(&key);
     Ok(true)
+}
+
+/// Restores a snapshotted thread's original `(nice, ioprio)` with canonical read-back verification
+/// and transactional partial-restore handling:
+/// - Skips writes and retires the stale entry when thread identity mismatches (dead/reused TID).
+/// - Normalizes class `NONE` (`{0, 4}`) to `0` for `SYS_IOPRIO_SET` and canonicalizes read-back.
+/// - On write or read-back failure, records actual live state in `OwnershipState::RestorePending`
+///   and returns `Err` so the caller retains the snapshot for safe retry.
+pub fn restore_tier1_priority_checked_with_ops<FVerify, FGet, FSet>(
+    journal: &mut JournalManager,
+    snap: &ThreadPrioritySnapshot,
+    mut verify_ticks: FVerify,
+    mut get_nice_ioprio: FGet,
+    mut set_nice_ioprio: FSet,
+) -> Result<bool, String>
+where
+    FVerify: FnMut(u32, i32, u64, u64) -> bool,
+    FGet: FnMut(i32) -> Result<(i32, i32), String>,
+    FSet: FnMut(i32, i32, i32) -> Result<(), String>,
+{
+    let key = format!("thread_prio:{}", snap.tid);
+    if !verify_ticks(
+        snap.pid,
+        snap.tid,
+        snap.proc_start_ticks,
+        snap.tid_start_ticks,
+    ) {
+        journal.retire_ephemeral_entry(&key);
+        return Ok(false);
+    }
+    let set_ioprio = normalize_ioprio_for_set(snap.orig_ioprio);
+    if let Err(err) = set_nice_ioprio(snap.tid, snap.orig_nice, set_ioprio) {
+        let live = get_nice_ioprio(snap.tid)
+            .ok()
+            .map(|(n, io)| format!("{}:{}", n, io));
+        journal.record_partial_restore(&key, live.as_deref());
+        return Err(err);
+    }
+    match get_nice_ioprio(snap.tid) {
+        Ok((live_nice, live_io)) => {
+            if live_nice == snap.orig_nice && ioprio_matches(live_io, snap.orig_ioprio) {
+                journal.mark_entry_restored(&key);
+                Ok(true)
+            } else {
+                let live_str = format!("{}:{}", live_nice, live_io);
+                journal.record_partial_restore(&key, Some(&live_str));
+                Err(format!(
+                    "thread_prio:{} read-back mismatch (expected '{}:{}', live '{}')",
+                    snap.tid,
+                    snap.orig_nice,
+                    canonical_ioprio(snap.orig_ioprio),
+                    live_str
+                ))
+            }
+        }
+        Err(e) => {
+            journal.record_partial_restore(&key, None);
+            Err(format!("thread_prio:{} read-back failed: {}", snap.tid, e))
+        }
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -236,19 +321,20 @@ fn set_real_ioprio(tid: i32, ioprio: i32) -> Result<(), String> {
     extern "C" {
         fn syscall(num: i64, ...) -> i64;
     }
+    let normalized = normalize_ioprio_for_set(ioprio);
     let rc = unsafe {
         syscall(
             SYS_IOPRIO_SET,
             IOPRIO_WHO_PROCESS,
             tid as i64,
-            ioprio as i64,
+            normalized as i64,
         )
     };
     if rc < 0 {
         Err(format!(
             "ioprio_set({}, {}) failed: {}",
             tid,
-            ioprio,
+            normalized,
             std::io::Error::last_os_error()
         ))
     } else {

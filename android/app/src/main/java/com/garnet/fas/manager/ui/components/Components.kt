@@ -2,15 +2,14 @@ package com.garnet.fas.manager.ui.components
 
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -25,8 +24,11 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -37,25 +39,38 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.garnet.fas.manager.data.SessionScorecard
+import com.garnet.fas.manager.ui.theme.GarnetPrimitives
+import com.garnet.fas.manager.ui.theme.GarnetRadii
 import com.garnet.fas.manager.ui.theme.GarnetSpacing
+import com.garnet.fas.manager.ui.theme.GarnetStroke
 import com.garnet.fas.manager.ui.theme.GarnetTheme
+import com.garnet.fas.manager.viewmodel.MetricFormatter
+import com.garnet.fas.manager.viewmodel.SessionHistoryFilter
 import java.util.Locale
 
 @Composable
 fun SectionHeader(
     title: String,
     meta: String? = null,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    trailing: (@Composable () -> Unit)? = null
 ) {
     val c = GarnetTheme.colors
     Column(modifier = modifier.fillMaxWidth()) {
@@ -70,9 +85,14 @@ fun SectionHeader(
                 text = title,
                 fontSize = 13.sp,
                 fontWeight = FontWeight.SemiBold,
-                color = c.textPrimary
+                color = c.textPrimary,
+                modifier = Modifier
+                    .weight(1f)
+                    .semantics { heading() }
             )
-            if (meta != null) {
+            if (trailing != null) {
+                trailing()
+            } else if (meta != null) {
                 Text(
                     text = meta,
                     fontSize = 11.sp,
@@ -82,7 +102,7 @@ fun SectionHeader(
                 )
             }
         }
-        HorizontalDivider(color = c.hairline, thickness = 1.dp)
+        HorizontalDivider(color = c.hairline, thickness = GarnetStroke.hairline)
     }
 }
 
@@ -93,17 +113,21 @@ fun StatusBadge(
     bg: Color,
     modifier: Modifier = Modifier
 ) {
-    val animBg by animateColorAsState(bg, animationSpec = tween(220), label = "badge_bg")
-    val animFg by animateColorAsState(fg, animationSpec = tween(220), label = "badge_fg")
+    val animBg by animateColorAsState(bg, animationSpec = tween(GarnetPrimitives.MotionFastMs), label = "badge_bg")
+    val animFg by animateColorAsState(fg, animationSpec = tween(GarnetPrimitives.MotionFastMs), label = "badge_fg")
     Box(
         modifier = modifier
-            .clip(RoundedCornerShape(6.dp))
+            .clip(RoundedCornerShape(GarnetRadii.pill))
             .background(animBg)
             .padding(horizontal = 8.dp, vertical = 4.dp)
+            .semantics { contentDescription = text }
     ) {
         AnimatedContent(
             targetState = text,
-            transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(120)) },
+            transitionSpec = {
+                fadeIn(tween(GarnetPrimitives.MotionFastMs)) togetherWith
+                    fadeOut(tween(GarnetPrimitives.MotionFastMs))
+            },
             label = "badge_text"
         ) { target ->
             Text(
@@ -111,7 +135,8 @@ fun StatusBadge(
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Medium,
                 color = animFg,
-                maxLines = 1
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
         }
     }
@@ -126,7 +151,7 @@ fun TabularMetric(
     modifier: Modifier = Modifier
 ) {
     val c = GarnetTheme.colors
-    Column(modifier = modifier) {
+    Column(modifier = modifier.semantics(mergeDescendants = true) {}) {
         Text(
             text = label,
             fontSize = 11.sp,
@@ -143,13 +168,15 @@ fun TabularMetric(
                     color = valueColor,
                     fontFeatureSettings = "tnum"
                 ),
-                maxLines = 1
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
-            if (unit.isNotEmpty()) {
+            if (unit.isNotEmpty() && value != "--") {
                 Text(
                     text = " $unit",
                     fontSize = 11.sp,
                     color = c.textSecondary,
+                    maxLines = 1,
                     modifier = Modifier.padding(bottom = 2.dp)
                 )
             }
@@ -171,32 +198,28 @@ fun <T> SegmentedStrip(
     BoxWithConstraints(
         modifier = modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
+            .clip(RoundedCornerShape(GarnetRadii.control))
             .background(c.surfaceControl)
-            .border(1.dp, c.hairline, RoundedCornerShape(10.dp))
+            .border(GarnetStroke.hairline, c.hairline, RoundedCornerShape(GarnetRadii.control))
             .padding(3.dp)
     ) {
         val gap = 4.dp
         val itemWidth = ((maxWidth - gap * (count - 1)) / count).coerceAtLeast(1.dp)
         val indicatorOffset by animateDpAsState(
             targetValue = (itemWidth + gap) * selectedIdx,
-            animationSpec = spring(
-                dampingRatio = 0.82f,
-                stiffness = Spring.StiffnessMedium
-            ),
+            animationSpec = tween(GarnetPrimitives.MotionFastMs),
             label = "seg_indicator"
         )
-        // Smooth sliding active pill behind the selected option
         Box(
             modifier = Modifier
-                .offset(x = indicatorOffset)
+                .offset { IntOffset(indicatorOffset.roundToPx(), 0) }
                 .width(itemWidth)
                 .defaultMinSize(minHeight = GarnetSpacing.minTouch)
                 .clip(RoundedCornerShape(8.dp))
-                .background(if (enabled) c.accentMuted else c.surfaceControl.copy(alpha = 0.7f))
+                .background(if (enabled) c.accentMuted else c.surfaceControl)
                 .border(
-                    1.dp,
-                    if (enabled) c.accentPrimary.copy(alpha = 0.6f) else c.hairline,
+                    GarnetStroke.hairline,
+                    if (enabled) c.accentPrimary else c.hairline,
                     RoundedCornerShape(8.dp)
                 )
         )
@@ -212,7 +235,7 @@ fun <T> SegmentedStrip(
                         isSelected -> c.textPrimary
                         else -> c.textSecondary
                     },
-                    animationSpec = tween(160),
+                    animationSpec = tween(GarnetPrimitives.MotionFastMs),
                     label = "seg_txt"
                 )
                 Box(
@@ -221,7 +244,10 @@ fun <T> SegmentedStrip(
                         .defaultMinSize(minHeight = GarnetSpacing.minTouch)
                         .clip(RoundedCornerShape(8.dp))
                         .clickable(enabled = enabled, role = Role.Tab) { onSelect(item) }
-                        .semantics { contentDescription = label },
+                        .semantics {
+                            contentDescription = label
+                            this.selected = isSelected
+                        },
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
@@ -249,7 +275,7 @@ fun LinearUtilizationRow(
     val c = GarnetTheme.colors
     val animPct by animateFloatAsState(
         targetValue = (percent / 100.0).toFloat().coerceIn(0f, 1f),
-        animationSpec = tween(320),
+        animationSpec = tween(GarnetPrimitives.MotionFastMs),
         label = "util_bar"
     )
     Column(
@@ -262,10 +288,20 @@ fun LinearUtilizationRow(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(text = label, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = c.textPrimary)
+            Text(
+                text = label,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+                color = c.textPrimary,
+                modifier = Modifier.weight(1f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Spacer(modifier = Modifier.width(8.dp))
             Text(
                 text = detail,
-                style = TextStyle(fontSize = 12.sp, color = c.textSecondary, fontFeatureSettings = "tnum")
+                style = TextStyle(fontSize = 12.sp, color = c.textSecondary, fontFeatureSettings = "tnum"),
+                maxLines = 1
             )
         }
         Spacer(modifier = Modifier.height(6.dp))
@@ -306,7 +342,7 @@ fun FrameOscilloscope(
             .padding(horizontal = GarnetSpacing.lg, vertical = 12.dp)
     ) {
         Text(
-            text = "Frame Pacing (${sourceLabel})",
+            text = "Frame time ($sourceLabel · target ${"%.1f".format(Locale.US, budgetMs)} ms)",
             fontSize = 11.sp,
             fontWeight = FontWeight.Medium,
             color = c.textMuted
@@ -318,14 +354,14 @@ fun FrameOscilloscope(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(84.dp)
-                    .clip(RoundedCornerShape(6.dp))
+                    .clip(RoundedCornerShape(GarnetRadii.pill))
                     .background(c.canvas)
-                    .border(1.dp, c.hairline, RoundedCornerShape(6.dp))
+                    .border(GarnetStroke.hairline, c.hairline, RoundedCornerShape(GarnetRadii.pill))
                     .padding(horizontal = 16.dp),
                 contentAlignment = Alignment.Center
             ) {
                 Text(
-                    text = "Waiting for foreground game frames",
+                    text = "No frame samples yet",
                     fontSize = 12.sp,
                     color = c.textMuted,
                     textAlign = TextAlign.Center
@@ -336,10 +372,13 @@ fun FrameOscilloscope(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(84.dp)
-                    .clip(RoundedCornerShape(6.dp))
+                    .clip(RoundedCornerShape(GarnetRadii.pill))
                     .background(c.canvas)
-                    .border(1.dp, c.hairline, RoundedCornerShape(6.dp))
+                    .border(GarnetStroke.hairline, c.hairline, RoundedCornerShape(GarnetRadii.pill))
                     .padding(horizontal = 8.dp, vertical = 8.dp)
+                    .semantics {
+                        contentDescription = "Frame time chart with ${frameTimesMs.size} samples from $sourceLabel"
+                    }
             ) {
                 val w = size.width
                 val h = size.height
@@ -349,7 +388,6 @@ fun FrameOscilloscope(
                     return h - ((clamped / maxChartMs) * h).toFloat()
                 }
 
-                // Target budget line
                 val targetY = yForMs(budgetMs)
                 drawLine(
                     color = c.statusStable.copy(alpha = 0.7f),
@@ -379,3 +417,148 @@ fun FrameOscilloscope(
         }
     }
 }
+
+@Composable
+fun AppIconBadge(
+    label: String,
+    icon: ImageBitmap?,
+    modifier: Modifier = Modifier
+) {
+    val c = GarnetTheme.colors
+    if (icon != null) {
+        Image(
+            bitmap = icon,
+            contentDescription = null,
+            modifier = modifier
+                .size(36.dp)
+                .clip(RoundedCornerShape(8.dp))
+        )
+    } else {
+        val initials = label.trim().take(2).uppercase(Locale.US).ifBlank { "G" }
+        Box(
+            modifier = modifier
+                .size(36.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .background(c.surfaceControl)
+                .border(GarnetStroke.hairline, c.hairline, RoundedCornerShape(8.dp)),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = initials,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = c.textSecondary
+            )
+        }
+    }
+}
+
+@Composable
+fun ShowShortSessionsChip(
+    showShort: Boolean,
+    hiddenCount: Int,
+    onToggle: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val c = GarnetTheme.colors
+    val chipText = if (!showShort && hiddenCount > 0) "Show short ($hiddenCount)" else "Show short"
+    FilterChip(
+        selected = showShort,
+        onClick = onToggle,
+        label = { Text(chipText, fontSize = 11.sp, maxLines = 1) },
+        colors = FilterChipDefaults.filterChipColors(
+            selectedContainerColor = c.accentMuted,
+            selectedLabelColor = c.textPrimary,
+            containerColor = c.surfaceControl,
+            labelColor = c.textSecondary
+        ),
+        border = FilterChipDefaults.filterChipBorder(
+            enabled = true,
+            selected = showShort,
+            borderColor = c.hairline,
+            selectedBorderColor = c.accentPrimary
+        ),
+        modifier = modifier
+            .defaultMinSize(minHeight = GarnetSpacing.minTouch)
+            .testTag("show_short_chip")
+            .semantics {
+                selected = showShort
+                contentDescription = "Show short sessions under 60 seconds"
+            }
+    )
+}
+
+@Composable
+fun SessionScorecardRow(
+    card: SessionScorecard,
+    displayName: String,
+    showDivider: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val c = GarnetTheme.colors
+    Column(modifier = modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = GarnetSpacing.lg, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = displayName.ifBlank { card.pkg },
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = c.textPrimary,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = MetricFormatter.formatDuration(card.duration_s),
+                    style = TextStyle(fontSize = 11.sp, color = c.textMuted, fontFeatureSettings = "tnum"),
+                    maxLines = 1
+                )
+            }
+            val metricsLine = buildString {
+                append(String.format(Locale.US, "Avg %.1f FPS · 1%% low %.1f", card.avg_fps, card.low_1pct_fps))
+                if (card.p99_ms > 0.0) {
+                    append(String.format(Locale.US, " · P99 %.1f ms", card.p99_ms))
+                }
+                if (card.avg_watts.isFinite() && card.avg_watts >= 0.0f) {
+                    append(String.format(Locale.US, " · %.1f W batt", card.avg_watts))
+                } else {
+                    append(" · -- W batt")
+                }
+                if (card.peak_skin_c > 0.0) {
+                    append(String.format(Locale.US, " · Peak %.1f°C", card.peak_skin_c))
+                }
+            }
+            Text(
+                text = metricsLine,
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace,
+                color = c.textSecondary,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        if (showDivider) {
+            HorizontalDivider(
+                color = c.hairline.copy(alpha = 0.6f),
+                thickness = GarnetStroke.hairline,
+                modifier = Modifier.padding(horizontal = GarnetSpacing.lg)
+            )
+        }
+    }
+}
+
+fun sessionStableKey(card: SessionScorecard, index: Int): String =
+    "${card.pkg}_${card.started_at_ms}_${card.duration_s}_$index"
+
+fun filterVisibleSessions(scorecards: List<SessionScorecard>, showShort: Boolean): List<SessionScorecard> =
+    SessionHistoryFilter.filterSessions(scorecards, showShort)

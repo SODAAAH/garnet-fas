@@ -49,7 +49,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const ENGINE_VERSION: &str = "3.2.0";
+const ENGINE_VERSION: &str = "3.2.2";
 const CRASH_BACKUP_PATH: &str = LEGACY_BACKUP_PATH;
 const INTENTIONAL_STOP_PATH: &str = "/data/adb/garnet-fas/run/intentional_stop";
 const EBPF_OBJECT_PATH: &str = "/data/adb/modules/garnet_fas/ebpf/frame_uprobe.o";
@@ -155,6 +155,17 @@ fn main() {
         logger.log("WARN", "recovery", &crash_errs.join("; "));
     }
     let mut journal_mgr = JournalManager::open_or_safe_mode(DEFAULT_JOURNAL_PATH);
+    if journal_mgr.retired_ephemeral_threads > 0 {
+        logger.log(
+            "INFO",
+            "recovery",
+            &format!(
+                "Retired {} stale prior-boot/prior-instance ephemeral_thread journal entries without writes (daemon_instance_id={})",
+                journal_mgr.retired_ephemeral_threads,
+                journal_mgr.daemon_instance_id()
+            ),
+        );
+    }
     let initial_journal_summary = journal_mgr.summary();
     let mut macro_caps = probe_macro_capabilities();
     let azenith_adapter_init = AzenithAdapter::new(cfg.azenith.config_dir.clone());
@@ -230,6 +241,7 @@ fn main() {
         engine_version: ENGINE_VERSION.to_string(),
         protocol_version: PROTOCOL_VERSION,
         timestamp_ms: now_ms(),
+        elapsed_realtime_ms: garnet_fas::boottime_ms(),
         device_codename: hardware.codename.clone(),
         device_model: hardware.model.clone(),
         operating_mode: cfg.general.operating_mode,
@@ -332,6 +344,14 @@ fn main() {
     let mut display_mon = DisplayStateMonitor::default();
     let mut battery_saver_mon = BatterySaverMonitor::default();
     let mut macro_orch = MacroOrchestrator::new();
+    {
+        let mut startup_macro_ops = garnet_fas::macro_orch::SystemMacroOps;
+        let startup_errs =
+            macro_orch.reconcile_persistent_on_startup(&mut journal_mgr, &mut startup_macro_ops);
+        if !startup_errs.is_empty() {
+            logger.log("WARN", "recovery", &startup_errs.join("; "));
+        }
+    }
     let mut macro_ops = SystemMacroOps;
     let mut arbiter = HardwareArbiter::new();
     // v3.2.0 retires overrides_backup.json for new writes (all slow-changing baselines go to recovery_journal.json)
@@ -363,6 +383,7 @@ fn main() {
     while !shutdown.load(Ordering::Relaxed) && !SIGNAL_SHUTDOWN.load(Ordering::Relaxed) {
         let loop_start = now_ms();
         let mono_now = monotonic_ms();
+        let boot_now = garnet_fas::boottime_ms();
         tick_count = tick_count.wrapping_add(1);
 
         // Periodically refresh sandboxed app token in case Manager APK was installed/reinstalled after boot
@@ -554,10 +575,11 @@ fn main() {
                         ),
                     );
                     if cur_cfg.general.record_sessions {
-                        let _ = recorder.start(
+                        let _ = recorder.start_at_boottime(
                             &game.package,
                             &game.profile_entry.display_name,
                             loop_start,
+                            boot_now,
                             &format!("{:?}", cur_cfg.general.operating_mode),
                             &format!("{:?}", game.profile_entry.profile),
                         );
@@ -1003,7 +1025,9 @@ fn main() {
                     ebpf_obs.set_target_pids_at(HashSet::new(), mono_now);
                     last_ebpf_pid_refresh_ms = 0;
                     ebpf_fast_pid_recheck_done = false;
-                    if let Some((summary, scorecard)) = recorder.stop_with_scorecard(loop_start) {
+                    if let Some((summary, scorecard)) =
+                        recorder.stop_with_scorecard_at_boottime(loop_start, boot_now)
+                    {
                         if let Ok(mut st) = shared.lock() {
                             st.sessions.insert(0, summary);
                             st.sessions.truncate(50);
@@ -1197,6 +1221,7 @@ fn main() {
             engine_version: ENGINE_VERSION.to_string(),
             protocol_version: PROTOCOL_VERSION,
             timestamp_ms: loop_start,
+            elapsed_realtime_ms: boot_now,
             device_codename: if hardware_codename_cached(&shared).is_empty() {
                 "garnet".to_string()
             } else {
@@ -1298,7 +1323,7 @@ fn main() {
     );
     timestats_fallback.disable();
     ebpf_obs.deactivate("shutdown");
-    let _ = recorder.stop_with_scorecard(now_ms());
+    let _ = recorder.stop_with_scorecard_at_boottime(now_ms(), garnet_fas::boottime_ms());
     let _ = macro_orch.restore_all(&mut journal_mgr);
     let _ = backend.restore_all_journaled(&mut journal_mgr);
     let _ = journal_mgr.recover_all_real();

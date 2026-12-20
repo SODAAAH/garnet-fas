@@ -1,6 +1,9 @@
 package com.garnet.fas.manager.ui.screens
 
-import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -26,16 +29,19 @@ import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -52,22 +58,30 @@ import com.garnet.fas.manager.data.ProfileTuning
 import com.garnet.fas.manager.data.SystemProfileMode
 import com.garnet.fas.manager.ui.components.SectionHeader
 import com.garnet.fas.manager.ui.components.SegmentedStrip
+import com.garnet.fas.manager.ui.components.StatusBadge
+import com.garnet.fas.manager.ui.theme.GarnetPrimitives
+import com.garnet.fas.manager.ui.theme.GarnetRadii
 import com.garnet.fas.manager.ui.theme.GarnetSpacing
+import com.garnet.fas.manager.ui.theme.GarnetStroke
 import com.garnet.fas.manager.ui.theme.GarnetTheme
+import com.garnet.fas.manager.viewmodel.BoostModeChoice
 import com.garnet.fas.manager.viewmodel.FasUiState
+import com.garnet.fas.manager.viewmodel.MutationResult
+import com.garnet.fas.manager.viewmodel.PerformanceProfileChoice
+import com.garnet.fas.manager.viewmodel.TuneStateMapper
 import java.util.Locale
 import kotlin.math.roundToInt
 
 @Composable
 fun PerformanceScreen(
     state: FasUiState,
-    onSetMode: (OperatingMode) -> Unit,
-    onSetProfile: (FasProfile) -> Unit,
+    onSelectBoostMode: (BoostModeChoice) -> Unit,
+    onSelectPerformanceProfile: (PerformanceProfileChoice) -> Unit,
+    onUpdateTuneCustomDraft: (ProfileTuning) -> Unit,
+    onResetTuneDraft: () -> Unit,
     onSaveTuning: (FasProfile, ProfileTuning) -> Unit,
     onSetControlMode: (ControlLawMode) -> Unit = {},
     onSetEbpfEnabled: (Boolean) -> Unit = {},
-    onSetActivationTier: (ActivationTier) -> Unit = {},
-    onSetSystemProfileMode: (SystemProfileMode) -> Unit = {},
     onSetDisableAllTweaks: (Boolean) -> Unit = {},
     onSaveMacroConfig: (MacroConfig) -> Unit = {},
     onNavigateToGames: () -> Unit = {},
@@ -75,493 +89,597 @@ fun PerformanceScreen(
 ) {
     val c = GarnetTheme.colors
     val connected = state.connection is ConnectionState.Connected
+    val controlsEnabled = connected && !state.isBusy
     val cfg = state.config
-    val activeMode = state.snapshot?.operating_mode ?: cfg?.general?.operating_mode ?: OperatingMode.MONITORING_ONLY
-    val activeProfile = state.snapshot?.profile ?: cfg?.general?.profile ?: FasProfile.GAMING
+    val snap = state.snapshot
 
-    val currentCustom = cfg?.profiles?.custom ?: ProfileTuning()
-    var targetFps by remember(currentCustom) { mutableIntStateOf(currentCustom.target_fps) }
-    var sensitivity by remember(currentCustom) { mutableFloatStateOf(currentCustom.sensitivity.toFloat()) }
-    var cooldownMs by remember(currentCustom) { mutableFloatStateOf(currentCustom.cooldown_ms.toFloat()) }
-    var maxUclamp by remember(currentCustom) { mutableFloatStateOf(currentCustom.max_uclamp_min.toFloat()) }
+    val persistedOpMode = cfg?.general?.operating_mode ?: snap?.operating_mode ?: OperatingMode.MONITORING_ONLY
+    val persistedTier = cfg?.general?.activation_tier ?: snap?.activation_tier ?: ActivationTier.MONITOR_ONLY
+    val persistedSysMode = cfg?.general?.system_profile_mode ?: snap?.system_profile_mode ?: SystemProfileMode.AUTO
+    val persistedFasProfile = cfg?.general?.profile ?: snap?.profile ?: FasProfile.GAMING
+    val persistedCustom = cfg?.profiles?.custom ?: ProfileTuning()
+    val killSwitch = snap?.disable_all_tweaks ?: cfg?.general?.disable_all_tweaks ?: false
+    val ownership = snap?.ownership_mode ?: OwnershipMode.UNKNOWN_OWNERSHIP
+    val macroCfg = cfg?.macro_orch ?: MacroConfig()
+    val macroCaps = snap?.macro_caps
+    val standaloneActive = ownership == OwnershipMode.STANDALONE && persistedTier != ActivationTier.MONITOR_ONLY && !killSwitch
 
-    LaunchedEffect(cfg) {
-        cfg?.profiles?.custom?.let {
-            targetFps = it.target_fps
-            sensitivity = it.sensitivity.toFloat()
-            cooldownMs = it.cooldown_ms.toFloat()
-            maxUclamp = it.max_uclamp_min.toFloat()
-        }
+    val selectedBoostMode = TuneStateMapper.deriveBoostMode(persistedOpMode, persistedTier)
+    val selectedProfileChoice = TuneStateMapper.deriveProfileChoice(persistedSysMode, persistedFasProfile)
+    val effectiveDraft = state.effectiveTuneDraft()
+    val customDraft = effectiveDraft.customTuning
+    val customModified = customDraft != persistedCustom
+    val anyModified = effectiveDraft.isDirty || customModified
+
+    var advancedExpanded by rememberSaveable { mutableStateOf(false) }
+
+    val tierLabel = when (persistedTier) {
+        ActivationTier.MONITOR_ONLY -> "Monitor Only"
+        ActivationTier.CONTROLLED -> "Manual (Fixed)"
+        ActivationTier.AUTONOMOUS -> "Autonomous"
     }
 
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
             .background(c.canvas)
+            .testTag("tune_screen")
     ) {
+        // Axis 1: Boost Mode (actuation permission)
         item {
             SectionHeader(
-                title = "Operating Mode",
-                meta = if (connected) "Live" else "Offline"
+                title = "Boost mode",
+                meta = "Tier: $tierLabel"
             )
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .animateContentSize()
                     .padding(horizontal = GarnetSpacing.lg, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 SegmentedStrip(
                     options = listOf(
-                        OperatingMode.DISABLED to "Off",
-                        OperatingMode.MONITORING_ONLY to "Watch Only",
-                        OperatingMode.ADAPTIVE to "Smart Boost"
+                        BoostModeChoice.SMART_BOOST to "Smart Boost",
+                        BoostModeChoice.MONITOR_ONLY to "Monitor Only",
+                        BoostModeChoice.OFF to "Off"
                     ),
-                    selected = activeMode,
-                    enabled = connected && !state.isBusy,
-                    onSelect = onSetMode
+                    selected = selectedBoostMode,
+                    enabled = controlsEnabled,
+                    onSelect = onSelectBoostMode,
+                    modifier = Modifier.testTag("boost_mode_strip")
                 )
-                val tier = state.snapshot?.activation_tier ?: cfg?.general?.activation_tier ?: ActivationTier.MONITOR_ONLY
-                val sysMode = state.snapshot?.system_profile_mode ?: cfg?.general?.system_profile_mode ?: SystemProfileMode.AUTO
-                val killSwitch = state.snapshot?.disable_all_tweaks ?: cfg?.general?.disable_all_tweaks ?: false
-                val ownership = state.snapshot?.ownership_mode ?: OwnershipMode.UNKNOWN_OWNERSHIP
-                val macroCfg = cfg?.macro_orch ?: MacroConfig()
-                val macroCaps = state.snapshot?.macro_caps
-                val standaloneActive = ownership == OwnershipMode.STANDALONE && tier != ActivationTier.MONITOR_ONLY && !killSwitch
-
-                Text("Control Level", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = c.textPrimary)
                 Text(
-                    when (tier) {
-                        ActivationTier.MONITOR_ONLY -> "Watch Only: tracks FPS and heat without changing phone speed (safest)."
-                        ActivationTier.CONTROLLED -> "Manual: boosts games using the power profile you pick below."
-                        ActivationTier.AUTONOMOUS -> "Automatic: switches profiles for you when gaming, idle, or low battery."
-                    },
-                    fontSize = 11.sp,
-                    color = c.textMuted
+                    text = selectedBoostMode.description,
+                    fontSize = 12.sp,
+                    color = c.textSecondary
                 )
-                SegmentedStrip(
-                    options = listOf(
-                        ActivationTier.MONITOR_ONLY to "Watch Only",
-                        ActivationTier.CONTROLLED to "Manual",
-                        ActivationTier.AUTONOMOUS to "Automatic"
-                    ),
-                    selected = tier,
-                    enabled = connected && !state.isBusy,
-                    onSelect = onSetActivationTier
-                )
-
-                Text("Power Profile", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = c.textPrimary)
-                Text("Choose how aggressive the phone should feel. Does not change Control Level above.", fontSize = 11.sp, color = c.textMuted)
-                SegmentedStrip(
-                    options = listOf(
-                        SystemProfileMode.AUTO to "Auto",
-                        SystemProfileMode.GAMING to "Gaming",
-                        SystemProfileMode.BALANCED to "Balanced",
-                        SystemProfileMode.ECO to "Battery",
-                        SystemProfileMode.DISABLED to "Off"
-                    ),
-                    selected = sysMode,
-                    enabled = connected && !state.isBusy,
-                    onSelect = onSetSystemProfileMode
-                )
-
-                Row(
-                    modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 48.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                        Text("Pause All Tweaks", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = if (killSwitch) c.statusWarn else c.textPrimary)
-                        Text("Quickly stop all boosts and restore default phone settings", fontSize = 11.sp, color = c.textMuted)
-                    }
-                    Switch(
-                        checked = killSwitch,
-                        enabled = connected && !state.isBusy,
-                        onCheckedChange = onSetDisableAllTweaks
+                if (!connected) {
+                    Text(
+                        text = "Daemon offline. Connect before changing boost settings.",
+                        fontSize = 11.sp,
+                        color = c.statusWarnText
                     )
                 }
 
-                HorizontalDivider(color = c.hairline.copy(alpha = 0.55f))
-                Text(
-                    text = "Extra Performance Options (Optional)",
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = c.textSecondary
-                )
-                if (!standaloneActive) {
+                // Mutation feedback (honest pending / partial failure / error)
+                when (val mr = state.mutation.lastResult) {
+                    is MutationResult.Pending -> StatusBadge("Pending: ${mr.label}", c.textSecondary, c.surfaceControl)
+                    is MutationResult.PartialFailure -> Text(mr.message, fontSize = 11.sp, color = c.statusWarnText)
+                    is MutationResult.Failed -> Text(mr.message, fontSize = 11.sp, color = c.accentText)
+                    else -> {}
+                }
+            }
+            HorizontalDivider(color = c.hairline, thickness = GarnetStroke.hairline)
+        }
+
+        // Axis 2: Performance Profile (5 frozen choices; enforces tier-preservation asymmetry)
+        item {
+            SectionHeader(
+                title = "Performance profile",
+                trailing = {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        if (anyModified) {
+                            StatusBadge(
+                                text = "Modified",
+                                fg = c.statusWarnText,
+                                bg = c.statusWarnBg,
+                                modifier = Modifier.testTag("tune_modified_badge")
+                            )
+                        }
+                        Text(
+                            text = selectedProfileChoice.label,
+                            fontSize = 11.sp,
+                            color = c.textMuted
+                        )
+                    }
+                }
+            )
+            Column(modifier = Modifier.fillMaxWidth()) {
+                PerformanceProfileChoice.entries.forEachIndexed { idx, choice ->
+                    val isSelected = selectedProfileChoice == choice
+                    val tierHint = if (choice == PerformanceProfileChoice.ADAPTIVE) {
+                        if (persistedOpMode == OperatingMode.ADAPTIVE && persistedTier != ActivationTier.MONITOR_ONLY) {
+                            "Sets tier to Autonomous"
+                        } else {
+                            "Keeps Boost mode off or monitoring until enabled above"
+                        }
+                    } else if (persistedTier == ActivationTier.CONTROLLED) {
+                        "Preserves Manual (Fixed) tier"
+                    } else {
+                        null
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .defaultMinSize(minHeight = 56.dp)
+                            .clickable(enabled = controlsEnabled, role = Role.RadioButton) {
+                                onSelectPerformanceProfile(choice)
+                            }
+                            .padding(horizontal = GarnetSpacing.lg, vertical = 8.dp)
+                            .testTag("profile_choice_${choice.name.lowercase(Locale.US)}")
+                            .semantics {
+                                selected = isSelected
+                                contentDescription = choice.label
+                            },
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        RadioButton(
+                            selected = isSelected,
+                            onClick = null,
+                            enabled = controlsEnabled,
+                            colors = RadioButtonDefaults.colors(selectedColor = c.accentPrimary)
+                        )
+                        Column(modifier = Modifier.padding(start = 10.dp).weight(1f)) {
+                            Text(
+                                text = choice.label,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = if (controlsEnabled) c.textPrimary else c.textMuted
+                            )
+                            Text(
+                                text = choice.description,
+                                fontSize = 12.sp,
+                                color = c.textSecondary
+                            )
+                            if (tierHint != null) {
+                                Text(
+                                    text = tierHint,
+                                    fontSize = 11.sp,
+                                    color = c.textMuted
+                                )
+                            }
+                        }
+                    }
+                    if (idx < PerformanceProfileChoice.entries.lastIndex) {
+                        HorizontalDivider(
+                            color = c.hairline.copy(alpha = 0.5f),
+                            modifier = Modifier.padding(horizontal = GarnetSpacing.lg)
+                        )
+                    }
+                }
+                if (anyModified) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = GarnetSpacing.lg, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.End
+                    ) {
+                        OutlinedButton(
+                            onClick = onResetTuneDraft,
+                            enabled = !state.isBusy,
+                            modifier = Modifier
+                                .defaultMinSize(minHeight = GarnetSpacing.minTouch)
+                                .testTag("tune_reset_button")
+                        ) {
+                            Text("Reset unsaved", fontSize = 12.sp)
+                        }
+                    }
+                }
+            }
+            HorizontalDivider(color = c.hairline, thickness = GarnetStroke.hairline)
+        }
+
+        // Pause All Tweaks — kept separate from Boost Mode choices
+        item {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .defaultMinSize(minHeight = 60.dp)
+                    .padding(horizontal = GarnetSpacing.lg, vertical = 10.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
                     Text(
-                        text = if (killSwitch) "Turn off Pause All Tweaks to enable these options."
-                        else if (tier == ActivationTier.MONITOR_ONLY) "Switch Control Level to Manual or Automatic to unlock these options."
-                        else "Locked because another system tool may be modifying these settings.",
-                        fontSize = 10.sp,
+                        text = "Pause all tweaks",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = if (killSwitch) c.statusWarnText else c.textPrimary
+                    )
+                    Text(
+                        text = "Stops active tweaks immediately and restores defaults without changing Boost mode or profile.",
+                        fontSize = 12.sp,
+                        color = c.textSecondary
+                    )
+                }
+                Switch(
+                    checked = killSwitch,
+                    enabled = controlsEnabled,
+                    onCheckedChange = onSetDisableAllTweaks,
+                    modifier = Modifier.testTag("pause_all_tweaks_switch")
+                )
+            }
+
+            // Per-game override notice if foreground game differs from global configuration
+            val activeGame = snap?.active_game
+            val perGameMon = activeGame != null && activeGame.monitoring_only && persistedOpMode == OperatingMode.ADAPTIVE
+            val perGameProfOverride = activeGame != null && activeGame.profile != persistedFasProfile
+            if (perGameMon || perGameProfOverride) {
+                val gameEntry = state.games.find { it.pkg == activeGame!!.pkg }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = GarnetSpacing.lg, vertical = 6.dp)
+                        .clip(RoundedCornerShape(GarnetRadii.pill))
+                        .background(c.statusWarnBg)
+                        .border(GarnetStroke.hairline, c.statusWarn.copy(alpha = 0.5f), RoundedCornerShape(GarnetRadii.pill))
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    val msg = buildString {
+                        append("${activeGame!!.display_name} overrides global settings: ")
+                        if (perGameMon) append("Monitor Only")
+                        if (perGameMon && perGameProfOverride) append(" · ")
+                        if (perGameProfOverride) append("profile ${activeGame.profile.name.lowercase(Locale.US)}")
+                    }
+                    Text(msg, fontSize = 12.sp, color = c.statusWarnText)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (perGameMon && gameEntry != null) {
+                            OutlinedButton(
+                                onClick = { onDisableGameMonitoringOnly(gameEntry) },
+                                modifier = Modifier.defaultMinSize(minHeight = GarnetSpacing.minTouch)
+                            ) {
+                                Text("Enable boost", fontSize = 12.sp)
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = onNavigateToGames,
+                            modifier = Modifier.defaultMinSize(minHeight = GarnetSpacing.minTouch)
+                        ) {
+                            Text("Edit game", fontSize = 12.sp)
+                        }
+                    }
+                }
+            }
+            HorizontalDivider(color = c.hairline, thickness = GarnetStroke.hairline)
+        }
+
+        // Per-screen collapsible Advanced Settings (Screen Color Boost & Bypass Charging Guard removed to System -> Hardware Capabilities)
+        item {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .defaultMinSize(minHeight = 52.dp)
+                    .clickable { advancedExpanded = !advancedExpanded }
+                    .padding(horizontal = GarnetSpacing.lg, vertical = 10.dp)
+                    .testTag("tune_advanced_toggle"),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Advanced settings",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = c.textPrimary
+                    )
+                    Text(
+                        text = "Boost style, frame sensor, kernel tunables, global renderer, and custom parameters",
+                        fontSize = 11.sp,
                         color = c.textMuted
                     )
                 }
+                Text(
+                    text = if (advancedExpanded) "Hide" else "Show",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = c.accentText
+                )
+            }
 
-                val macroUnlocked = connected && !state.isBusy && standaloneActive
+            AnimatedVisibility(
+                visible = advancedExpanded,
+                enter = expandVertically(tween(GarnetPrimitives.MotionFastMs)),
+                exit = shrinkVertically(tween(GarnetPrimitives.MotionFastMs))
+            ) {
+                val macroUnlocked = controlsEnabled && standaloneActive
                 val waltOk = macroCaps?.walt_available == true
                 val ufsOk = macroCaps?.ufs_read_ahead_paths?.isNotEmpty() == true
                 val bgOk = macroCaps?.bg_contention_file != null
                 val hwuiOk = macroCaps?.hwui_override_supported == true
                 val advisedMib = macroCaps?.advised_preload_mib ?: 0L
-                val activeMacros = macroCaps?.active_macros ?: emptyList()
+                val controlMode = snap?.actuation?.control_mode ?: cfg?.general?.control_mode ?: ControlLawMode.ADPF_PID
+                val ebpfEnabled = cfg?.observer?.use_ebpf_uprobe ?: true
 
-                if (activeMacros.isNotEmpty()) {
-                    Text(
-                        text = "Active: ${activeMacros.joinToString(" · ")}",
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = c.statusStable
-                    )
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 44.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(c.surfaceBand)
+                        .padding(horizontal = GarnetSpacing.lg, vertical = 12.dp)
+                        .testTag("tune_advanced_content"),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                        Text("CPU Scheduler Tuning (WALT)", fontSize = 12.sp, color = if (waltOk) c.textPrimary else c.textSecondary)
-                        Text(
-                            if (waltOk) "Applies probed allowlisted WALT presets per profile; restored on exit/thermal limit."
-                            else "Unavailable: no writable walt/* tunables found on active CPU governor.",
-                            fontSize = 10.sp,
-                            color = c.textMuted
+                    Text("Boost style (control law)", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = c.textPrimary)
+                    Text("PID reacts smoothly to frame drops; Discrete Steps uses fixed boost levels. Live.", fontSize = 11.sp, color = c.textMuted)
+                    SegmentedStrip(
+                        options = listOf(
+                            ControlLawMode.ADPF_PID to "PID (Smooth)",
+                            ControlLawMode.DISCRETE_TIERS to "Discrete Steps"
+                        ),
+                        selected = controlMode,
+                        enabled = controlsEnabled,
+                        onSelect = onSetControlMode
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = GarnetSpacing.minTouch),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                            Text("Fast frame sensor (eBPF)", fontSize = 13.sp, color = c.textPrimary)
+                            val ebpfSub = when {
+                                snap?.observer_backend == "dual_plane_ebpf" -> "Active: eBPF uprobe"
+                                !snap?.ebpf_fallback_reason.isNullOrBlank() -> "Fallback active: ${snap?.ebpf_fallback_reason}"
+                                ebpfEnabled -> "Enabled (falls back to SurfaceFlinger if unavailable)"
+                                else -> "Disabled (using SurfaceFlinger)"
+                            }
+                            Text(ebpfSub, fontSize = 11.sp, color = c.textMuted)
+                        }
+                        Switch(
+                            checked = ebpfEnabled,
+                            enabled = controlsEnabled,
+                            onCheckedChange = onSetEbpfEnabled
                         )
                     }
-                    Switch(
+
+                    HorizontalDivider(color = c.hairline)
+
+                    if (!standaloneActive) {
+                        Text(
+                            text = when {
+                                killSwitch -> "Turn off Pause all tweaks to unlock optional tunables."
+                                persistedTier == ActivationTier.MONITOR_ONLY -> "Switch Boost mode to Smart Boost to unlock optional tunables."
+                                else -> "Unavailable: another system tool may share ownership of these nodes."
+                            },
+                            fontSize = 11.sp,
+                            color = c.statusWarnText
+                        )
+                    }
+
+                    AdvancedToggleRow(
+                        title = "WALT scheduling control",
+                        subtitle = if (waltOk) "Live (journaled). Applies probed WALT presets and releases on thermal limit."
+                        else "Unavailable: no writable walt/* tunables on active CPU governor.",
+                        statusLabel = if (waltOk) "Live" else "Unsupported",
                         checked = macroCfg.enable_walt_tuning,
                         enabled = macroUnlocked && waltOk,
                         onCheckedChange = { onSaveMacroConfig(macroCfg.copy(enable_walt_tuning = it)) }
                     )
-                }
 
-                Row(
-                    modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 44.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                        Text("Faster Storage Reading (UFS)", fontSize = 12.sp, color = if (ufsOk) c.textPrimary else c.textSecondary)
-                        Text(
-                            if (ufsOk) "Tunes read_ahead_kb during Gaming on ${macroCaps?.ufs_read_ahead_paths?.size ?: 0} UFS node(s); iostats untouched."
-                            else "Unavailable: no writable /sys/block/sd*/queue/read_ahead_kb nodes detected.",
-                            fontSize = 10.sp,
-                            color = c.textMuted
-                        )
-                    }
-                    Switch(
+                    AdvancedToggleRow(
+                        title = "UFS read-ahead tuning",
+                        subtitle = if (ufsOk) "Live during Gaming (journaled). ${macroCaps?.ufs_read_ahead_paths?.size ?: 0} queue node(s)."
+                        else "Unavailable: no writable UFS read_ahead_kb nodes detected.",
+                        statusLabel = if (ufsOk) "Live" else "Unsupported",
                         checked = macroCfg.enable_ufs_tuning,
                         enabled = macroUnlocked && ufsOk,
                         onCheckedChange = { onSaveMacroConfig(macroCfg.copy(enable_ufs_tuning = it)) }
                     )
-                }
 
-                Row(
-                    modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 44.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                        Text("Limit Background Apps", fontSize = 12.sp, color = if (bgOk) c.textPrimary else c.textSecondary)
-                        Text(
-                            if (bgOk) "Proportional 50% reduction on background cgroup during Gaming; exact restore on exit."
-                            else "Unavailable: background cgroup CPU weight/shares node not discovered.",
-                            fontSize = 10.sp,
-                            color = c.textMuted
-                        )
-                    }
-                    Switch(
-                        checked = macroCfg.enable_bg_contention_mgmt,
-                        enabled = macroUnlocked && bgOk,
-                        onCheckedChange = { onSaveMacroConfig(macroCfg.copy(enable_bg_contention_mgmt = it)) }
-                    )
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 44.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                        Text("Preload Game Files (Advisory)", fontSize = 12.sp, color = c.textPrimary)
-                        Text(
-                            "posix_fadvise WILLNEED up to min(256 MiB, 15% free RAM) · advised: ${advisedMib} MiB (not guaranteed resident).",
-                            fontSize = 10.sp,
-                            color = c.textMuted
-                        )
-                    }
-                    Switch(
+                    AdvancedToggleRow(
+                        title = "Game-file preload",
+                        subtitle = "Advisory (posix_fadvise WILLNEED, up to 256 MiB / 15% free RAM). Advised: $advisedMib MiB.",
+                        statusLabel = "Partial",
                         checked = macroCfg.enable_game_preload,
                         enabled = macroUnlocked,
                         onCheckedChange = { onSaveMacroConfig(macroCfg.copy(enable_game_preload = it)) }
                     )
-                }
 
-                Row(
-                    modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 44.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                        Text("Game Thread Priority (Tier 1)", fontSize = 12.sp, color = c.textPrimary)
-                        Text("Sets nice -6 & BE/0 ioprio strictly on SCHED_OTHER Tier 1 threads with start_ticks restore.", fontSize = 10.sp, color = c.textMuted)
-                    }
-                    Switch(
+                    AdvancedToggleRow(
+                        title = "Background cgroup management",
+                        subtitle = if (bgOk) "Live during Gaming (journaled). 50% proportional reduction on background CPU share."
+                        else "Unavailable: background cgroup weight/shares node not found.",
+                        statusLabel = if (bgOk) "Live" else "Unsupported",
+                        checked = macroCfg.enable_bg_contention_mgmt,
+                        enabled = macroUnlocked && bgOk,
+                        onCheckedChange = { onSaveMacroConfig(macroCfg.copy(enable_bg_contention_mgmt = it)) }
+                    )
+
+                    AdvancedToggleRow(
+                        title = "Tier 1 game-thread priority",
+                        subtitle = "Live (journaled). Sets nice -6 and BE/0 ioprio on SCHED_OTHER Tier 1 threads.",
+                        statusLabel = "Live",
                         checked = macroCfg.enable_thread_priority,
                         enabled = macroUnlocked,
                         onCheckedChange = { onSaveMacroConfig(macroCfg.copy(enable_thread_priority = it)) }
                     )
-                }
 
-                Text(
-                    "Graphics Renderer (All New Apps)",
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = if (hwuiOk) c.textPrimary else c.textSecondary
-                )
-                Text(
-                    macroCaps?.hwui_reason?.ifBlank { null }
-                        ?: if (hwuiOk) "Global launch-time debug.hwui.renderer via JournalManager."
-                        else "Unavailable: resetprop missing and debug.hwui.renderer is unset.",
-                    fontSize = 10.sp,
-                    color = c.textMuted
-                )
-                SegmentedStrip(
-                    options = listOf(
-                        HwuiRendererMode.DEFAULT to "Default",
-                        HwuiRendererMode.SKIA_GL to "OpenGL",
-                        HwuiRendererMode.SKIA_VK to "Vulkan"
-                    ),
-                    selected = macroCfg.hwui_renderer,
-                    enabled = macroUnlocked && hwuiOk,
-                    onSelect = { mode ->
-                        onSaveMacroConfig(
-                            macroCfg.copy(
-                                enable_hwui_renderer_override = mode != HwuiRendererMode.DEFAULT,
-                                hwui_renderer = mode
-                            )
-                        )
-                    }
-                )
-
-                Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text("Screen Color Boost (Locked)", fontSize = 12.sp, color = c.textSecondary)
-                    Text("Disabled for safety until your ROM can cleanly restore original colors.", fontSize = 10.sp, color = c.textMuted)
-                    Text("Bypass Charging Guard (Locked)", fontSize = 12.sp, color = c.textSecondary, modifier = Modifier.padding(top = 4.dp))
-                    Text("Not enabled yet — waiting for real-device charging safety tests.", fontSize = 10.sp, color = c.statusWarn)
-                }
-
-                val modeDesc = when (activeMode) {
-                    OperatingMode.DISABLED -> "Idle — phone runs on factory defaults."
-                    OperatingMode.MONITORING_ONLY -> "Watches FPS and temperatures without changing speed."
-                    OperatingMode.ADAPTIVE -> "Adjusts CPU boost automatically while keeping temperatures safe."
-                }
-                Text(modeDesc, fontSize = 12.sp, color = c.textSecondary)
-
-                val controlMode = state.snapshot?.actuation?.control_mode
-                    ?: cfg?.general?.control_mode
-                    ?: ControlLawMode.ADPF_PID
-                Text("Boost Style", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = c.textPrimary)
-                Text("Smart Boost (PID) reacts smoothly to frame drops; Simple Steps uses fixed levels.", fontSize = 10.sp, color = c.textMuted)
-                SegmentedStrip(
-                    options = listOf(
-                        ControlLawMode.ADPF_PID to "Smart Boost",
-                        ControlLawMode.DISCRETE_TIERS to "Simple Steps"
-                    ),
-                    selected = controlMode,
-                    enabled = connected && !state.isBusy,
-                    onSelect = onSetControlMode
-                )
-
-                val ebpfEnabled = cfg?.observer?.use_ebpf_uprobe ?: true
-                val ebpfSubtitle = when {
-                    state.snapshot?.observer_backend == "dual_plane_ebpf" -> "Active — fast low-latency frame reader"
-                    !state.snapshot?.ebpf_fallback_reason.isNullOrBlank() -> "Using standard FPS reader (fast sensor unavailable on this kernel)"
-                    ebpfEnabled -> "On — switches to standard FPS reader automatically if needed"
-                    else -> "Off — using standard Android FPS reader"
-                }
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .defaultMinSize(minHeight = 52.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                        Text("Fast Frame Sensor (eBPF)", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = c.textPrimary)
-                        Text(ebpfSubtitle, fontSize = 11.sp, color = c.textMuted)
-                    }
-                    Switch(
-                        checked = ebpfEnabled,
-                        enabled = connected && !state.isBusy,
-                        onCheckedChange = onSetEbpfEnabled
-                    )
-                }
-
-                val activeGame = state.snapshot?.active_game
-                val globalProf = cfg?.general?.profile
-                val perGameMon = activeGame != null && activeGame.monitoring_only && activeMode == OperatingMode.ADAPTIVE
-                val perGameProfOverride = activeGame != null && globalProf != null && activeGame.profile != globalProf
-                if (perGameMon || perGameProfOverride) {
-                    val gameEntry = state.games.find { it.pkg == activeGame!!.pkg }
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(c.statusWarnBg)
-                            .border(1.dp, c.statusWarn.copy(alpha = 0.45f), RoundedCornerShape(6.dp))
-                            .padding(horizontal = 10.dp, vertical = 8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        val msg = buildString {
-                            append("${activeGame!!.display_name} override: ")
-                            if (perGameMon) append("Monitor-Only enabled")
-                            if (perGameMon && perGameProfOverride) append(" · ")
-                            if (perGameProfOverride) append("profile=${activeGame.profile.name}")
-                        }
-                        Text(msg, fontSize = 11.sp, color = c.statusWarn)
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            if (perGameMon && gameEntry != null) {
-                                OutlinedButton(onClick = { onDisableGameMonitoringOnly(gameEntry) }) {
-                                    Text("Disable Monitor-Only", fontSize = 11.sp)
-                                }
-                            }
-                            OutlinedButton(onClick = onNavigateToGames) {
-                                Text("Edit Game", fontSize = 11.sp)
-                            }
-                        }
-                    }
-                }
-            }
-            HorizontalDivider(color = c.hairline, thickness = 1.dp)
-        }
-
-        item {
-            SectionHeader(title = "Global Profile", meta = activeProfile.name)
-            val profiles = listOf(
-                Triple(FasProfile.BALANCED, "Balanced", "Cooler & lighter battery use · gentle speed boost"),
-                Triple(FasProfile.GAMING, "Gaming", "Smooth everyday gaming · good balance of heat & FPS"),
-                Triple(FasProfile.COMPETITIVE, "Competitive", "Fastest reaction to frame drops · higher heat & battery use"),
-                Triple(FasProfile.CUSTOM, "Custom", "Adjust sliders yourself below")
-            )
-            profiles.forEachIndexed { idx, (prof, title, subtitle) ->
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .defaultMinSize(minHeight = 52.dp)
-                        .clickable(enabled = connected && !state.isBusy, role = Role.RadioButton) {
-                            onSetProfile(prof)
-                        }
-                        .padding(horizontal = GarnetSpacing.lg, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    RadioButton(
-                        selected = activeProfile == prof,
-                        onClick = null,
-                        enabled = connected && !state.isBusy,
-                        colors = RadioButtonDefaults.colors(selectedColor = c.accentPrimary)
-                    )
-                    Column(modifier = Modifier.padding(start = 10.dp)) {
-                        Text(title, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = c.textPrimary)
-                        Text(subtitle, fontSize = 11.sp, color = c.textMuted)
-                    }
-                }
-                if (idx < profiles.lastIndex) {
-                    HorizontalDivider(color = c.hairline.copy(alpha = 0.5f), modifier = Modifier.padding(horizontal = GarnetSpacing.lg))
-                }
-            }
-            HorizontalDivider(color = c.hairline, thickness = 1.dp)
-        }
-
-        if (activeProfile == FasProfile.CUSTOM) {
-            item {
-                SectionHeader(title = "Custom Parameters", meta = "garnet-fas.toml")
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = GarnetSpacing.lg, vertical = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Text("Target FPS: $targetFps Hz", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = c.textPrimary)
-                    SegmentedStrip(
-                        options = listOf(60 to "60 Hz", 90 to "90 Hz", 120 to "120 Hz"),
-                        selected = targetFps,
-                        enabled = connected,
-                        onSelect = { targetFps = it }
-                    )
-
-                    Text("Reaction Speed: ${String.format(Locale.US, "%.2f", sensitivity)}", fontSize = 12.sp, color = c.textPrimary)
-                    Slider(
-                        value = sensitivity,
-                        onValueChange = { sensitivity = it },
-                        valueRange = 0.2f..1.0f,
-                        enabled = connected,
-                        colors = SliderDefaults.colors(thumbColor = c.accentPrimary, activeTrackColor = c.accentPrimary)
-                    )
-
-                    Text("Wait Time Between Changes: ${cooldownMs.roundToInt()} ms", fontSize = 12.sp, color = c.textPrimary)
-                    Slider(
-                        value = cooldownMs,
-                        onValueChange = { cooldownMs = it },
-                        valueRange = 300f..2000f,
-                        enabled = connected,
-                        colors = SliderDefaults.colors(thumbColor = c.accentPrimary, activeTrackColor = c.accentPrimary)
-                    )
-
-                    Text("Max Boost Strength: ${((maxUclamp / 1024f) * 100f).roundToInt()}% (${maxUclamp.roundToInt()}/1024)", fontSize = 12.sp, color = c.textPrimary)
-                    Slider(
-                        value = maxUclamp,
-                        onValueChange = { maxUclamp = it },
-                        valueRange = 128f..896f,
-                        enabled = connected,
-                        colors = SliderDefaults.colors(thumbColor = c.accentPrimary, activeTrackColor = c.accentPrimary)
-                    )
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        OutlinedButton(
-                            onClick = {
-                                targetFps = 120
-                                sensitivity = 0.70f
-                                cooldownMs = 750f
-                                maxUclamp = 640f
-                            },
-                            enabled = connected && !state.isBusy,
-                            modifier = Modifier
-                                .weight(0.85f)
-                                .defaultMinSize(minHeight = GarnetSpacing.minTouch)
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text("Reset")
+                            Text(
+                                text = "HWUI graphics renderer (global)",
+                                fontSize = 13.sp,
+                                color = if (hwuiOk) c.textPrimary else c.textSecondary
+                            )
+                            StatusBadge(
+                                text = if (hwuiOk) "Live" else "Unsupported",
+                                fg = if (hwuiOk) c.statusStableText else c.textMuted,
+                                bg = if (hwuiOk) c.statusStableBg else c.surfaceControl
+                            )
                         }
-                        Button(
-                            onClick = {
-                                onSaveTuning(
-                                    FasProfile.CUSTOM,
-                                    currentCustom.copy(
-                                        target_fps = targetFps,
-                                        sensitivity = sensitivity.toDouble(),
-                                        cooldown_ms = cooldownMs.roundToInt().toLong(),
-                                        max_uclamp_min = maxUclamp.roundToInt()
+                        Text(
+                            text = macroCaps?.hwui_reason?.ifBlank { null }
+                                ?: if (hwuiOk) "Applies on next app launch via debug.hwui.renderer."
+                                else "Unavailable: resetprop missing and debug.hwui.renderer is unset.",
+                            fontSize = 11.sp,
+                            color = c.textMuted
+                        )
+                        SegmentedStrip(
+                            options = listOf(
+                                HwuiRendererMode.DEFAULT to "Default",
+                                HwuiRendererMode.SKIA_GL to "OpenGL",
+                                HwuiRendererMode.SKIA_VK to "Vulkan"
+                            ),
+                            selected = macroCfg.hwui_renderer,
+                            enabled = macroUnlocked && hwuiOk,
+                            onSelect = { mode ->
+                                onSaveMacroConfig(
+                                    macroCfg.copy(
+                                        enable_hwui_renderer_override = mode != HwuiRendererMode.DEFAULT,
+                                        hwui_renderer = mode
                                     )
                                 )
-                            },
-                            enabled = connected && !state.isBusy,
-                            colors = ButtonDefaults.buttonColors(containerColor = c.accentPrimary),
-                            modifier = Modifier
-                                .weight(1.35f)
-                                .defaultMinSize(minHeight = GarnetSpacing.minTouch)
+                            }
+                        )
+                    }
+
+                    HorizontalDivider(color = c.hairline)
+
+                    // Custom Profile Parameters (saved via UpdateProfileTuning; Reset restores persisted config)
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text("Save Custom")
+                            Text("Custom profile parameters", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = c.textPrimary)
+                            if (customModified) {
+                                StatusBadge("Modified", c.statusWarnText, c.statusWarnBg)
+                            }
+                        }
+                        Text(
+                            text = "Target FPS: ${customDraft.target_fps} FPS",
+                            style = TextStyle(fontSize = 12.sp, color = c.textPrimary, fontFeatureSettings = "tnum")
+                        )
+                        SegmentedStrip(
+                            options = listOf(60 to "60", 90 to "90", 120 to "120"),
+                            selected = customDraft.target_fps,
+                            enabled = connected,
+                            onSelect = { onUpdateTuneCustomDraft(customDraft.copy(target_fps = it)) }
+                        )
+                        Text(
+                            text = "Sensitivity: ${String.format(Locale.US, "%.2f", customDraft.sensitivity)}",
+                            style = TextStyle(fontSize = 12.sp, color = c.textPrimary, fontFeatureSettings = "tnum")
+                        )
+                        Slider(
+                            value = customDraft.sensitivity.toFloat(),
+                            onValueChange = { onUpdateTuneCustomDraft(customDraft.copy(sensitivity = it.toDouble())) },
+                            valueRange = 0.2f..1.0f,
+                            enabled = connected,
+                            colors = SliderDefaults.colors(thumbColor = c.accentPrimary, activeTrackColor = c.accentPrimary)
+                        )
+                        Text(
+                            text = "Cooldown: ${customDraft.cooldown_ms} ms",
+                            style = TextStyle(fontSize = 12.sp, color = c.textPrimary, fontFeatureSettings = "tnum")
+                        )
+                        Slider(
+                            value = customDraft.cooldown_ms.toFloat(),
+                            onValueChange = { onUpdateTuneCustomDraft(customDraft.copy(cooldown_ms = it.roundToInt().toLong())) },
+                            valueRange = 300f..2000f,
+                            enabled = connected,
+                            colors = SliderDefaults.colors(thumbColor = c.accentPrimary, activeTrackColor = c.accentPrimary)
+                        )
+                        Text(
+                            text = "Max boost strength: ${((customDraft.max_uclamp_min / 1024f) * 100f).roundToInt()}% (${customDraft.max_uclamp_min}/1024)",
+                            style = TextStyle(fontSize = 12.sp, color = c.textPrimary, fontFeatureSettings = "tnum")
+                        )
+                        Slider(
+                            value = customDraft.max_uclamp_min.toFloat(),
+                            onValueChange = { onUpdateTuneCustomDraft(customDraft.copy(max_uclamp_min = it.roundToInt())) },
+                            valueRange = 128f..896f,
+                            enabled = connected,
+                            colors = SliderDefaults.colors(thumbColor = c.accentPrimary, activeTrackColor = c.accentPrimary)
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = onResetTuneDraft,
+                                enabled = !state.isBusy && customModified,
+                                modifier = Modifier
+                                    .weight(0.9f)
+                                    .defaultMinSize(minHeight = GarnetSpacing.minTouch)
+                            ) {
+                                Text("Reset", fontSize = 12.sp)
+                            }
+                            Button(
+                                onClick = { onSaveTuning(FasProfile.CUSTOM, customDraft) },
+                                enabled = controlsEnabled,
+                                colors = ButtonDefaults.buttonColors(containerColor = c.accentPrimary),
+                                modifier = Modifier
+                                    .weight(1.3f)
+                                    .defaultMinSize(minHeight = GarnetSpacing.minTouch)
+                            ) {
+                                Text("Save custom", fontSize = 12.sp)
+                            }
                         }
                     }
                 }
-                HorizontalDivider(color = c.hairline, thickness = 1.dp)
             }
+            HorizontalDivider(color = c.hairline, thickness = GarnetStroke.hairline)
         }
 
         item { Spacer(modifier = Modifier.height(16.dp)) }
+    }
+}
+
+@Composable
+private fun AdvancedToggleRow(
+    title: String,
+    subtitle: String,
+    statusLabel: String,
+    checked: Boolean,
+    enabled: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    val c = GarnetTheme.colors
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .defaultMinSize(minHeight = GarnetSpacing.minTouch),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(title, fontSize = 13.sp, color = if (enabled) c.textPrimary else c.textSecondary)
+                val badgeFg = when (statusLabel) {
+                    "Live" -> c.statusStableText
+                    "Partial" -> c.statusWarnText
+                    else -> c.textMuted
+                }
+                val badgeBg = when (statusLabel) {
+                    "Live" -> c.statusStableBg
+                    "Partial" -> c.statusWarnBg
+                    else -> c.surfaceControl
+                }
+                StatusBadge(statusLabel, badgeFg, badgeBg)
+            }
+            Text(subtitle, fontSize = 11.sp, color = c.textMuted)
+        }
+        Switch(
+            checked = checked,
+            enabled = enabled,
+            onCheckedChange = onCheckedChange
+        )
     }
 }
