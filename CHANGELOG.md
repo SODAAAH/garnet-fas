@@ -1,23 +1,34 @@
 # Changelog — Garnet FAS
 
-## v3.2.0 (2026-12-20) — Live Journal Wiring, Safe Standalone `macro_orch/` Activation & Cadence-Invariant PID
+## v3.2.0 (2026-12-20) — Safer Auto-Restore & Extra Gaming Controls
 
-- **Live Two-Phase `JournalManager` Integration (`engine/src/journal.rs`, `engine/src/arbiter.rs`, `engine/src/main.rs`):** Wires `JournalManager` (`recovery_journal.json`) live into `SysfsHardwareBackend` slow-changing baselines (`core_ctl/min_cpus`, `top-app/cpu.uclamp.*`, `kgsl-3d0/devfreq/min_freq`) and every `macro_orch/` writer via the 7-step WAL protocol. Keeps high-frequency per-tick `uclamp.min` adjustments in RAM (`tracked_tids` with `start_ticks`-verified restore) to avoid flash wear, retires `overrides_backup.json` for new writes (retaining legacy read-only cleanup in `--restore-backup`), updates `journal_summary` dynamically in `DaemonSnapshot`, and runs clean recovery on `SIGTERM`/`SIGINT`, `force_restore`, `disable_all_tweaks`, `MonitorOnly`, and `Idle` post-grace.
-- **Real Battery Saver Detection (`engine/src/game_detection/detector.rs`, `engine/src/main.rs`):** Replaces hardcoded `battery_saver = false` with `BatterySaverMonitor` (cached `settings get global low_power` every `10 s`, failing closed to `false`).
-- **Live Standalone `MacroOrchestrator` (`engine/src/macro_orch/orchestrator.rs`, `walt_io.rs`, `preload.rs`, `containment.rs`, `graphics_api.rs`, `per_app.rs`, `config.rs`):**
-  - Strictly gated on `OwnershipMode::Standalone`, `!disable_all_tweaks`, `ActivationTier >= Controlled`, `!error_safe_mode`, and `active_system_profile != Disabled`.
-  - Allowlisted Qualcomm WALT presets (`up_rate_limit_us`, `down_rate_limit_us`, `hispeed_load`, `hispeed_freq`, `pl`) with `ENOENT -> ExternalOverride` handling (never tripping `ErrorSafeMode`) and release on `ThermalLimited`.
-  - Opt-in UFS `read_ahead_kb` (`128..=2048`, `Gaming` only, strict `iostats` rejection).
-  - Real cancellable advisory `posix_fadvise(POSIX_FADV_WILLNEED)` preload thread (`4 MiB` batches, `min(256 MiB, 15% MemAvailable)`, abort on `< 1024 MiB` / `>= 15%` drop / exit), surfacing real `advised_mib`.
-  - Tier 1 `SCHED_OTHER` thread priority (`nice = -6`, `BE/0` via aarch64 `SYS_ioprio_set=30`/`get=31`), skipping `SCHED_FIFO`/`SCHED_RR` and verifying `start_ticks` before restore.
-  - Proportional 50% background cgroup contention reduction (v1 `cpu.shares` min `2` / v2 `cpu.weight` min `1`, iff `target < current`).
-  - Exact ANGLE package (`com.android.angle`/`org.chromium.angle`) or system `.so` library (`/system/lib64/libEGL_angle.so` + `libGLESv2_angle.so`) probe, blocking `angle_gl_driver_all_angle = 1`.
-  - Per-app DND (`zen_mode = 1` only when `0`) and coupled `PairedAndroidSetting` display refresh override (`min_refresh_rate`/`peak_refresh_rate`).
-  - Lossless GameManager downscale with package sanitization, `list-modes`/`list-configs` snapshot & `--fps` preservation, and fail-closed parsing.
-  - Global `debug.hwui.renderer` override backed by `resetprop --delete` probing (fail-closed when `resetprop` is absent and the property is unset).
-- **Android Manager UI Unlock (`android/`):** Unlocks probe-gated standalone controls in `PerformanceScreen.kt` and `GamesScreen.kt`, keeps Display Saturation Override and Smart Charge Guard permanently locked, surfaces live `advised_mib`, `active_macros`, dynamic `journal_summary`, ANGLE probe, and `resetprop`/HWUI probe status in `SystemScreen.kt` (`versionCode = 320`, `versionName = "3.2.0"`).
-- **Cadence-Invariant PID & Thermal EMA (v3.1.3 math polish included):** `dt`-normalized `AdpfPidController` with `0.35 ms` soft deadband, `5_000 ms` long-pause guard, filtered derivative-on-measurement (`tau = 0.8 s`), and true time-constant thermal EMA (`tau = 1.2 s`).
-- **Android 16 `cmd game` Parser Fix & Live `garnet` Validation:** Fixed `parse_gamemanager_snapshot` in `engine/src/macro_orch/per_app.rs` to parse Android 14–16 AOSP `list-modes` (`<pkg> current mode: <mode>, available game modes: [...]`) and `list-configs` (`[Name:<pkg> Modes: {4=[Game Mode:4,Scaling:...,Fps:...]}]`) output. Verified live on POCO X6 5G (`garnet`, Linux `5.10.272-gki`, Android 16 LunarisAOSP, `com.mobile.legends`): `JournalManager` WAL (`8–25` entries, `error_safe_mode=false`), `resetprop -d` HWUI unset deletion, WALT thermal-limit auto-release, `posix_fadvise` preload (`169 MiB`), paired ANGLE via system `.so` libs, coupled refresh `60.0/120.0 → 120/120 → 60.0/120.0`, DND (`zen_mode`), GameManager `downscale:0.90`, `tier1_prio:11` (`start_ticks` safe skip on `am force-stop`), and `low_power=1` Eco trigger.
+This update turns on the optional standalone gaming controls, makes restoring your phone's original settings safer and live-tracked, and fixes GameManager resolution scaling on Android 16.
+
+### What's New
+- **Safer Backup & Restore:** Garnet FAS now tracks every system change in a live recovery journal (`recovery_journal.json`) and verifies each write. If you turn off tweaks, leave a game, reboot, or hit a crash, modified settings revert automatically to their exact original values.
+- **Extra Controls Unlocked (Optional):** When running standalone (without AZenith) in **Manual** or **Automatic** mode, you can now toggle supported extras in the **Tune** and **Games** tabs:
+  - **CPU Scheduler Tuning (WALT):** Adjusts safe Qualcomm scheduler responsiveness for Gaming, Balanced, or Battery profiles—and backs off automatically if the phone gets warm.
+  - **Faster Storage Reading (UFS):** Tunes storage read-ahead speed during games.
+  - **Limit Background Apps:** Gives background apps half their normal CPU share while gaming.
+  - **Preload Game Files:** Warms up game files in memory safely in the background (stops automatically if free RAM gets low).
+  - **Game Thread Priority:** Gives main game threads higher priority while keeping real-time system threads untouched.
+  - **Do Not Disturb & Screen Refresh Rate:** Turns on DND or locks screen refresh (60 / 90 / 120 Hz) while playing, then restores your previous settings immediately when you exit.
+  - **Graphics Driver (ANGLE):** Switch supported games between Default, ANGLE, and Native on next launch.
+  - **Render Resolution (GameManager Downscale):** Run supported games at 60%–90% resolution on next launch, restoring cleanly when turned off.
+  - **Global Graphics Renderer (HWUI):** Switch newly launched apps to OpenGL or Vulkan (only enabled when safe deletion via `resetprop` is available).
+- **Real Battery Saver Support:** Automatic mode now detects Android Battery Saver and switches to Battery profile automatically.
+- **Smoother Frame Control:** Boost pacing and heat prediction now behave consistently regardless of how fast the service polls.
+- **Updated Manager App:** Unlocked supported controls, added live active-feature status and journal counts in **System** (`v3.2.0`, `versionCode = 320`).
+
+### Fixes
+- **Android 16 Resolution Scaling Fix:** Fixed reading `cmd game` output on Android 16 so GameManager downscale snapshots and restores cleanly.
+
+### Still Locked for Safety
+- **Display Color Boost (Saturation)** and **Bypass Charging Guard** remain locked until verified safe on real hardware.
+- CPU max frequency caps (`scaling_max_freq`) are still never modified so built-in thermal protection always stays in charge.
+
+### Tested on POCO X6 5G (`garnet`, Android 16)
+- Verified cleanly with Mobile Legends: Bang Bang: live eBPF frame tracking (`4.9 MB` RAM, `~5%` active CPU), automatic thermal backup/WALT release at `78.7°C`, game file preload (`169 MiB` advised), thread priority, ANGLE, 120 Hz refresh override and instant restore on Home, DND, GameManager `90%` downscale, Battery Saver auto-Eco, and full default restore via **Pause All Tweaks**.
 
 ## v3.1.2 (2026-12-19) — Single-FD Uprobe Attach & Primary `BufferQueueProducer*` Isolation
 

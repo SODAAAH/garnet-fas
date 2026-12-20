@@ -36,27 +36,26 @@ Most Android "gaming boosters" blindly max out your CPU and GPU clocks, which ma
 
 | Area | Status in `v3.2.0` | What It Does |
 | :--- | :---: | :--- |
-| **Dual-Plane eBPF Frame Probe** | Active | Tracks real `BufferQueueProducer::queueBuffer` submissions via a single `cpus=[0]` uprobe FD, locks onto the dominant game surface (ignoring UI overlays), and automatically falls back to SurfaceFlinger if ever needed. |
-| **Cadence-Invariant ADPF PID** | Active | Smoothly adjusts `uclamp.min` on key game threads (`dt`-normalized across 300–1000 ms ticks, `0.35 ms` soft deadband, filtered derivative-on-measurement, Jank Surge, Anti-Bounce hold). |
-| **GPU Floor Coordination** | Active | Lifts KGSL minimum frequency smoothly when GPU-bound and automatically releases it the instant thermal throttling engages. |
-| **4-Domain Thermal Protection** | Active | Tracks CPU, GPU, skin, and battery sensors with time-constant EMA (`tau = 1.2 s`), predictive taper, quantized-sensor false-stale protection, and sticky battery wattage (`V × I`). |
-| **Live Recovery Journal** | Active | Two-phase write-and-verify journal (`recovery_journal.json`) wired live into sysfs baselines (`core_ctl`, `kgsl`, `top-app`) and all `macro_orch/` engines, updating `journal_summary` dynamically in `DaemonSnapshot`. |
-| **Hardened Root IPC & Supervision** | Active | 256-bit `/dev/urandom` token (fail-closed), symlink-safe `O_NOFOLLOW` token provisioning, loopback-only TCP, `SO_PEERCRED` Unix socket auth, and single-instance supervisor lockdir. |
-| **4-Tab Manager App** | Active | Clean **Monitor**, **Tune**, **Games**, and **System** Jetpack Compose app with live `journal_summary`, `active_macros`, and probe-gated standalone controls. |
-| **Standalone `macro_orch/` Engines** | Active (Opt-In) | Live `MacroOrchestrator` gated on `Standalone + !disable_all_tweaks + Controlled/Autonomous`: allowlisted WALT presets, UFS `read_ahead_kb`, advisory `posix_fadvise` preload, Tier 1 `SCHED_OTHER` priority, BG cgroup contention, paired ANGLE/Refresh, DND, GameManager downscale, and `resetprop`-verified global HWUI. Display Saturation & Smart Charge Guard remain locked. |
+| **Live Frame Tracking (eBPF)** | Active | Watches real game frames with very low CPU usage and switches to Android's built-in tracker automatically if needed. |
+| **Smooth Adaptive Boost** | Active | Raises CPU boost only when frames slow down and relaxes it when gameplay is smooth, consistent at any poll speed. |
+| **Smart GPU Support** | Active | Lifts minimum GPU speed when GPU-bound and drops it immediately if the phone gets warm. |
+| **Heat Protection** | Active | Monitors CPU, GPU, skin, and battery temperatures and eases off early before overheating. |
+| **Live Backup & Restore** | Active | Tracks every system tweak in a recovery journal and restores exact original values on exit, crash, or reboot. |
+| **4-Tab Manager App** | Active | Simple **Monitor**, **Tune**, **Games**, and **System** app (no root permission needed by the UI) plus a Quick Settings tile. |
+| **Extra Gaming Controls** | Optional | Standalone toggles for WALT, storage read-ahead, background app limits, file preload, thread priority, DND, refresh rate, ANGLE, resolution scaling, and graphics renderer. Color boost and charging bypass remain locked for safety. |
 
 ---
 
-## Verified Real-Device Results (`v3.2.0` on `garnet`)
+## Tested Live on POCO X6 5G (`v3.2.0`)
 
-Tested live on **POCO X6 5G (`garnet`, Linux `5.10.272-gki`, Android 16 LunarisAOSP)** in **Mobile Legends: Bang Bang**:
+Verified on **POCO X6 5G (`garnet`, Android 16)** in **Mobile Legends: Bang Bang**:
 
-| Subsystem | Live Result |
+| Check | Result |
 | :--- | :--- |
-| **eBPF Fast Plane (`dual_plane_ebpf`)** | `cpus=[0]` single-FD attached, `sample_count=118`, `fast_sample_count=28`, `4.86 MB` RSS, `1.91%` idle / `5.26%` active CPU, `ebpf_fallback_reason=null` |
-| **Live `JournalManager` (`recovery_journal.json`)** | `error_safe_mode=false`; full `set_disable_all_tweaks` teardown restored all 8 entries (`HWUI=[]` via `resetprop -d`, `cpu.shares=1024`, WALT `0`) |
-| **Thermal Safety + WALT Release** | At `78.7°C`, entered `thermal_limited`, zeroed `uclamp.min` (`big_min_cpus=2`), auto-restored all 6 WALT entries |
-| **Standalone `macro_orch/` Engines** | Verified live: `walt:Gaming`/`walt:Eco`, `bg_contention`, `preload:169mib`, `tier1_prio:11` (`start_ticks` safe skip on exit), `hwui:SkiaVk`, paired `angle` (system `.so`), coupled `refresh:120hz` (`60.0/120.0 → 120/120 → 60.0/120.0`), `dnd` (`zen_mode`), GameManager `downscale:0.90`, `low_power=1` Eco trigger |
+| **Background Footprint** | `~4.9 MB` RAM, `~1.9%` idle / `~5.3%` active CPU |
+| **Safe Restore on Pause** | All modified settings (including HWUI, background limit, and WALT) reverted cleanly to defaults |
+| **Overheat Response** | At `78.7°C`, stopped boosting and released aggressive scheduler tweaks automatically |
+| **Extra Controls** | Verified preload (`169 MiB`), thread priority, ANGLE, 120 Hz override/restore, DND, 90% resolution scale, and Battery Saver auto-Eco |
 
 Prior `v3.1.1` → `v3.1.2` eBPF comparison (`120 Hz` Practice Mode):
 
