@@ -1,4 +1,4 @@
-# AZenith Integration & Standalone Ownership (`v3.1.0`)
+# AZenith Integration & Standalone Ownership (`v3.2.0`)
 
 **Target AZenith Release (Coexistence Reference):** `5.3 (2049-56aa3446-Stellars-Beta)` (`zx.azenith`, `/data/adb/modules/AZenith`)
 
@@ -10,12 +10,12 @@
 
 ## 2. Resource Ownership Matrix (`v3.0.0`)
 
-| Hardware Control | `v3.1.0` Standalone Behavior | Coexistence / UnknownOwnership |
+| Hardware Control | `v3.2.0` Standalone Behavior | Coexistence / UnknownOwnership |
 |---|---|---|
 | CPUFreq Governor | **Untouched** (read-only telemetry) | Untouched |
 | `scaling_min_freq` | **Untouched** | Untouched |
 | `scaling_max_freq` | **Untouched** (zero writes; Stage 2 & Lite freq cap unsupported) | Untouched |
-| Probed WALT Tunables | **Pending v3.2.0 runtime wiring** (disabled in UI; library-only) | Blocked |
+| Probed WALT Tunables | **Live opt-in** (allowlisted keys only, `MacroOrchestrator` + `JournalManager`, released on `ThermalLimited`) | Blocked |
 | Kernel Scheduler & VM Sysctls | **Untouched** | Untouched |
 | Per-task `uclamp.min` (`sched_setattr 0x38`) | **FAS-owned**, verified TIDs only (`uclamp.max` untouched) | FAS-owned, verified TIDs only |
 | `core_ctl/min_cpus` | **Probed & gated** FAS control (big cluster `2..4`) | Probed & gated FAS control |

@@ -1,4 +1,4 @@
-# Safety & Resource Protection Policy — Garnet FAS (`v3.1.2`)
+# Safety & Resource Protection Policy — Garnet FAS (`v3.2.0`)
 
 ## 1. Hard Prohibitions
 
@@ -13,7 +13,8 @@ Garnet FAS **never**:
 
 ## 2. Scoped Opt-In Controls (Strict Ownership & Restoration)
 
-- **Pending `v3.2.0` Runtime Wiring:** `macro_orch/` helpers (WALT, UFS `read_ahead_kb`, BG contention, preload, Tier 1 `SCHED_OTHER` priority, global HWUI, per-app ANGLE/DND/refresh/GameManager downscale) are library-only in `v3.1.2` and honestly disabled in the Android Manager UI until `v3.2.0`. Neither `nice = -6`/`ioprio_set` nor `posix_fadvise` runs automatically in `v3.1.2`.
+- **Live Standalone `macro_orch/` Engines:** All standalone orchestration controls (allowlisted WALT presets, UFS `read_ahead_kb`, BG contention, advisory `posix_fadvise` preload, Tier 1 `SCHED_OTHER` priority, `resetprop`-verified global HWUI, per-app ANGLE/DND/coupled refresh/GameManager downscale) execute exclusively through `JournalManager` under the strict gate: `OwnershipMode::Standalone && !disable_all_tweaks && ActivationTier >= Controlled && !error_safe_mode && active_system_profile != Disabled` plus hardware/ROM probe availability.
+- **Permanently Locked/Excluded:** Display Saturation Override (`enable_saturation_override = false`), Smart Charge Guard (`charge_hold_enabled = false`, locked `Unsupported / Not Device Validated`), Thermal Stage 2 (`stage2_supported = false`), and Lite Mode Max-Freq Cap (`Unsupported — Shared Thermal Control Node`).
 - **Low-Boost Scheduling Mode:** Reduces FAS-owned `uclamp.min` targets (`0.5×` profile max) and disables FAS GPU-floor lifting without touching `scaling_max_freq` or vendor thermal ceilings. Maximum-frequency Lite Mode is explicitly `Unsupported — Shared Thermal Control Node`.
 - **Smart Charge Guard:** Strictly locked (`charge_hold_enabled = false`) with read-only node classification (`charge_control_limit` = µA current limit, NOT pass-through; `input_suspend` never auto-tested).
 

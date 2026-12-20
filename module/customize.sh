@@ -3,7 +3,7 @@
 
 SKIPUNZIP=0
 
-ui_print "- Installing Garnet FAS v3.1.2"
+ui_print "- Installing Garnet FAS v3.2.0"
 
 ARCH="$(getprop ro.product.cpu.abi)"
 case "$ARCH" in

@@ -159,6 +159,10 @@ pub struct MacroCapabilities {
     #[serde(default)]
     pub hwui_override_supported: bool,
     #[serde(default)]
+    pub hwui_reason: String,
+    #[serde(default)]
+    pub resetprop_available: bool,
+    #[serde(default)]
     pub gamemanager_downscale_available: bool,
     #[serde(default)]
     pub gamemanager_reason: String,
@@ -194,6 +198,8 @@ pub struct MacroCapabilities {
     pub kgsl: KgslCapabilities,
     #[serde(default)]
     pub advised_preload_mib: u64,
+    #[serde(default)]
+    pub active_macros: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-v3.1.2-blue" alt="Version v3.1.2" />
+  <img src="https://img.shields.io/badge/version-v3.2.0-blue" alt="Version v3.2.0" />
   <img src="https://img.shields.io/badge/device-POCO%20X6%205G%20(garnet)-2ea44f" alt="POCO X6 5G" />
   <img src="https://img.shields.io/badge/root-KernelSU%20Next-orange" alt="KernelSU Next" />
   <img src="https://img.shields.io/badge/license-Apache--2.0-lightgrey" alt="Apache-2.0" />
@@ -34,22 +34,31 @@ Most Android "gaming boosters" blindly max out your CPU and GPU clocks, which ma
 
 ## Features at a Glance
 
-| Area | Status in `v3.1.2` | What It Does |
+| Area | Status in `v3.2.0` | What It Does |
 | :--- | :---: | :--- |
 | **Dual-Plane eBPF Frame Probe** | Active | Tracks real `BufferQueueProducer::queueBuffer` submissions via a single `cpus=[0]` uprobe FD, locks onto the dominant game surface (ignoring UI overlays), and automatically falls back to SurfaceFlinger if ever needed. |
-| **Adaptive ADPF PID Scheduler** | Active | Smoothly adjusts `uclamp.min` on key game threads (with Jank Surge boost and Anti-Bounce hold) so 30/45/60/90/120 FPS stays steady. |
+| **Cadence-Invariant ADPF PID** | Active | Smoothly adjusts `uclamp.min` on key game threads (`dt`-normalized across 300–1000 ms ticks, `0.35 ms` soft deadband, filtered derivative-on-measurement, Jank Surge, Anti-Bounce hold). |
 | **GPU Floor Coordination** | Active | Lifts KGSL minimum frequency smoothly when GPU-bound and automatically releases it the instant thermal throttling engages. |
-| **4-Domain Thermal Protection** | Active | Tracks CPU, GPU, skin, and battery sensors with predictive taper, quantized-sensor false-stale protection, and sticky battery wattage (`V × I`) monitoring. |
-| **Crash-Safe Recovery Journal** | Active | Two-phase write-and-verify journal (`recovery_journal.json`) that restores exact original values on game exit, crash, boot, or uninstall — halting in `ErrorSafeMode` if anything looks corrupt. |
+| **4-Domain Thermal Protection** | Active | Tracks CPU, GPU, skin, and battery sensors with time-constant EMA (`tau = 1.2 s`), predictive taper, quantized-sensor false-stale protection, and sticky battery wattage (`V × I`). |
+| **Live Recovery Journal** | Active | Two-phase write-and-verify journal (`recovery_journal.json`) wired live into sysfs baselines (`core_ctl`, `kgsl`, `top-app`) and all `macro_orch/` engines, updating `journal_summary` dynamically in `DaemonSnapshot`. |
 | **Hardened Root IPC & Supervision** | Active | 256-bit `/dev/urandom` token (fail-closed), symlink-safe `O_NOFOLLOW` token provisioning, loopback-only TCP, `SO_PEERCRED` Unix socket auth, and single-instance supervisor lockdir. |
-| **4-Tab Manager App** | Active | Clean **Monitor**, **Tune**, **Games**, and **System** Jetpack Compose app (no root permission needed by the UI) plus a Quick Settings tile. |
-| **Macro & Per-App Extra Controls** | Pending `v3.2` | WALT, UFS, background limit, preload, thread priority, global HWUI, and per-app ANGLE/DND/refresh/GameManager toggles are honestly disabled & badged **Pending v3.2 Runtime Wiring** in the UI. |
+| **4-Tab Manager App** | Active | Clean **Monitor**, **Tune**, **Games**, and **System** Jetpack Compose app with live `journal_summary`, `active_macros`, and probe-gated standalone controls. |
+| **Standalone `macro_orch/` Engines** | Active (Opt-In) | Live `MacroOrchestrator` gated on `Standalone + !disable_all_tweaks + Controlled/Autonomous`: allowlisted WALT presets, UFS `read_ahead_kb`, advisory `posix_fadvise` preload, Tier 1 `SCHED_OTHER` priority, BG cgroup contention, paired ANGLE/Refresh, DND, GameManager downscale, and `resetprop`-verified global HWUI. Display Saturation & Smart Charge Guard remain locked. |
 
 ---
 
-## Verified Real-Device Results (`v3.1.2`)
+## Verified Real-Device Results (`v3.2.0` on `garnet`)
 
-Tested live on **POCO X6 5G (`garnet`, Linux `5.10.272-gki`)** in **Mobile Legends: Bang Bang (120 Hz Practice Mode)**:
+Tested live on **POCO X6 5G (`garnet`, Linux `5.10.272-gki`, Android 16 LunarisAOSP)** in **Mobile Legends: Bang Bang**:
+
+| Subsystem | Live Result |
+| :--- | :--- |
+| **eBPF Fast Plane (`dual_plane_ebpf`)** | `cpus=[0]` single-FD attached, `sample_count=118`, `fast_sample_count=28`, `4.86 MB` RSS, `1.91%` idle / `5.26%` active CPU, `ebpf_fallback_reason=null` |
+| **Live `JournalManager` (`recovery_journal.json`)** | `error_safe_mode=false`; full `set_disable_all_tweaks` teardown restored all 8 entries (`HWUI=[]` via `resetprop -d`, `cpu.shares=1024`, WALT `0`) |
+| **Thermal Safety + WALT Release** | At `78.7°C`, entered `thermal_limited`, zeroed `uclamp.min` (`big_min_cpus=2`), auto-restored all 6 WALT entries |
+| **Standalone `macro_orch/` Engines** | Verified live: `walt:Gaming`/`walt:Eco`, `bg_contention`, `preload:169mib`, `tier1_prio:11` (`start_ticks` safe skip on exit), `hwui:SkiaVk`, paired `angle` (system `.so`), coupled `refresh:120hz` (`60.0/120.0 → 120/120 → 60.0/120.0`), `dnd` (`zen_mode`), GameManager `downscale:0.90`, `low_power=1` Eco trigger |
+
+Prior `v3.1.1` → `v3.1.2` eBPF comparison (`120 Hz` Practice Mode):
 
 | Metric | `v3.1.1` (8-FD, no producer lock) | `v3.1.2` (1-FD + `BufferQueueProducer*` lock) |
 | :--- | :---: | :---: |
@@ -74,13 +83,13 @@ Tested live on **POCO X6 5G (`garnet`, Linux `5.10.272-gki`)** in **Mobile Legen
 
 ### Step 1: Download
 Go to the **[Releases](https://github.com/SODAAAH/garnet-fas/releases)** page and grab:
-- **`GarnetFAS-KernelSU-v3.1.2.zip`** *(all-in-one installer — includes the daemon, eBPF probe, and Manager app)*
+- **`GarnetFAS-KernelSU-v3.2.0.zip`** *(all-in-one installer — includes the daemon, eBPF probe, and Manager app)*
 
-*(You can also install `GarnetFAS-Manager-v3.1.2.apk` separately if you ever want to update just the app.)*
+*(You can also install `GarnetFAS-Manager-v3.2.0.apk` separately if you ever want to update just the app.)*
 
 ### Step 2: Flash & Reboot
 1. Open **KernelSU Next Manager** → **Modules** → **Install from storage**.
-2. Select **`GarnetFAS-KernelSU-v3.1.2.zip`**.
+2. Select **`GarnetFAS-KernelSU-v3.2.0.zip`**.
 3. Wait for *"Module installed successfully!"* and tap **Reboot**.
 
 ### Step 3: Verify & Enable When Ready
@@ -146,7 +155,7 @@ Remove <strong>Garnet FAS</strong> from KernelSU Next Manager and reboot. The un
 - [Recovery & Uninstall Guide](docs/RECOVERY_AND_UNINSTALL.md) — Safe Disable, crash recovery, and clean removal
 - [Known Limitations](docs/KNOWN_LIMITATIONS.md) — honest parity notes and what is coming in `v3.2.0`
 - [Safety & Resource Protection](SAFETY.md) — hard prohibitions, journal protocol, and bootloop guard
-- [Changelog](CHANGELOG.md) — full version history from `v1.0.0` to `v3.1.2`
+- [Changelog](CHANGELOG.md) — full version history from `v1.0.0` to `v3.2.0`
 
 ### For Developers & Tinkerers
 - [Architecture Overview](ARCHITECTURE.md) — how the daemon, eBPF probe, IPC, and Manager fit together

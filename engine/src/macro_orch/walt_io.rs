@@ -32,6 +32,16 @@ pub fn discover_ufs_read_ahead_paths() -> Vec<String> {
     discover_ufs_read_ahead_paths_from(Path::new("/sys/block"))
 }
 
+/// Strict allowlist of writable Qualcomm WALT tunables managed by Garnet FAS.
+/// No other discovered `walt/*` node is ever written.
+pub const ALLOWED_WALT_KEYS: &[&str] = &[
+    "up_rate_limit_us",
+    "down_rate_limit_us",
+    "hispeed_load",
+    "hispeed_freq",
+    "pl",
+];
+
 /// Applies a probed WALT tunable strictly on policies confirmed to run governor `walt`,
 /// journaled via the 7-step two-phase protocol.
 pub fn apply_walt_tunable_with_ops<FRead, FWrite>(
@@ -46,6 +56,12 @@ where
     FRead: FnMut() -> Result<String, String>,
     FWrite: FnMut(&str) -> Result<(), String>,
 {
+    if !ALLOWED_WALT_KEYS.contains(&tunable_name) {
+        return Err(format!(
+            "Refusing non-allowlisted WALT tunable '{}'",
+            tunable_name
+        ));
+    }
     if policy.governor != "walt" {
         return Err(format!(
             "Policy {} governor is '{}' (not walt)",
@@ -62,14 +78,20 @@ where
         "/sys/devices/system/cpu/cpufreq/{}/walt/{}",
         policy.name, tunable_name
     );
-    journal.write_controlled_with_ops(
+    let res = journal.write_controlled_with_ops(
         &key,
         JournalKind::EphemeralSysfs,
         target_value,
         None,
         read_fn,
         write_fn,
-    )
+    );
+    if let Err(ref e) = res {
+        if e.contains("No such file") || e.contains("ENOENT") {
+            journal.mark_external_override(&key);
+        }
+    }
+    res
 }
 
 /// Applies UFS `read_ahead_kb` via the 7-step two-phase journal protocol. Never modifies `iostats`.

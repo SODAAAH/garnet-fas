@@ -1907,18 +1907,18 @@ fn test_v200_adpf_pid_asymmetry_anti_windup_jank_surge_and_hold() {
 
     // Deadband silence (±0.35ms around 8.333ms budget)
     let (snapped_db, raw_db, tier_db) = pid.step(
-        8.60, 8.333, 0.0, 8.6, 0.045, 0.70, 640, 640, 10, 5, false, &opp,
+        1_000, 8.60, 8.333, 0.0, 8.6, 0.045, 0.70, 640, 640, 10, 5, false, &opp,
     );
     assert_eq!((snapped_db, raw_db, tier_db), (0, 0, 0));
 
     // Fast attack on late frames vs gentle bleed on early frames
     let (up_snapped, _, _) = pid.step(
-        11.5, 8.333, 0.12, 11.5, 0.045, 0.70, 640, 640, 0, 5, false, &opp,
+        1_500, 11.5, 8.333, 0.12, 11.5, 0.045, 0.70, 640, 640, 0, 5, false, &opp,
     );
     assert!(up_snapped > 0);
     let integral_after_attack = pid.integral;
     let (_, _, _) = pid.step(
-        7.0, 8.333, 0.0, 7.0, 0.045, 0.70, 640, 640, 1, 5, false, &opp,
+        2_000, 7.0, 8.333, 0.0, 7.0, 0.045, 0.70, 640, 640, 1, 5, false, &opp,
     );
     let attack_delta = integral_after_attack;
     let bleed_delta = (integral_after_attack - pid.integral).abs();
@@ -1927,23 +1927,23 @@ fn test_v200_adpf_pid_asymmetry_anti_windup_jank_surge_and_hold() {
     // Conditional anti-windup: GPU-bound freezes positive integral accumulation
     let frozen_i = pid.integral;
     pid.step(
-        12.0, 8.333, 0.2, 12.0, 0.045, 0.70, 640, 640, 0, 5, true, &opp,
+        2_500, 12.0, 8.333, 0.2, 12.0, 0.045, 0.70, 640, 640, 0, 5, true, &opp,
     );
     assert!((pid.integral - frozen_i).abs() < 1e-3);
 
     // Decoupled Teamfight Jank Surge: activates on 2 severe drops and decays smoothly outside integral
     let mut pid2 = AdpfPidController::default();
     pid2.step(
-        12.5, 8.333, 0.30, 12.5, 0.045, 0.70, 640, 640, 0, 5, false, &opp,
+        1_000, 12.5, 8.333, 0.30, 12.5, 0.045, 0.70, 640, 640, 0, 5, false, &opp,
     );
     assert_eq!(pid2.jank_surge, 0.0);
     pid2.step(
-        12.5, 8.333, 0.30, 12.5, 0.045, 0.70, 640, 640, 0, 5, false, &opp,
+        1_500, 12.5, 8.333, 0.30, 12.5, 0.045, 0.70, 640, 640, 0, 5, false, &opp,
     );
     let surge_peak = pid2.jank_surge;
     assert!(surge_peak > 100.0 && surge_peak <= 240.0);
     pid2.step(
-        8.33, 8.333, 0.0, 8.33, 0.045, 0.70, 640, 640, 1, 5, false, &opp,
+        2_000, 8.33, 8.333, 0.0, 8.33, 0.045, 0.70, 640, 640, 1, 5, false, &opp,
     );
     assert!(pid2.jank_surge < surge_peak);
 
@@ -4341,4 +4341,1026 @@ fn test_v312_producer_isolation_120hz_vs_20hz_ui() {
     // Verify reset clears locked producer cleanly on game exit.
     tracker.reset();
     assert_eq!(tracker.locked_producer(), None);
+}
+
+#[test]
+fn test_v313_adpf_pid_cadence_invariance_and_no_target_kick() {
+    use garnet_fas::controller::state_machine::AdpfPidController;
+    use garnet_fas::cpu::core_ctl::SiliconOppCalibration;
+
+    let opp = SiliconOppCalibration::default();
+    let frame_ms = 10.0;
+    let target_fps = 120u32;
+    let budget_ms = (1000.0 / target_fps.max(1) as f64).max(1.0);
+    let sens = 0.70;
+
+    // 1. Constant above-deadband error over 3.0 s simulated wall time: 300 ms vs 750 ms steps
+    let mut pid_fast = AdpfPidController::default();
+    let mut pid_slow = AdpfPidController::default();
+    for t in (0..=3_000).step_by(300) {
+        pid_fast.step(
+            t, frame_ms, budget_ms, 0.0, frame_ms, 0.045, sens, 640, 640, 0, 5, false, &opp,
+        );
+    }
+    for t in (0..=3_000).step_by(750) {
+        pid_slow.step(
+            t, frame_ms, budget_ms, 0.0, frame_ms, 0.045, sens, 640, 640, 0, 5, false, &opp,
+        );
+    }
+    assert!(
+        (pid_fast.integral - pid_slow.integral).abs() < 0.5,
+        "integral should match across cadences: 300ms={} vs 750ms={}",
+        pid_fast.integral,
+        pid_slow.integral
+    );
+
+    // 2. Long pause (> 5_000 ms) must not cause a 2.5x integral jump
+    let before_pause = pid_fast.integral;
+    let mut pid_nom = AdpfPidController::default();
+    pid_nom.step(
+        0, frame_ms, budget_ms, 0.0, frame_ms, 0.045, sens, 640, 640, 0, 5, false, &opp,
+    );
+    let nominal_delta_i = pid_nom.integral;
+    pid_fast.step(
+        10_000, frame_ms, budget_ms, 0.0, frame_ms, 0.045, sens, 640, 640, 0, 5, false, &opp,
+    );
+    let resume_delta_i = pid_fast.integral - before_pause;
+    assert!(
+        (resume_delta_i - nominal_delta_i).abs() < 1e-3,
+        "resume after >5s pause should use r_k=1.0: got {} vs nominal {}",
+        resume_delta_i,
+        nominal_delta_i
+    );
+
+    // 3. Stepping FasController while in Idle never invokes AdpfPidController::step
+    let cfg = FasConfig::default();
+    let tuning = cfg.profiles.for_profile(FasProfile::Gaming);
+    let mut ctrl = FasController::default();
+    let idle_d = ctrl.step(
+        1_000,
+        OperatingMode::Adaptive,
+        false,
+        false,
+        tuning,
+        &cfg.thermal,
+        &cfg.hardware,
+        &FrameMetrics::default(),
+        &CpuTelemetry::default(),
+        &GpuTelemetry::default(),
+        &ThermalTelemetry::default(),
+        &AzState::default(),
+    );
+    assert_eq!(idle_d.state, ControllerState::Idle);
+    assert_eq!(ctrl.pid_state().integral, 0.0);
+    assert_eq!(ctrl.pid_state().last_tick_ms, None);
+    assert_eq!(ctrl.pid_state().filtered_deriv, 0.0);
+
+    // 4. Target switch with constant frame_ms produces zero derivative kick (d_term == 0.0)
+    pid_fast.reset();
+    assert_eq!(pid_fast.last_tick_ms, None);
+    assert_eq!(pid_fast.last_frame_ms, None);
+    assert_eq!(pid_fast.filtered_deriv, 0.0);
+    for i in 0..3u64 {
+        pid_fast.step(
+            i * 500,
+            10.0,
+            budget_ms,
+            0.0,
+            10.0,
+            0.045,
+            sens,
+            640,
+            640,
+            0,
+            5,
+            false,
+            &opp,
+        );
+    }
+    assert_eq!(pid_fast.filtered_deriv, 0.0);
+    let budget_60_ms = (1000.0 / 60.0_f64).max(1.0);
+    let (_, raw_after_switch, _) = pid_fast.step(
+        1_500,
+        10.0,
+        budget_60_ms,
+        0.0,
+        10.0,
+        0.045,
+        sens,
+        640,
+        640,
+        0,
+        5,
+        false,
+        &opp,
+    );
+    assert_eq!(pid_fast.filtered_deriv, 0.0);
+    let d_raw_60 = 10.0 - budget_60_ms;
+    let d_eff_60 = d_raw_60.signum() * (d_raw_60.abs() - 0.35);
+    let e_k_60 = d_eff_60 / budget_60_ms;
+    let kp_60 = (340.0 * sens) / 3.5; // negative error uses bleed gain
+    let expected_raw_no_d = (pid_fast.integral as f64 + kp_60 * e_k_60)
+        .clamp(0.0, 640.0)
+        .round() as u32;
+    assert_eq!(raw_after_switch, expected_raw_no_d);
+}
+
+#[test]
+fn test_v313_thermal_ema_cadence_invariance() {
+    let setup = |label: &str| {
+        let dir = std::env::temp_dir().join(format!(
+            "garnet_v313_therm_ema_{}_{}",
+            label,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let z = dir.join("thermal_zone0");
+        std::fs::create_dir_all(&z).unwrap();
+        std::fs::write(z.join("type"), "cpu0\n").unwrap();
+        std::fs::write(z.join("temp"), "50000\n").unwrap();
+        dir
+    };
+
+    let cfg = FasConfig::default();
+    let dir_fast = setup("300ms");
+    let dir_slow = setup("1000ms");
+    let mon_fast = ThermalMonitor::from_base_dir(&dir_fast);
+    let mon_slow = ThermalMonitor::from_base_dir(&dir_slow);
+
+    // Constant +1.0 °C/s ramp from 50.0 °C over 3.0 s
+    let mut slope_fast = 0.0_f32;
+    for t_ms in (0..=3_000u64).step_by(300) {
+        let temp_mc = 50_000 + t_ms; // +1 °C per 1000 ms
+        std::fs::write(
+            dir_fast.join("thermal_zone0/temp"),
+            format!("{}\n", temp_mc),
+        )
+        .unwrap();
+        let tel = mon_fast.read_with_battery_temp_path_and_config_at_ms(
+            0,
+            None,
+            &cfg.thermal,
+            1_000 + t_ms,
+        );
+        slope_fast = tel.max_heating_rate_c_per_s;
+    }
+
+    let mut slope_slow = 0.0_f32;
+    for t_ms in (0..=3_000u64).step_by(1_000) {
+        let temp_mc = 50_000 + t_ms;
+        std::fs::write(
+            dir_slow.join("thermal_zone0/temp"),
+            format!("{}\n", temp_mc),
+        )
+        .unwrap();
+        let tel = mon_slow.read_with_battery_temp_path_and_config_at_ms(
+            0,
+            None,
+            &cfg.thermal,
+            1_000 + t_ms,
+        );
+        slope_slow = tel.max_heating_rate_c_per_s;
+    }
+
+    let _ = std::fs::remove_dir_all(&dir_fast);
+    let _ = std::fs::remove_dir_all(&dir_slow);
+
+    let expected = (1.0 - (-3.0_f64 / 1.2).exp()) as f32;
+    assert!(
+        (slope_fast - slope_slow).abs() < 0.02,
+        "EMA slope should match across cadences: 300ms={} vs 1000ms={}",
+        slope_fast,
+        slope_slow
+    );
+    assert!(
+        (slope_fast - expected).abs() < 0.02,
+        "EMA slope should track 1 - exp(-3/1.2)={}: got {}",
+        expected,
+        slope_fast
+    );
+}
+
+#[derive(Default)]
+struct MockMacroOps {
+    sysfs: std::collections::HashMap<String, String>,
+    settings: std::collections::HashMap<String, String>,
+    props: std::collections::HashMap<String, String>,
+    missing_sysfs: std::collections::HashSet<String>,
+    nice_ioprio: std::collections::HashMap<i32, (i32, i32)>,
+    valid_threads: std::collections::HashSet<(u32, i32, u64, u64)>,
+    gm_modes_out: String,
+    gm_configs_out: String,
+    gm_cmds: Vec<Vec<String>>,
+    gm_restored: Vec<(
+        String,
+        garnet_fas::macro_orch::per_app::GameModeConfigSnapshot,
+    )>,
+    write_count: usize,
+}
+
+impl garnet_fas::macro_orch::MacroOps for MockMacroOps {
+    fn read_sysfs(&mut self, path: &str) -> Result<String, String> {
+        if self.missing_sysfs.contains(path) {
+            return Err(format!("read {}: No such file or directory (ENOENT)", path));
+        }
+        self.sysfs
+            .get(path)
+            .cloned()
+            .ok_or_else(|| format!("read {}: No such file or directory (ENOENT)", path))
+    }
+
+    fn write_sysfs(&mut self, path: &str, value: &str) -> Result<(), String> {
+        if self.missing_sysfs.contains(path) {
+            return Err(format!(
+                "write {}: No such file or directory (ENOENT)",
+                path
+            ));
+        }
+        self.write_count += 1;
+        self.sysfs.insert(path.to_string(), value.to_string());
+        Ok(())
+    }
+
+    fn read_setting(&mut self, ns_key: &str) -> Result<String, String> {
+        Ok(self
+            .settings
+            .get(ns_key)
+            .cloned()
+            .unwrap_or_else(|| "null".to_string()))
+    }
+
+    fn write_setting(&mut self, ns_key: &str, value: &str) -> Result<(), String> {
+        self.write_count += 1;
+        if value == "null" || value == "__UNSET__" {
+            self.settings.remove(ns_key);
+        } else {
+            self.settings.insert(ns_key.to_string(), value.to_string());
+        }
+        Ok(())
+    }
+
+    fn read_prop(&mut self, key: &str) -> Result<Option<String>, String> {
+        Ok(self.props.get(key).cloned())
+    }
+
+    fn write_prop(&mut self, key: &str, value: Option<&str>) -> Result<(), String> {
+        self.write_count += 1;
+        match value {
+            Some(v) => {
+                self.props.insert(key.to_string(), v.to_string());
+            }
+            None => {
+                self.props.remove(key);
+            }
+        }
+        Ok(())
+    }
+
+    fn gm_list(&mut self, _pkg: &str) -> Result<(String, String), String> {
+        Ok((self.gm_modes_out.clone(), self.gm_configs_out.clone()))
+    }
+
+    fn gm_exec(&mut self, args: &[String]) -> Result<(), String> {
+        self.write_count += 1;
+        self.gm_cmds.push(args.to_vec());
+        Ok(())
+    }
+
+    fn gm_restore(
+        &mut self,
+        pkg: &str,
+        snap: &garnet_fas::macro_orch::per_app::GameModeConfigSnapshot,
+    ) -> Result<(), String> {
+        self.gm_restored.push((pkg.to_string(), snap.clone()));
+        Ok(())
+    }
+
+    fn get_nice_ioprio(&mut self, tid: i32) -> Result<(i32, i32), String> {
+        self.nice_ioprio
+            .get(&tid)
+            .copied()
+            .ok_or_else(|| format!("missing tid {}", tid))
+    }
+
+    fn set_nice_ioprio(&mut self, tid: i32, nice: i32, ioprio: i32) -> Result<(), String> {
+        self.write_count += 1;
+        self.nice_ioprio.insert(tid, (nice, ioprio));
+        Ok(())
+    }
+
+    fn verify_thread_ticks(
+        &mut self,
+        pid: u32,
+        tid: i32,
+        proc_start_ticks: u64,
+        tid_start_ticks: u64,
+    ) -> bool {
+        self.valid_threads
+            .contains(&(pid, tid, proc_start_ticks, tid_start_ticks))
+    }
+}
+
+fn make_temp_journal(tag: &str) -> (std::path::PathBuf, garnet_fas::journal::JournalManager) {
+    let dir = std::env::temp_dir().join(format!("garnet_v320_{}_{}", tag, std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let jpath = dir.join("recovery_journal.json");
+    let jm = garnet_fas::journal::JournalManager::open_or_safe_mode(&jpath);
+    (dir, jm)
+}
+
+#[test]
+fn test_v320_macro_orchestrator_gates_thermal_and_teardown() {
+    use garnet_fas::config::GameProfileEntry;
+    use garnet_fas::macro_orch::{MacroOrchestrator, MacroReconcileContext};
+    use garnet_fas::types::{
+        ActivationTier, CpuPolicyInfo, GlDriverMode, MacroCapabilities, OwnershipMode,
+        SystemProfileMode,
+    };
+
+    let (dir, mut jm) = make_temp_journal("orch_gates");
+    let mut orch = MacroOrchestrator::new();
+    let mut ops = MockMacroOps::default();
+    let walt_key = "/sys/devices/system/cpu/cpufreq/policy4/walt/up_rate_limit_us".to_string();
+    let ufs_key = "/sys/block/sda/queue/read_ahead_kb".to_string();
+    ops.sysfs.insert(walt_key.clone(), "2000".to_string());
+    ops.sysfs.insert(ufs_key.clone(), "128".to_string());
+    ops.settings
+        .insert("global:zen_mode".to_string(), "0".to_string());
+
+    let mut caps = MacroCapabilities {
+        walt_available: true,
+        walt_tunables: vec!["up_rate_limit_us".to_string()],
+        cpu_policies: vec![CpuPolicyInfo {
+            name: "policy4".to_string(),
+            related_cpus: vec![4, 5, 6, 7],
+            governor: "walt".to_string(),
+            available_frequencies_khz: vec![],
+            walt_tunables: vec!["up_rate_limit_us".to_string()],
+        }],
+        ufs_read_ahead_paths: vec![ufs_key.clone()],
+        ..Default::default()
+    };
+    let mut cfg = FasConfig::default().macro_orch;
+    cfg.enable_walt_tuning = true;
+    cfg.enable_ufs_tuning = true;
+    cfg.ufs_read_ahead_kb = 512;
+
+    let game = GameProfileEntry {
+        package: "com.example.game".to_string(),
+        display_name: "Game".to_string(),
+        enabled: true,
+        target_fps: 120,
+        profile: FasProfile::Gaming,
+        monitoring_only: false,
+        renderer_hint: String::new(),
+        critical_threads: vec![],
+        last_benchmark_avg_fps: 0.0,
+        last_benchmark_1pct_low: 0.0,
+        gl_driver: GlDriverMode::Default,
+        lite_mode: false,
+        dnd_during_game: true,
+        display_refresh_override_hz: None,
+        gamemanager_downscale: None,
+    };
+
+    // Strict gate: Coexistence, UnknownOwnership, MonitorOnly, disable_all_tweaks => ZERO writes
+    for (own, tier, kill) in [
+        (
+            OwnershipMode::Coexistence,
+            ActivationTier::Autonomous,
+            false,
+        ),
+        (
+            OwnershipMode::UnknownOwnership,
+            ActivationTier::Autonomous,
+            false,
+        ),
+        (
+            OwnershipMode::Standalone,
+            ActivationTier::MonitorOnly,
+            false,
+        ),
+        (OwnershipMode::Standalone, ActivationTier::Autonomous, true),
+    ] {
+        let mut ctx = MacroReconcileContext {
+            ownership: own,
+            disable_all_tweaks: kill,
+            tier,
+            error_safe_mode: false,
+            active_system_profile: SystemProfileMode::Gaming,
+            thermal_limited: false,
+            active_game: Some((&game, 1000)),
+            tier1_tids: vec![],
+            macro_cfg: &cfg,
+            macro_caps: &mut caps,
+        };
+        let errs = orch.reconcile(&mut jm, &mut ops, &mut ctx);
+        assert!(errs.is_empty());
+        assert_eq!(ops.write_count, 0);
+    }
+
+    // Standalone + Autonomous + Gaming => applies WALT, UFS, DND
+    let mut ctx = MacroReconcileContext {
+        ownership: OwnershipMode::Standalone,
+        disable_all_tweaks: false,
+        tier: ActivationTier::Autonomous,
+        error_safe_mode: false,
+        active_system_profile: SystemProfileMode::Gaming,
+        thermal_limited: false,
+        active_game: Some((&game, 1000)),
+        tier1_tids: vec![],
+        macro_cfg: &cfg,
+        macro_caps: &mut caps,
+    };
+    let errs = orch.reconcile(&mut jm, &mut ops, &mut ctx);
+    assert!(errs.is_empty(), "errors: {:?}", errs);
+    assert_eq!(ops.sysfs.get(&walt_key).map(String::as_str), Some("500"));
+    assert_eq!(ops.sysfs.get(&ufs_key).map(String::as_str), Some("512"));
+    assert_eq!(
+        ops.settings.get("global:zen_mode").map(String::as_str),
+        Some("1")
+    );
+    assert!(jm.summary().owned_count >= 3);
+
+    // ThermalLimited releases WALT tunables cleanly
+    let mut ctx_t = MacroReconcileContext {
+        ownership: OwnershipMode::Standalone,
+        disable_all_tweaks: false,
+        tier: ActivationTier::Autonomous,
+        error_safe_mode: false,
+        active_system_profile: SystemProfileMode::Gaming,
+        thermal_limited: true,
+        active_game: Some((&game, 1000)),
+        tier1_tids: vec![],
+        macro_cfg: &cfg,
+        macro_caps: &mut caps,
+    };
+    let errs_t = orch.reconcile(&mut jm, &mut ops, &mut ctx_t);
+    assert!(errs_t.is_empty(), "thermal errs: {:?}", errs_t);
+    assert_eq!(ops.sysfs.get(&walt_key).map(String::as_str), Some("2000"));
+
+    // disable_all_tweaks triggers full teardown restoring exact originals
+    let mut ctx_off = MacroReconcileContext {
+        ownership: OwnershipMode::Standalone,
+        disable_all_tweaks: true,
+        tier: ActivationTier::Autonomous,
+        error_safe_mode: false,
+        active_system_profile: SystemProfileMode::Gaming,
+        thermal_limited: false,
+        active_game: None,
+        tier1_tids: vec![],
+        macro_cfg: &cfg,
+        macro_caps: &mut caps,
+    };
+    let errs_off = orch.reconcile(&mut jm, &mut ops, &mut ctx_off);
+    assert!(errs_off.is_empty(), "teardown errs: {:?}", errs_off);
+    assert_eq!(ops.sysfs.get(&ufs_key).map(String::as_str), Some("128"));
+    assert_eq!(
+        ops.settings.get("global:zen_mode").map(String::as_str),
+        Some("0")
+    );
+    assert_eq!(jm.summary().owned_count, 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_v320_walt_enoent_external_override_and_ufs_iostats_reject() {
+    use garnet_fas::journal::OwnershipState;
+    use garnet_fas::macro_orch::walt_io::{
+        apply_ufs_read_ahead_with_ops, apply_walt_tunable_with_ops,
+    };
+    use garnet_fas::types::CpuPolicyInfo;
+
+    let (dir, mut jm) = make_temp_journal("walt_enoent");
+    let pol = CpuPolicyInfo {
+        name: "policy4".to_string(),
+        related_cpus: vec![4, 5, 6, 7],
+        governor: "walt".to_string(),
+        available_frequencies_khz: vec![],
+        walt_tunables: vec!["up_rate_limit_us".to_string()],
+    };
+    let key = "/sys/devices/system/cpu/cpufreq/policy4/walt/up_rate_limit_us";
+
+    // Reject non-allowlisted WALT key
+    assert!(apply_walt_tunable_with_ops(
+        &mut jm,
+        &pol,
+        "arbitrary_kernel_key",
+        "1",
+        || Ok("0".to_string()),
+        |_| Ok(()),
+    )
+    .is_err());
+
+    // Apply WALT key cleanly
+    let live = std::cell::RefCell::new("2000".to_string());
+    apply_walt_tunable_with_ops(
+        &mut jm,
+        &pol,
+        "up_rate_limit_us",
+        "500",
+        || Ok(live.borrow().clone()),
+        |v| {
+            *live.borrow_mut() = v.to_string();
+            Ok(())
+        },
+    )
+    .unwrap();
+
+    // Simulate external governor switch causing ENOENT on restore -> ExternalOverride, NOT ErrorSafeMode
+    let rep = jm.recover_all_with_ops(
+        &jm.journal.boot_id.clone(),
+        |_, _| Err("read: No such file or directory (ENOENT)".to_string()),
+        |_, _, _| Ok(()),
+        |_| true,
+    );
+    assert!(rep.is_ok());
+    assert!(!jm.journal.error_safe_mode);
+    assert_eq!(
+        jm.journal.entries.get(key).unwrap().ownership_state,
+        OwnershipState::ExternalOverride
+    );
+
+    // UFS rejects iostats strictly, accepts read_ahead_kb clamped 128..=2048
+    assert!(apply_ufs_read_ahead_with_ops(
+        &mut jm,
+        "/sys/block/sda/queue/iostats",
+        0,
+        || Ok("1".to_string()),
+        |_| Ok(()),
+    )
+    .is_err());
+    let ufs_val = std::cell::RefCell::new("128".to_string());
+    apply_ufs_read_ahead_with_ops(
+        &mut jm,
+        "/sys/block/sda/queue/read_ahead_kb",
+        4096, // clamped to 2048
+        || Ok(ufs_val.borrow().clone()),
+        |v| {
+            *ufs_val.borrow_mut() = v.to_string();
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(*ufs_val.borrow(), "2048");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_v320_preload_mem_pressure_and_cancel_abort() {
+    use garnet_fas::macro_orch::preload::{
+        parse_mem_available_mib, run_advisory_preload_batches, PRELOAD_BATCH_BYTES,
+    };
+
+    assert_eq!(
+        parse_mem_available_mib("MemTotal: 8000000 kB\nMemAvailable: 2048000 kB\n"),
+        2000
+    );
+
+    // Low free memory (< 1024 MiB) aborts immediately
+    let (mib_low, reason_low) =
+        run_advisory_preload_batches(64 * 1024 * 1024, || 900, |_, _| true, || false);
+    assert_eq!(mib_low, 0);
+    assert!(reason_low.unwrap().contains("1024"));
+
+    // Mid-run >= 15% memory drop aborts cleanly
+    let mut call = 0u32;
+    let (mib_drop, reason_drop) = run_advisory_preload_batches(
+        64 * 1024 * 1024,
+        || {
+            call += 1;
+            if call <= 3 {
+                2000
+            } else {
+                1650 // 17.5% drop
+            }
+        },
+        |_, _| true,
+        || false,
+    );
+    assert!(mib_drop > 0 && mib_drop < 64);
+    assert!(reason_drop.unwrap().contains("memory pressure"));
+
+    // Game exit cancellation halts immediately
+    let batches = std::cell::Cell::new(0u32);
+    let (mib_cancel, reason_cancel) = run_advisory_preload_batches(
+        10 * PRELOAD_BATCH_BYTES,
+        || 4096,
+        |_, _| {
+            batches.set(batches.get() + 1);
+            true
+        },
+        || batches.get() >= 2,
+    );
+    assert_eq!(mib_cancel, 8);
+    assert!(reason_cancel.unwrap().contains("foreground"));
+}
+
+#[test]
+fn test_v320_tier1_priority_sched_fifo_skip_and_start_ticks_guard() {
+    use garnet_fas::macro_orch::containment::{
+        apply_tier1_priority_with_ops, restore_tier1_priority_with_ops, IOPRIO_PRIO_BE_0,
+        TIER1_TARGET_NICE,
+    };
+
+    let (dir, mut jm) = make_temp_journal("tier1_prio");
+    let cur = std::cell::Cell::new((0i32, 0x4004i32));
+
+    // SCHED_FIFO (policy=1) is strictly skipped
+    let skipped = apply_tier1_priority_with_ops(
+        &mut jm,
+        1234,
+        1235,
+        1,
+        100,
+        101,
+        |_| Ok(cur.get()),
+        |_, n, io| {
+            cur.set((n, io));
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(skipped.is_none());
+    assert_eq!(cur.get(), (0, 0x4004));
+
+    // SCHED_OTHER (policy=0) applies nice=-6 & BE/0 and snapshots exact original
+    let snap = apply_tier1_priority_with_ops(
+        &mut jm,
+        1234,
+        1236,
+        0,
+        100,
+        102,
+        |_| Ok(cur.get()),
+        |_, n, io| {
+            cur.set((n, io));
+            Ok(())
+        },
+    )
+    .unwrap()
+    .expect("should apply SCHED_OTHER");
+    assert_eq!(cur.get(), (TIER1_TARGET_NICE, IOPRIO_PRIO_BE_0));
+
+    // start_ticks mismatch skips restore without touching the reused TID
+    let mut restore_called = false;
+    let restored_bad = restore_tier1_priority_with_ops(
+        &mut jm,
+        &snap,
+        |_, _, _, _| false,
+        |_, _, _| {
+            restore_called = true;
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(!restored_bad);
+    assert!(!restore_called);
+
+    // Matching start_ticks restores exact original (nice, ioprio)
+    let restored_ok = restore_tier1_priority_with_ops(
+        &mut jm,
+        &snap,
+        |p, t, pt, tt| (p, t, pt, tt) == (1234, 1236, 100, 102),
+        |_, n, io| {
+            cur.set((n, io));
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(restored_ok);
+    assert_eq!(cur.get(), (0, 0x4004));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_v320_coupled_refresh_pair_and_angle_system_libs_probe() {
+    use garnet_fas::macro_orch::graphics_api::evaluate_angle_probe_with_libs;
+    use garnet_fas::macro_orch::per_app::apply_display_refresh_override_with_ops;
+
+    // Loose "contains(angle)" package must NOT pass; exact package or system .so libs DO pass
+    assert!(!evaluate_angle_probe_with_libs("0", "package:com.example.triangle\n", false).0);
+    assert!(evaluate_angle_probe_with_libs("0", "", true).0);
+    assert!(evaluate_angle_probe_with_libs("0", "package:com.android.angle\n", false).0);
+    // Global angle_gl_driver_all_angle=1 strictly blocks per-app ANGLE
+    assert!(!evaluate_angle_probe_with_libs("1", "package:com.android.angle\n", true).0);
+
+    // Coupled refresh override: min absent ("null"), peak present ("120") -> exact restore
+    let (dir, mut jm) = make_temp_journal("refresh_pair");
+    let store = std::cell::RefCell::new(std::collections::HashMap::from([(
+        "system:peak_refresh_rate".to_string(),
+        "120".to_string(),
+    )]));
+    apply_display_refresh_override_with_ops(
+        &mut jm,
+        90,
+        |k| {
+            Ok(store
+                .borrow()
+                .get(k)
+                .cloned()
+                .unwrap_or_else(|| "null".to_string()))
+        },
+        |k, v| {
+            if v == "null" {
+                store.borrow_mut().remove(k);
+            } else {
+                store.borrow_mut().insert(k.to_string(), v.to_string());
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        store
+            .borrow()
+            .get("system:min_refresh_rate")
+            .map(String::as_str),
+        Some("90")
+    );
+    assert_eq!(
+        store
+            .borrow()
+            .get("system:peak_refresh_rate")
+            .map(String::as_str),
+        Some("90")
+    );
+
+    let rep = jm.recover_all_with_ops(
+        &jm.journal.boot_id.clone(),
+        |_, t| {
+            Ok(store
+                .borrow()
+                .get(t)
+                .cloned()
+                .unwrap_or_else(|| "null".to_string()))
+        },
+        |_, t, v| {
+            if v == "null" {
+                store.borrow_mut().remove(t);
+            } else {
+                store.borrow_mut().insert(t.to_string(), v.to_string());
+            }
+            Ok(())
+        },
+        |_| true,
+    );
+    assert!(rep.is_ok());
+    assert!(!store.borrow().contains_key("system:min_refresh_rate")); // Absent restored via delete
+    assert_eq!(
+        store
+            .borrow()
+            .get("system:peak_refresh_rate")
+            .map(String::as_str),
+        Some("120")
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_v320_gamemanager_roundtrip_and_sanitization() {
+    use garnet_fas::macro_orch::per_app::{
+        apply_gamemanager_downscale_with_ops, restore_gamemanager_snapshot_with_ops,
+        sanitize_package_name,
+    };
+
+    assert!(sanitize_package_name("com.miHoYo.GenshinImpact").is_ok());
+    assert!(sanitize_package_name("-rf").is_err());
+    assert!(sanitize_package_name("com.bad;rm").is_err());
+    assert!(sanitize_package_name("com.bad pkg").is_err());
+
+    let (dir, mut jm) = make_temp_journal("gm_roundtrip");
+    // Unparseable list-modes fails closed
+    assert!(apply_gamemanager_downscale_with_ops(
+        &mut jm,
+        "com.example.game",
+        0.80,
+        |_| Ok(("garbled output".to_string(), "".to_string())),
+        |_| Ok(()),
+    )
+    .is_err());
+
+    let mut exec_log: Vec<Vec<String>> = Vec::new();
+    let snap = apply_gamemanager_downscale_with_ops(
+        &mut jm,
+        "com.example.game",
+        0.80,
+        |_| {
+            Ok((
+                "Current mode: standard\nSupported modes: standard, custom\n".to_string(),
+                "mode=custom, scaling=0.90, fps=60\n".to_string(),
+            ))
+        },
+        |args| {
+            exec_log.push(args.to_vec());
+            Ok(())
+        },
+    )
+    .unwrap();
+    // Preserves pre-existing --fps 60
+    assert_eq!(
+        exec_log[0],
+        vec![
+            "game",
+            "set",
+            "--downscale",
+            "0.80",
+            "--fps",
+            "60",
+            "com.example.game"
+        ]
+    );
+
+    let mut restore_log: Vec<Vec<String>> = Vec::new();
+    restore_gamemanager_snapshot_with_ops("com.example.game", &snap, |args| {
+        restore_log.push(args.to_vec());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        restore_log[0],
+        vec![
+            "game",
+            "set",
+            "--downscale",
+            "0.90",
+            "--fps",
+            "60",
+            "com.example.game"
+        ]
+    );
+
+    // Real Android 16 LunarisAOSP format captured on garnet (list-modes + list-configs)
+    let a16_modes =
+        "com.mobile.legends current mode: custom, available game modes: [standard,custom]\n";
+    let a16_cfgs = "com.mobile.legends interventions: \n[Name:com.mobile.legends Modes: {4=[Game Mode:4,Scaling:0.9,Use Angle:false,Fps:120,Loading Boost Duration:-1]}]\n";
+    let a16_snap = garnet_fas::macro_orch::per_app::parse_gamemanager_snapshot(a16_modes, a16_cfgs)
+        .expect("should parse Android 16 cmd game output");
+    assert_eq!(a16_snap.active_mode, "custom");
+    assert_eq!(a16_snap.mode_configs.len(), 1);
+    assert_eq!(a16_snap.mode_configs[0].mode, "4");
+    assert_eq!(a16_snap.mode_configs[0].downscale.as_deref(), Some("0.9"));
+    assert_eq!(a16_snap.mode_configs[0].fps.as_deref(), Some("120"));
+
+    // Standard mode with no interventions
+    let a16_empty =
+        "com.mobile.legends current mode: standard, available game modes: [standard,custom]\n";
+    let a16_none =
+        "com.mobile.legends interventions: \n No intervention found for package com.mobile.legends\n";
+    let a16_empty_snap =
+        garnet_fas::macro_orch::per_app::parse_gamemanager_snapshot(a16_empty, a16_none)
+            .expect("should parse Android 16 standard/empty output");
+    assert_eq!(a16_empty_snap.active_mode, "standard");
+    assert!(a16_empty_snap.mode_configs.is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_v320_hwui_resetprop_delete_vs_fail_closed() {
+    use garnet_fas::macro_orch::graphics_api::{
+        apply_global_hwui_override_checked_with_ops, evaluate_hwui_probe,
+    };
+    use garnet_fas::types::HwuiRendererMode;
+
+    // Unset property without resetprop fails closed
+    assert!(!evaluate_hwui_probe(false, None).0);
+    // Unset property WITH resetprop is supported
+    assert!(evaluate_hwui_probe(true, None).0);
+
+    let (dir, mut jm) = make_temp_journal("hwui_resetprop");
+    let prop: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None);
+
+    // Without resetprop on unset prop -> refuses write
+    assert!(apply_global_hwui_override_checked_with_ops(
+        &mut jm,
+        HwuiRendererMode::SkiaVk,
+        false,
+        || Ok(prop.borrow().clone()),
+        |v| {
+            *prop.borrow_mut() = v.map(str::to_string);
+            Ok(())
+        },
+    )
+    .is_err());
+    assert!(prop.borrow().is_none());
+
+    // With resetprop -> sets skiavk and restores exact None (__UNSET__ -> delete)
+    apply_global_hwui_override_checked_with_ops(
+        &mut jm,
+        HwuiRendererMode::SkiaVk,
+        true,
+        || Ok(prop.borrow().clone()),
+        |v| {
+            *prop.borrow_mut() = v.map(str::to_string);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(prop.borrow().as_deref(), Some("skiavk"));
+
+    let rep = jm.recover_all_with_ops(
+        &jm.journal.boot_id.clone(),
+        |_, _| {
+            Ok(prop
+                .borrow()
+                .clone()
+                .unwrap_or_else(|| "__UNSET__".to_string()))
+        },
+        |_, _, v| {
+            *prop.borrow_mut() = if v == "__UNSET__" {
+                None
+            } else {
+                Some(v.to_string())
+            };
+            Ok(())
+        },
+        |_| true,
+    );
+    assert!(rep.is_ok());
+    assert!(prop.borrow().is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_v320_battery_saver_monitor_and_live_journal_summary() {
+    use garnet_fas::controller::profile_fsm::AutoProfileFsm;
+    use garnet_fas::game_detection::detector::BatterySaverMonitor;
+    use garnet_fas::types::{ActivationTier, ScreenState, SystemProfileMode};
+
+    let mut mon = BatterySaverMonitor::default();
+    let mut calls = 0u32;
+    let first = mon.query_with_fn(1_000, || {
+        calls += 1;
+        Some("1\n".to_string())
+    });
+    assert!(first);
+    assert_eq!(calls, 1);
+
+    // Cached within 10 s window
+    let second = mon.query_with_fn(5_000, || {
+        calls += 1;
+        Some("0\n".to_string())
+    });
+    assert!(second);
+    assert_eq!(calls, 1);
+
+    // Refreshes after 10 s, fails closed to false on error
+    let third = mon.query_with_fn(12_000, || {
+        calls += 1;
+        None
+    });
+    assert!(!third);
+    assert_eq!(calls, 2);
+
+    // AutoProfileFsm honors real battery_saver=true in Autonomous + Auto
+    let mut fsm = AutoProfileFsm::default();
+    let res = fsm.evaluate(
+        10_000,
+        ActivationTier::Autonomous,
+        SystemProfileMode::Auto,
+        false,
+        true,
+        ScreenState::On,
+        Some(80),
+        false,
+        true,
+    );
+    assert_eq!(res.active_profile, SystemProfileMode::Eco);
+
+    // Live journal_summary reflects owned -> restored mutations
+    let (dir, mut jm) = make_temp_journal("journal_summary_live");
+    let v = std::cell::RefCell::new("100".to_string());
+    jm.write_controlled_with_ops(
+        "/sys/test/node",
+        garnet_fas::journal::JournalKind::EphemeralSysfs,
+        "200",
+        None,
+        || Ok(v.borrow().clone()),
+        |nv| {
+            *v.borrow_mut() = nv.to_string();
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(jm.summary().owned_count, 1);
+    assert_eq!(jm.summary().restored_count, 0);
+    let _ = jm.recover_all_with_ops(
+        &jm.journal.boot_id.clone(),
+        |_, _| Ok(v.borrow().clone()),
+        |_, _, nv| {
+            *v.borrow_mut() = nv.to_string();
+            Ok(())
+        },
+        |_| true,
+    );
+    assert_eq!(jm.summary().owned_count, 0);
+    assert_eq!(jm.summary().restored_count, 1);
+    let _ = std::fs::remove_dir_all(&dir);
 }

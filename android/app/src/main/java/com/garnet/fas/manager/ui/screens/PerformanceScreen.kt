@@ -198,19 +198,41 @@ fun PerformanceScreen(
                     )
                 }
 
+                val macroUnlocked = connected && !state.isBusy && standaloneActive
+                val waltOk = macroCaps?.walt_available == true
+                val ufsOk = macroCaps?.ufs_read_ahead_paths?.isNotEmpty() == true
+                val bgOk = macroCaps?.bg_contention_file != null
+                val hwuiOk = macroCaps?.hwui_override_supported == true
+                val advisedMib = macroCaps?.advised_preload_mib ?: 0L
+                val activeMacros = macroCaps?.active_macros ?: emptyList()
+
+                if (activeMacros.isNotEmpty()) {
+                    Text(
+                        text = "Active: ${activeMacros.joinToString(" · ")}",
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = c.statusStable
+                    )
+                }
+
                 Row(
                     modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 44.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                        Text("CPU Scheduler Tuning (WALT) · Pending v3.2 Runtime Wiring", fontSize = 12.sp, color = c.textSecondary)
-                        Text("Config schema ready; live runtime actuation is deferred to v3.2.0.", fontSize = 10.sp, color = c.textMuted)
+                        Text("CPU Scheduler Tuning (WALT)", fontSize = 12.sp, color = if (waltOk) c.textPrimary else c.textSecondary)
+                        Text(
+                            if (waltOk) "Applies probed allowlisted WALT presets per profile; restored on exit/thermal limit."
+                            else "Unavailable: no writable walt/* tunables found on active CPU governor.",
+                            fontSize = 10.sp,
+                            color = c.textMuted
+                        )
                     }
                     Switch(
                         checked = macroCfg.enable_walt_tuning,
-                        enabled = false,
-                        onCheckedChange = {}
+                        enabled = macroUnlocked && waltOk,
+                        onCheckedChange = { onSaveMacroConfig(macroCfg.copy(enable_walt_tuning = it)) }
                     )
                 }
 
@@ -220,13 +242,18 @@ fun PerformanceScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                        Text("Faster Storage Reading (UFS) · Pending v3.2 Runtime Wiring", fontSize = 12.sp, color = c.textSecondary)
-                        Text("Config schema ready; live runtime actuation is deferred to v3.2.0.", fontSize = 10.sp, color = c.textMuted)
+                        Text("Faster Storage Reading (UFS)", fontSize = 12.sp, color = if (ufsOk) c.textPrimary else c.textSecondary)
+                        Text(
+                            if (ufsOk) "Tunes read_ahead_kb during Gaming on ${macroCaps?.ufs_read_ahead_paths?.size ?: 0} UFS node(s); iostats untouched."
+                            else "Unavailable: no writable /sys/block/sd*/queue/read_ahead_kb nodes detected.",
+                            fontSize = 10.sp,
+                            color = c.textMuted
+                        )
                     }
                     Switch(
                         checked = macroCfg.enable_ufs_tuning,
-                        enabled = false,
-                        onCheckedChange = {}
+                        enabled = macroUnlocked && ufsOk,
+                        onCheckedChange = { onSaveMacroConfig(macroCfg.copy(enable_ufs_tuning = it)) }
                     )
                 }
 
@@ -236,13 +263,18 @@ fun PerformanceScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                        Text("Limit Background Apps · Pending v3.2 Runtime Wiring", fontSize = 12.sp, color = c.textSecondary)
-                        Text("Config schema ready; live runtime actuation is deferred to v3.2.0.", fontSize = 10.sp, color = c.textMuted)
+                        Text("Limit Background Apps", fontSize = 12.sp, color = if (bgOk) c.textPrimary else c.textSecondary)
+                        Text(
+                            if (bgOk) "Proportional 50% reduction on background cgroup during Gaming; exact restore on exit."
+                            else "Unavailable: background cgroup CPU weight/shares node not discovered.",
+                            fontSize = 10.sp,
+                            color = c.textMuted
+                        )
                     }
                     Switch(
                         checked = macroCfg.enable_bg_contention_mgmt,
-                        enabled = false,
-                        onCheckedChange = {}
+                        enabled = macroUnlocked && bgOk,
+                        onCheckedChange = { onSaveMacroConfig(macroCfg.copy(enable_bg_contention_mgmt = it)) }
                     )
                 }
 
@@ -252,13 +284,17 @@ fun PerformanceScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                        Text("Preload Game Files · Pending v3.2 Runtime Wiring", fontSize = 12.sp, color = c.textSecondary)
-                        Text("Config schema ready; live runtime actuation is deferred to v3.2.0.", fontSize = 10.sp, color = c.textMuted)
+                        Text("Preload Game Files (Advisory)", fontSize = 12.sp, color = c.textPrimary)
+                        Text(
+                            "posix_fadvise WILLNEED up to min(256 MiB, 15% free RAM) · advised: ${advisedMib} MiB (not guaranteed resident).",
+                            fontSize = 10.sp,
+                            color = c.textMuted
+                        )
                     }
                     Switch(
                         checked = macroCfg.enable_game_preload,
-                        enabled = false,
-                        onCheckedChange = {}
+                        enabled = macroUnlocked,
+                        onCheckedChange = { onSaveMacroConfig(macroCfg.copy(enable_game_preload = it)) }
                     )
                 }
 
@@ -268,18 +304,29 @@ fun PerformanceScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                        Text("Game Thread Priority · Pending v3.2 Runtime Wiring", fontSize = 12.sp, color = c.textSecondary)
-                        Text("Config schema ready; live runtime actuation is deferred to v3.2.0.", fontSize = 10.sp, color = c.textMuted)
+                        Text("Game Thread Priority (Tier 1)", fontSize = 12.sp, color = c.textPrimary)
+                        Text("Sets nice -6 & BE/0 ioprio strictly on SCHED_OTHER Tier 1 threads with start_ticks restore.", fontSize = 10.sp, color = c.textMuted)
                     }
                     Switch(
                         checked = macroCfg.enable_thread_priority,
-                        enabled = false,
-                        onCheckedChange = {}
+                        enabled = macroUnlocked,
+                        onCheckedChange = { onSaveMacroConfig(macroCfg.copy(enable_thread_priority = it)) }
                     )
                 }
 
-                Text("Graphics Renderer (All New Apps) · Pending v3.2 Runtime Wiring", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = c.textSecondary)
-                Text("Disabled until live HWUI override and safe __UNSET__ restoration ship in v3.2.0.", fontSize = 10.sp, color = c.textMuted)
+                Text(
+                    "Graphics Renderer (All New Apps)",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = if (hwuiOk) c.textPrimary else c.textSecondary
+                )
+                Text(
+                    macroCaps?.hwui_reason?.ifBlank { null }
+                        ?: if (hwuiOk) "Global launch-time debug.hwui.renderer via JournalManager."
+                        else "Unavailable: resetprop missing and debug.hwui.renderer is unset.",
+                    fontSize = 10.sp,
+                    color = c.textMuted
+                )
                 SegmentedStrip(
                     options = listOf(
                         HwuiRendererMode.DEFAULT to "Default",
@@ -287,8 +334,15 @@ fun PerformanceScreen(
                         HwuiRendererMode.SKIA_VK to "Vulkan"
                     ),
                     selected = macroCfg.hwui_renderer,
-                    enabled = false,
-                    onSelect = {}
+                    enabled = macroUnlocked && hwuiOk,
+                    onSelect = { mode ->
+                        onSaveMacroConfig(
+                            macroCfg.copy(
+                                enable_hwui_renderer_override = mode != HwuiRendererMode.DEFAULT,
+                                hwui_renderer = mode
+                            )
+                        )
+                    }
                 )
 
                 Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {

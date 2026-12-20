@@ -23,6 +23,9 @@ pub struct AdpfPidController {
     pub prev_error: f32,
     pub jank_surge: f32,
     pub last_snapped_uclamp: u32,
+    pub last_tick_ms: Option<u64>,
+    pub last_frame_ms: Option<f64>,
+    pub filtered_deriv: f64,
     severe_drop_streak: u32,
 }
 
@@ -32,6 +35,9 @@ impl AdpfPidController {
         self.prev_error = 0.0;
         self.jank_surge = 0.0;
         self.last_snapped_uclamp = 0;
+        self.last_tick_ms = None;
+        self.last_frame_ms = None;
+        self.filtered_deriv = 0.0;
         self.severe_drop_streak = 0;
     }
 
@@ -45,6 +51,7 @@ impl AdpfPidController {
     #[allow(clippy::too_many_arguments)]
     pub fn step(
         &mut self,
+        now_ms: u64,
         frame_ms: f64,
         budget_ms: f64,
         fast_missed_ratio: f64,
@@ -59,67 +66,97 @@ impl AdpfPidController {
         opp: &SiliconOppCalibration,
     ) -> (u32, u32, u32) {
         let safe_budget = budget_ms.max(1.0);
-        let sens = sensitivity.clamp(0.1, 1.0) as f32;
+        // Dimensionless sensitivity scale (uclamp per fractional frame-time error), not seconds.
+        let sens = sensitivity.clamp(0.1, 1.0);
         let max_u = effective_max_uclamp.min(1024);
 
-        // 1. Deadbanded normalized error (0.35 ms silence band)
-        let diff = frame_ms - safe_budget;
-        let e_k = if diff.abs() <= 0.35 {
-            0.0_f32
-        } else {
-            (diff / safe_budget) as f32
+        // Elapsed dt_s with long-pause guard (> 5_000 ms treated as fresh tick)
+        let (is_fresh, dt_s, r_k) = match self.last_tick_ms {
+            Some(prev) if now_ms > prev && now_ms - prev <= 5_000 => {
+                let dt = ((now_ms - prev) as f64 / 1000.0).clamp(0.2, 1.25);
+                let r = (dt / 0.5).clamp(0.4, 2.5);
+                (false, dt, r)
+            }
+            _ => (true, 0.5, 1.0),
         };
+
+        // 1. Continuous soft deadband (0.35 ms) normalized by raw target frame budget
+        let d_raw = frame_ms - safe_budget;
+        let d_eff = if d_raw.abs() <= 0.35 {
+            0.0
+        } else {
+            d_raw.signum() * (d_raw.abs() - 0.35)
+        };
+        let e_k = d_eff / safe_budget;
+        self.prev_error = e_k as f32;
 
         // 2. Asymmetric gains: fast attack on late frames, gentle bleed on early frames
-        let k_po = 340.0 * sens;
-        let k_io = 140.0 * sens;
-        let k_do = 90.0 * sens;
-        let (kp, ki, kd) = if e_k > 0.0 {
-            (k_po, k_io, k_do)
+        let kp0 = 340.0 * sens;
+        let ki0 = 140.0 * sens;
+        let kd0 = 90.0 * sens;
+        let (k_p, k_i) = if e_k > 0.0 {
+            (kp0, ki0)
         } else {
-            (k_po / 3.5, k_io / 4.0, k_do / 3.0)
+            (kp0 / 3.5, ki0 / 4.0)
         };
 
-        let d_err = e_k - self.prev_error;
-        self.prev_error = e_k;
+        // 3. Filtered derivative-on-measurement (no target-switch kick, gain applied once)
+        let raw_d = if !is_fresh {
+            if let Some(prev_f) = self.last_frame_ms {
+                (frame_ms - prev_f) / (safe_budget * r_k)
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        let alpha_d = 1.0 - (-dt_s / 0.8).exp();
+        self.filtered_deriv = alpha_d * raw_d + (1.0 - alpha_d) * self.filtered_deriv;
+        let k_d = if self.filtered_deriv > 0.0 {
+            kd0
+        } else {
+            kd0 / 3.0
+        };
+        let d_term = k_d * self.filtered_deriv;
 
-        // 3. Conditional anti-windup + smooth deadband decay
+        // 4. Conditional anti-windup + dt-normalized integral and deadband decay
         if e_k == 0.0 && good_streak >= recover_windows {
-            self.integral *= 0.90;
+            self.integral = (self.integral as f64 * 0.90_f64.powf(r_k)) as f32;
             if self.integral < 24.0 {
                 self.integral = 0.0;
             }
         } else {
             let at_ceiling = max_u > 0 && self.last_snapped_uclamp >= max_u;
-            let delta_i = ki * e_k;
+            let delta_i = k_i * e_k * r_k;
             if !(delta_i > 0.0 && (at_ceiling || gpu_bound)) {
-                self.integral = (self.integral + delta_i).clamp(0.0, max_u as f32);
+                self.integral = (self.integral as f64 + delta_i).clamp(0.0, max_u as f64) as f32;
             }
         }
 
-        // 4. Decoupled heuristic teamfight jank surge (outside integral; suppressed when GPU-bound)
+        // 5. Decoupled heuristic teamfight jank surge (outside integral; suppressed when GPU-bound)
         let severe_drop =
             fast_missed_ratio >= (miss_threshold * 2.5) || fast_p99_ms >= (safe_budget * 1.35);
         if severe_drop && !gpu_bound {
             self.severe_drop_streak = self.severe_drop_streak.saturating_add(1);
             if self.severe_drop_streak >= 2 {
-                self.jank_surge = (self.jank_surge + 180.0 * sens).min(240.0);
+                self.jank_surge = (self.jank_surge as f64 + 180.0 * sens).min(240.0) as f32;
             }
         } else {
             self.severe_drop_streak = 0;
-            self.jank_surge *= 0.85;
+            self.jank_surge = (self.jank_surge as f64 * 0.85_f64.powf(r_k)) as f32;
             if self.jank_surge < 12.0 {
                 self.jank_surge = 0.0;
             }
         }
 
-        let p = kp * e_k;
-        let d = kd * d_err;
-        let raw = (self.integral + p + d + self.jank_surge)
-            .clamp(0.0, max_u as f32)
+        let p_term = k_p * e_k;
+        let raw = (self.integral as f64 + p_term + d_term + self.jank_surge as f64)
+            .clamp(0.0, max_u as f64)
             .round() as u32;
         let snapped = opp.snap_to_opp(raw, self.last_snapped_uclamp, max_u);
         self.last_snapped_uclamp = snapped;
+        self.last_tick_ms = Some(now_ms);
+        self.last_frame_ms = Some(frame_ms);
 
         let derived_tier = if snapped == 0 {
             0
@@ -536,7 +573,7 @@ impl FasController {
             }
 
             let safe_target = effective_target.max(1) as f64;
-            let budget_ms = 1000.0 / safe_target;
+            let budget_ms = (1000.0 / safe_target).max(1.0);
             let sens = tuning.sensitivity.clamp(0.1, 1.0);
             let miss_threshold = 0.08 - (sens * 0.05);
             let frame_ms = if frame.fast_sample_count > 0 && frame.fast_p95_frame_time_ms > 0.0 {
@@ -558,6 +595,7 @@ impl FasController {
             };
 
             let (snapped, raw, derived_tier) = self.pid.step(
+                now_ms,
                 frame_ms,
                 budget_ms,
                 fast_missed,

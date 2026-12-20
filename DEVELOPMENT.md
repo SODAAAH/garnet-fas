@@ -1,4 +1,4 @@
-# Development & Build Guide — Garnet FAS (`v3.1.2`)
+# Development & Build Guide — Garnet FAS (`v3.2.0`)
 
 ## Host Prerequisites (Verified on Windows 10 Pro)
 
@@ -7,7 +7,7 @@
 - JDK 17+ (verified with Eclipse Adoptium JDK 25) & Gradle 9.1.0
 - Python 3.10+ with `Pillow` (for icon resource processing and release packaging)
 
-## `v3.1.2` Release Verification Workflow
+## `v3.2.0` Release Verification Workflow
 
 ### 1. Rust Engine & Static Checks
 ```powershell
@@ -41,7 +41,7 @@ python tools\package_release.py
 ```
 
 ### 6. Additional Offline Verification Checks
-- **`apkanalyzer` APK Inspection:** Verify `package="com.garnet.fas.manager"`, `versionCode="312"`, `versionName="3.1.2"`, `FasQuickTileService` with `BIND_QUICK_SETTINGS_TILE` and `ACTION_QS_TILE`, and **no** `ACTIVE_TILE` metadata.
+- **`apkanalyzer` APK Inspection:** Verify `package="com.garnet.fas.manager"`, `versionCode="320"`, `versionName="3.2.0"`, `FasQuickTileService` with `BIND_QUICK_SETTINGS_TILE` and `ACTION_QS_TILE`, and **no** `ACTIVE_TILE` metadata.
 - **Shell Script & Line-Ending Checks:** Validate LF-only line endings, shebangs, zero `system/app` references, and supervisor invariants across all 5 module scripts.
 - **Supervisor Simulation Tests:** Test intentional exit, unexpected crash + recovery, failed recovery (`ErrorSafeMode`), stale `intentional_stop` clearing, and 5-crash/5-minute crash-loop halt.
 - **Prohibited-Write Audit:** Verify zero executable writes to `scaling_max_freq`, thermal zones, cooling devices, `SIGSTOP`, `vm.drop_caches`, `iostats`, `wm size`, `setenforce 0`, or governor `performance` locks.

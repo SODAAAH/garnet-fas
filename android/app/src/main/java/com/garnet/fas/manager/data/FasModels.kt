@@ -113,7 +113,9 @@ data class CgroupMountInfo(
 data class MacroCapabilities(
     val angle_driver_available: Boolean = false,
     val angle_reason: String = "",
-    val hwui_override_supported: Boolean = true,
+    val hwui_override_supported: Boolean = false,
+    val hwui_reason: String = "",
+    val resetprop_available: Boolean = false,
     val gamemanager_downscale_available: Boolean = false,
     val gamemanager_reason: String = "",
     val saturation_override_available: Boolean = false,
@@ -131,7 +133,8 @@ data class MacroCapabilities(
     val cgroup_info: CgroupMountInfo = CgroupMountInfo(),
     val cpu_policies: List<CpuPolicyInfo> = emptyList(),
     val kgsl: KgslCapabilities = KgslCapabilities(),
-    val advised_preload_mib: Long = 0
+    val advised_preload_mib: Long = 0,
+    val active_macros: List<String> = emptyList()
 )
 
 @Serializable

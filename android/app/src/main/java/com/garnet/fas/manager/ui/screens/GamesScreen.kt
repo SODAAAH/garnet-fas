@@ -22,10 +22,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.garnet.fas.manager.data.ActivationTier
 import com.garnet.fas.manager.data.ConnectionState
 import com.garnet.fas.manager.data.FasProfile
 import com.garnet.fas.manager.data.GameProfileEntry
 import com.garnet.fas.manager.data.GlDriverMode
+import com.garnet.fas.manager.data.OwnershipMode
 import com.garnet.fas.manager.ui.components.SectionHeader
 import com.garnet.fas.manager.ui.components.SegmentedStrip
 import com.garnet.fas.manager.ui.components.StatusBadge
@@ -40,6 +42,15 @@ fun GamesScreen(
 ) {
     val c = GarnetTheme.colors
     val connected = state.connection is ConnectionState.Connected
+    val cfg = state.config
+    val tier = state.snapshot?.activation_tier ?: cfg?.general?.activation_tier ?: ActivationTier.MONITOR_ONLY
+    val killSwitch = state.snapshot?.disable_all_tweaks ?: cfg?.general?.disable_all_tweaks ?: false
+    val ownership = state.snapshot?.ownership_mode ?: OwnershipMode.UNKNOWN_OWNERSHIP
+    val standaloneActive = ownership == OwnershipMode.STANDALONE && tier != ActivationTier.MONITOR_ONLY && !killSwitch
+    val macroCaps = state.snapshot?.macro_caps
+    val macroUnlocked = connected && !state.isBusy && standaloneActive
+    val angleOk = macroCaps?.angle_driver_available == true
+    val gmOk = macroCaps?.gamemanager_downscale_available == true
     val configuredPackages = state.games.map { it.pkg }.toSet()
     val unconfiguredInstalled = state.installedCandidates.filter { it.packageName !in configuredPackages }
 
@@ -142,7 +153,7 @@ fun GamesScreen(
                     onSelect = { onUpsertGame(game.copy(profile = it)) }
                 )
 
-                Text("Graphics Driver (ANGLE) · Pending v3.2 Runtime Wiring", fontSize = 11.sp, color = c.textSecondary)
+                Text("Graphics Driver (ANGLE)", fontSize = 11.sp, color = if (angleOk) c.textPrimary else c.textSecondary)
                 SegmentedStrip(
                     options = listOf(
                         GlDriverMode.DEFAULT to "Default",
@@ -150,10 +161,16 @@ fun GamesScreen(
                         GlDriverMode.NATIVE to "Native"
                     ),
                     selected = game.gl_driver,
-                    enabled = false,
-                    onSelect = {}
+                    enabled = macroUnlocked && angleOk,
+                    onSelect = { onUpsertGame(game.copy(gl_driver = it)) }
                 )
-                Text("Disabled until paired journal runtime wiring ships in v3.2.0.", fontSize = 10.sp, color = c.textMuted)
+                Text(
+                    macroCaps?.angle_reason?.ifBlank { null }
+                        ?: if (angleOk) "Paired journaled ANGLE driver selection (applies on next launch)."
+                        else "Unavailable: no exact ANGLE package or system ANGLE libraries found.",
+                    fontSize = 10.sp,
+                    color = c.textMuted
+                )
 
                 Row(
                     modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 44.dp),
@@ -177,36 +194,42 @@ fun GamesScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                        Text("Do Not Disturb While Playing · Pending v3.2 Runtime Wiring", fontSize = 12.sp, color = c.textSecondary)
-                        Text("Config schema ready; live runtime actuation is deferred to v3.2.0.", fontSize = 10.sp, color = c.textMuted)
+                        Text("Do Not Disturb While Playing", fontSize = 12.sp, color = if (macroUnlocked) c.textPrimary else c.textSecondary)
+                        Text("Switches zen_mode=1 only when currently Off; restores on focus loss.", fontSize = 10.sp, color = c.textMuted)
                     }
                     Switch(
                         checked = game.dnd_during_game,
-                        enabled = false,
-                        onCheckedChange = {}
+                        enabled = macroUnlocked,
+                        onCheckedChange = { onUpsertGame(game.copy(dnd_during_game = it)) }
                     )
                 }
 
                 val hzOptions = listOf<Pair<Int?, String>>(null to "Auto", 60 to "60", 90 to "90", 120 to "120")
-                Text("Screen Refresh Override · Pending v3.2 Runtime Wiring", fontSize = 11.sp, color = c.textSecondary)
+                Text("Screen Refresh Override", fontSize = 11.sp, color = if (macroUnlocked) c.textPrimary else c.textSecondary)
                 SegmentedStrip(
                     options = hzOptions,
                     selected = game.display_refresh_override_hz,
-                    enabled = false,
-                    onSelect = {}
+                    enabled = macroUnlocked,
+                    onSelect = { onUpsertGame(game.copy(display_refresh_override_hz = it)) }
                 )
 
-                Text("Render Resolution (GameManager Downscale) · Pending v3.2 Runtime Wiring", fontSize = 11.sp, color = c.textSecondary)
+                Text("Render Resolution (GameManager Downscale)", fontSize = 11.sp, color = if (gmOk) c.textPrimary else c.textSecondary)
                 val dsOptions = listOf<Pair<Float?, String>>(
                     null to "100%", 0.90f to "90%", 0.80f to "80%", 0.70f to "70%", 0.60f to "60%"
                 )
                 SegmentedStrip(
                     options = dsOptions,
                     selected = game.gamemanager_downscale,
-                    enabled = false,
-                    onSelect = {}
+                    enabled = macroUnlocked && gmOk,
+                    onSelect = { onUpsertGame(game.copy(gamemanager_downscale = it)) }
                 )
-                Text("Disabled until live GameManager actuation ships in v3.2.0.", fontSize = 10.sp, color = c.textMuted)
+                Text(
+                    macroCaps?.gamemanager_reason?.ifBlank { null }
+                        ?: if (gmOk) "Lossless round-trip GameManager downscale (0.60..=0.90, next launch)."
+                        else "Unavailable: ROM cmd game lacks verified list-modes/list-configs/--downscale.",
+                    fontSize = 10.sp,
+                    color = c.textMuted
+                )
             }
             HorizontalDivider(color = c.hairline, thickness = 1.dp)
         }

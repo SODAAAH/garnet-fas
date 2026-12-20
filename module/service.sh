@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# Garnet FAS v3.1.2 — Late Start Service Script & Same-Boot Crash Supervisor (KernelSU Next)
+# Garnet FAS v3.2.0 — Late Start Service Script & Same-Boot Crash Supervisor (KernelSU Next)
 
 MODDIR="${0%/*}"
 DATA_DIR="/data/adb/garnet-fas"

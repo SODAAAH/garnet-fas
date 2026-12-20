@@ -12,8 +12,8 @@ android {
         applicationId = "com.garnet.fas.manager"
         minSdk = 29
         targetSdk = 36
-        versionCode = 312
-        versionName = "3.1.2"
+        versionCode = 320
+        versionName = "3.2.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

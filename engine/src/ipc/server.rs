@@ -973,9 +973,11 @@ pub fn dispatch_request(
                     "saturation_multiplier must be finite in 0.5..=2.0",
                 );
             }
-            // Keep Smart Charge Guard strictly locked until device-validated
+            // Keep Smart Charge Guard and Display Saturation Override strictly locked
             let mut safe_macro = macro_orch;
             safe_macro.charge_hold_enabled = false;
+            safe_macro.enable_saturation_override = false;
+            safe_macro.saturation_multiplier = 1.0;
             guard.config.macro_orch = safe_macro;
             guard.config_dirty = true;
             if let Err(e) = save_config_atomic(&guard.config_path, &guard.config) {

@@ -85,10 +85,11 @@ auto_discover_hot_tids = true
 # OwnershipMode::Standalone + ActivationTier >= Controlled.
 enable_walt_tuning = false
 enable_ufs_tuning = false
+ufs_read_ahead_kb = 512
 enable_game_preload = false
 enable_thread_priority = false
 enable_bg_contention_mgmt = false
-# Global launch-time HWUI override (debug.hwui.renderer; NOT per-app)
+# Global launch-time HWUI override (debug.hwui.renderer; NOT per-app; requires resetprop for unset restore)
 enable_hwui_renderer_override = false
 hwui_renderer = "default"
 # Display Saturation Override (custom global multiplier; locked unless read-back verified)
@@ -96,6 +97,23 @@ enable_saturation_override = false
 saturation_multiplier = 1.00
 # Smart Charge Guard remains strictly locked until physical-device validated
 charge_hold_enabled = false
+
+[macro_orch.walt_presets.gaming]
+up_rate_limit_us = 500
+down_rate_limit_us = 10000
+hispeed_load = 85
+pl = 1
+
+[macro_orch.walt_presets.balanced]
+up_rate_limit_us = 1000
+down_rate_limit_us = 5000
+hispeed_load = 90
+
+[macro_orch.walt_presets.eco]
+up_rate_limit_us = 2000
+down_rate_limit_us = 2000
+hispeed_load = 95
+pl = 0
 
 [profiles.balanced]
 target_fps = 120

@@ -1,8 +1,8 @@
-# Garnet FAS — System Architecture (`v3.1.0`)
+# Garnet FAS — System Architecture (`v3.2.0`)
 
 ## 1. Design Philosophy
 
-`v3.1.0` runs the closed-loop Universal ADPF micro-scheduler with a real eBPF fast-plane submission window, hardened root IPC security, fail-closed `OwnershipMode` enforcement, and locked single-supervisor lifecycle. `macro_orch/` actuation helpers and `journal.rs` runtime hooks are implemented as tested library modules and scheduled for live runtime wiring in `v3.2.0`; live CPU/GPU/`core_ctl` overrides currently use `SysfsSnapshotGuard` + `overrides_backup.json` (with allowlist-validated recovery) while `--restore-backup` recovers both `recovery_journal.json` and legacy backups.
+`v3.2.0` runs the closed-loop Universal ADPF micro-scheduler with a real eBPF fast-plane submission window, cadence-invariant `AdpfPidController`, time-constant thermal EMA (`tau = 1.2 s`), live `JournalManager` (`recovery_journal.json`) for slow-changing sysfs baselines (`core_ctl`, `kgsl`, `top-app`) and all standalone `macro_orch/` engines, and hardened single-supervisor lifecycle. Per-tick `uclamp.min` adjustments stay in RAM (`tracked_tids`) to avoid flash wear; `overrides_backup.json` is retired for new writes (read-only cleanup only inside `--restore-backup`).
 
 ## 2. System Diagram
 
@@ -13,7 +13,7 @@
 +------------------------------------+------------------------------------+
                                      | Foreground-Only Auth IPC (TCP/Unix)
 +------------------------------------v------------------------------------+
-|                    garnet-fasd v3.1.0 (Rust Daemon)                     |
+|                    garnet-fasd v3.2.0 (Rust Daemon)                     |
 |           Supervised by service.sh (2->5->15->30s, ErrorSafeMode)       |
 |                                                                         |
 |  +-----------------+  +--------------------+  +----------------------+  |

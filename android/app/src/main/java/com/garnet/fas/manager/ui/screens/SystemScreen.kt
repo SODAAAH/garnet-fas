@@ -179,12 +179,12 @@ fun SystemScreen(
             ) {
                 if (js != null) {
                     Text(
-                        text = "Saved settings: ${js.owned_count} active · ${js.restored_count} restored · ${js.external_override_count} changed externally",
+                        text = "Journal: ${js.owned_count} Owned · ${js.recovering_count} Recovering · ${js.external_override_count} ExternalOverride · ${js.restored_count} Restored",
                         fontSize = 11.sp,
                         color = if (js.error_safe_mode || js.external_override_count > 0) c.statusWarn else c.textSecondary
                     )
                     if (js.error_safe_mode) {
-                        Text("Safe Mode active: ${js.error_safe_reason ?: "automatic restore needs attention"}", fontSize = 11.sp, color = c.statusWarn)
+                        Text("ErrorSafeMode active: ${js.error_safe_reason ?: "automatic restore needs attention"}", fontSize = 11.sp, color = c.statusWarn)
                     }
                 }
                 if (mc != null) {
@@ -199,6 +199,23 @@ fun SystemScreen(
                         fontSize = 11.sp,
                         color = c.textMuted
                     )
+                    Text(
+                        text = "ANGLE probe: ${if (mc.angle_driver_available) "available" else "unavailable"} — ${mc.angle_reason}",
+                        fontSize = 11.sp,
+                        color = c.textMuted
+                    )
+                    Text(
+                        text = "resetprop / HWUI probe: resetprop=${if (mc.resetprop_available) "found" else "missing"} · ${mc.hwui_reason.ifBlank { if (mc.hwui_override_supported) "supported" else "unavailable" }}",
+                        fontSize = 11.sp,
+                        color = c.textMuted
+                    )
+                    if (mc.active_macros.isNotEmpty()) {
+                        Text(
+                            text = "Active macros: ${mc.active_macros.joinToString(", ")}",
+                            fontSize = 11.sp,
+                            color = c.statusStable
+                        )
+                    }
                     Text("Bypass charging guard: locked until real-device testing", fontSize = 11.sp, color = c.statusWarn)
                 }
             }

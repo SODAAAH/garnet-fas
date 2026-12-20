@@ -1,10 +1,15 @@
 pub mod charge_guard;
 pub mod containment;
 pub mod graphics_api;
+pub mod orchestrator;
 pub mod per_app;
 pub mod preload;
 pub mod saturation;
 pub mod walt_io;
+
+pub use orchestrator::{
+    macro_gate_allows, MacroOps, MacroOrchestrator, MacroReconcileContext, SystemMacroOps,
+};
 
 use crate::cpu::core_ctl::discover_cpu_policies;
 use crate::game_detection::detector::discover_cgroup_mounts;
@@ -53,6 +58,7 @@ pub fn probe_macro_capabilities() -> MacroCapabilities {
     let kgsl = discover_kgsl_capabilities();
     let cgroup_info = discover_cgroup_mounts();
     let (angle_ok, angle_reason) = graphics_api::probe_angle_availability();
+    let (hwui_ok, resetprop_ok, hwui_reason) = graphics_api::probe_hwui_override();
     let (gm_ok, gm_reason) = per_app::probe_gamemanager_downscale();
     let (sat_ok, sat_reason) = saturation::probe_saturation_override();
     let charge = charge_guard::probe_charge_nodes();
@@ -73,7 +79,9 @@ pub fn probe_macro_capabilities() -> MacroCapabilities {
     MacroCapabilities {
         angle_driver_available: angle_ok,
         angle_reason,
-        hwui_override_supported: true,
+        hwui_override_supported: hwui_ok,
+        hwui_reason,
+        resetprop_available: resetprop_ok,
         gamemanager_downscale_available: gm_ok,
         gamemanager_reason: gm_reason,
         saturation_override_available: sat_ok,
@@ -92,5 +100,6 @@ pub fn probe_macro_capabilities() -> MacroCapabilities {
         cpu_policies,
         kgsl,
         advised_preload_mib: 0,
+        active_macros: Vec::new(),
     }
 }

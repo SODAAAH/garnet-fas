@@ -1,4 +1,4 @@
-# Recovery & Uninstall Guide — Garnet FAS (`v3.1.2`)
+# Recovery & Uninstall Guide — Garnet FAS (`v3.2.0`)
 
 ## Directories
 
@@ -7,9 +7,9 @@
 
 ## Emergency Safe Disable
 
-1. **From Garnet FAS Manager:** Open **System** tab → tap **Safe Disable & Restore Controls**. `garnet-fasd` immediately restores all tracked per-task `uclamp.min`, `core_ctl/min_cpus`, and optional sysfs/cgroup baselines from `SysfsSnapshotGuard`, removes `overrides_backup.json`, and switches to `DISABLED`.
+1. **From Garnet FAS Manager:** Open **System** tab → tap **Turn Off & Restore Defaults**. `garnet-fasd` immediately restores all tracked per-task `uclamp.min` (`tracked_tids`), `macro_orch/` state, and journaled sysfs/cgroup/setting baselines from `recovery_journal.json`, and switches to `DISABLED`.
 2. **From KernelSU Next Manager:** Disable **Garnet FAS** (creates `/data/adb/modules/garnet_fas/disable`) and reboot.
-3. **Crash / `SIGKILL` Recovery:** On boot, unexpected crash, or uninstall, `garnet-fasd --restore-backup` runs allowlist-validated recovery for legacy `/data/adb/garnet-fas/run/overrides_backup.json` (preserving the backup file on error) and idempotent two-phase recovery for `/data/adb/garnet-fas/run/recovery_journal.json`. A corrupt or failed recovery journal triggers **`ErrorSafeMode`**, **preserves the diagnostic file on disk**, and halts actuation without blind writes.
+3. **Crash / `SIGKILL` Recovery:** On boot, unexpected crash, or uninstall, `garnet-fasd --restore-backup` runs idempotent two-phase recovery for `/data/adb/garnet-fas/run/recovery_journal.json` and read-only legacy cleanup for `overrides_backup.json` (retired for new writes in `v3.2.0`). A corrupt or failed recovery journal triggers **`ErrorSafeMode`**, **preserves the diagnostic file on disk**, and halts actuation without blind writes.
 4. **Automatic Bootloop Protection:** Two consecutive failed boots before `sys.boot_completed=1` trigger `post-fs-data.sh` to create `/data/adb/modules/garnet_fas/disable`.
 
 ## Complete Uninstall

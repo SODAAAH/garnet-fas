@@ -10,7 +10,9 @@ use garnet_fas::diagnostics::hardware_audit::{
 };
 use garnet_fas::diagnostics::logger::RingLogger;
 use garnet_fas::diagnostics::recorder::SessionRecorder;
-use garnet_fas::game_detection::detector::{detect_active_game_with_az_dir, DisplayStateMonitor};
+use garnet_fas::game_detection::detector::{
+    detect_active_game_with_az_dir, BatterySaverMonitor, DisplayStateMonitor,
+};
 use garnet_fas::gpu::kgsl::GpuMonitor;
 use garnet_fas::ipc::protocol::PROTOCOL_VERSION;
 use garnet_fas::ipc::server::{
@@ -20,7 +22,10 @@ use garnet_fas::journal::{
     cleanup_legacy_backup, recover_journal_file, JournalManager, DEFAULT_JOURNAL_PATH,
     LEGACY_BACKUP_PATH,
 };
-use garnet_fas::macro_orch::{probe_macro_capabilities, refresh_cpu_policy_caps};
+use garnet_fas::macro_orch::{
+    probe_macro_capabilities, refresh_cpu_policy_caps, MacroOrchestrator, MacroReconcileContext,
+    SystemMacroOps,
+};
 use garnet_fas::monotonic_ms;
 use garnet_fas::observer::ebpf_uprobe::{
     format_watchdog_timeout_details, EbpfCapability, EbpfFrameObserver, EBPF_MIN_FRAME_GAP_NS,
@@ -34,6 +39,7 @@ use garnet_fas::thermal::monitor::ThermalMonitor;
 use garnet_fas::types::{
     ActivationTier, ActiveGameInfo, BottleneckClass, BottleneckSignals, ControllerState,
     DaemonSnapshot, FrameMetrics, FrameSourceKind, OperatingMode, OwnershipMode, ScreenState,
+    SystemProfileMode,
 };
 use std::collections::{HashSet, VecDeque};
 use std::env;
@@ -43,7 +49,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const ENGINE_VERSION: &str = "3.1.2";
+const ENGINE_VERSION: &str = "3.2.0";
 const CRASH_BACKUP_PATH: &str = LEGACY_BACKUP_PATH;
 const INTENTIONAL_STOP_PATH: &str = "/data/adb/garnet-fas/run/intentional_stop";
 const EBPF_OBJECT_PATH: &str = "/data/adb/modules/garnet_fas/ebpf/frame_uprobe.o";
@@ -148,7 +154,7 @@ fn main() {
     if !crash_errs.is_empty() {
         logger.log("WARN", "recovery", &crash_errs.join("; "));
     }
-    let journal_mgr = JournalManager::open_or_safe_mode(DEFAULT_JOURNAL_PATH);
+    let mut journal_mgr = JournalManager::open_or_safe_mode(DEFAULT_JOURNAL_PATH);
     let initial_journal_summary = journal_mgr.summary();
     let mut macro_caps = probe_macro_capabilities();
     let azenith_adapter_init = AzenithAdapter::new(cfg.azenith.config_dir.clone());
@@ -324,8 +330,12 @@ fn main() {
     controller.set_error_safe_mode(journal_mgr.journal.error_safe_mode);
     let mut profile_fsm = AutoProfileFsm::default();
     let mut display_mon = DisplayStateMonitor::default();
+    let mut battery_saver_mon = BatterySaverMonitor::default();
+    let mut macro_orch = MacroOrchestrator::new();
+    let mut macro_ops = SystemMacroOps;
     let mut arbiter = HardwareArbiter::new();
-    let mut backend = SysfsHardwareBackend::new(Some(CRASH_BACKUP_PATH.to_string()));
+    // v3.2.0 retires overrides_backup.json for new writes (all slow-changing baselines go to recovery_journal.json)
+    let mut backend = SysfsHardwareBackend::new(None);
     let mut recorder =
         SessionRecorder::new(PathBuf::from(&cfg.general.diagnostics_dir).join("sessions"));
     let mut self_cpu = SelfCpuSampler::default();
@@ -400,10 +410,24 @@ fn main() {
             (st.config.clone(), st.games.clone(), fr)
         };
 
-        if force_restore && backend.has_active_overrides() {
-            let errs = backend.restore_all();
-            if !errs.is_empty() {
-                logger.log("WARN", "arbiter", &errs.join("; "));
+        if force_restore {
+            if backend.has_active_overrides() {
+                let errs = backend.restore_all_journaled(&mut journal_mgr);
+                if !errs.is_empty() {
+                    logger.log("WARN", "arbiter", &errs.join("; "));
+                }
+            }
+            let m_errs = macro_orch.restore_all(&mut journal_mgr);
+            if !m_errs.is_empty() {
+                logger.log("WARN", "macro", &m_errs.join("; "));
+            }
+            let rep = journal_mgr.recover_all_real();
+            if !rep.errors.is_empty() {
+                logger.log("WARN", "journal", &rep.errors.join("; "));
+            }
+            controller.set_error_safe_mode(journal_mgr.journal.error_safe_mode);
+            if let Ok(mut st) = shared.lock() {
+                st.snapshot.journal_summary = journal_mgr.summary();
             }
         }
 
@@ -987,7 +1011,7 @@ fn main() {
                             st.scorecards.truncate(20);
                         }
                     }
-                    let _ = backend.restore_all();
+                    let _ = backend.restore_all_journaled(&mut journal_mgr);
                 }
                 (
                     None,
@@ -1016,6 +1040,7 @@ fn main() {
             OwnershipMode::Standalone
         };
         let screen_state = display_mon.query(loop_start);
+        let battery_saver = battery_saver_mon.query(mono_now);
         let is_charging = thermal_tel.usb_online.unwrap_or(false)
             || thermal_tel.battery_status.eq_ignore_ascii_case("Charging");
         let resolved_prof = profile_fsm.evaluate(
@@ -1027,7 +1052,7 @@ fn main() {
             screen_state,
             thermal_tel.battery_level_pct,
             is_charging,
-            false,
+            battery_saver,
         );
         let effective_operating_mode = if cur_cfg.general.disable_all_tweaks
             || cur_cfg.general.activation_tier == ActivationTier::MonitorOnly
@@ -1074,8 +1099,9 @@ fn main() {
         );
 
         let observer_healthy = observer_error_streak < 2;
-        let arbiter_errs = arbiter.apply_v3(
+        let arbiter_errs = arbiter.apply_v3_with_journal(
             &mut backend,
+            &mut journal_mgr,
             mono_now,
             effective_operating_mode,
             active_game_info
@@ -1100,6 +1126,56 @@ fn main() {
         if !arbiter_errs.is_empty() {
             last_error = Some(arbiter_errs.join("; "));
         }
+
+        // Reconcile standalone macro_orch/ engines through JournalManager
+        let tier1_tids = if cur_cfg.macro_orch.enable_thread_priority
+            && decision.state != ControllerState::ThermalLimited
+        {
+            detected
+                .as_ref()
+                .map(|g| {
+                    collect_tier1_sched_other_tids(
+                        g.pid,
+                        &g.profile_entry.critical_threads,
+                        &cur_cfg.threads.tier1_patterns,
+                    )
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let mut macro_ctx = MacroReconcileContext {
+            ownership: ownership_mode,
+            disable_all_tweaks: cur_cfg.general.disable_all_tweaks,
+            tier: cur_cfg.general.activation_tier,
+            error_safe_mode: journal_mgr.journal.error_safe_mode,
+            active_system_profile: resolved_prof.active_profile,
+            thermal_limited: decision.state == ControllerState::ThermalLimited,
+            active_game: detected.as_ref().map(|g| (&g.profile_entry, g.pid)),
+            tier1_tids,
+            macro_cfg: &cur_cfg.macro_orch,
+            macro_caps: &mut macro_caps,
+        };
+        let macro_errs = macro_orch.reconcile(&mut journal_mgr, &mut macro_ops, &mut macro_ctx);
+        if !macro_errs.is_empty() {
+            let joined = macro_errs.join("; ");
+            logger.log("WARN", "macro", &joined);
+            last_error = Some(match last_error {
+                Some(prev) => format!("{}; {}", prev, joined),
+                None => joined,
+            });
+        }
+        // When exiting to MonitorOnly / disable_all_tweaks / Idle post-grace, ensure clean recovery
+        if (cur_cfg.general.disable_all_tweaks
+            || cur_cfg.general.activation_tier == ActivationTier::MonitorOnly
+            || (detected.is_none() && resolved_prof.active_profile != SystemProfileMode::Gaming))
+            && journal_mgr.summary().owned_count > 0
+            && !backend.has_active_overrides()
+            && !macro_orch.has_active_state()
+        {
+            let _ = journal_mgr.recover_all_real();
+        }
+        controller.set_error_safe_mode(journal_mgr.journal.error_safe_mode);
         if detected.is_some()
             && controller_log_dedup.should_log(decision.state, &decision.actuation.reason, mono_now)
         {
@@ -1223,10 +1299,78 @@ fn main() {
     timestats_fallback.disable();
     ebpf_obs.deactivate("shutdown");
     let _ = recorder.stop_with_scorecard(now_ms());
-    let _ = backend.restore_all();
+    let _ = macro_orch.restore_all(&mut journal_mgr);
+    let _ = backend.restore_all_journaled(&mut journal_mgr);
+    let _ = journal_mgr.recover_all_real();
     let _ = std::fs::write(INTENTIONAL_STOP_PATH, "1\n");
     let _ = std::fs::remove_file(&unix_path);
     let _ = std::fs::remove_file("/data/adb/garnet-fas/run/garnet-fasd.pid");
+}
+
+fn collect_tier1_sched_other_tids(
+    pid: u32,
+    critical_threads: &[String],
+    tier1_patterns: &[String],
+) -> Vec<(i32, u32, u64, u64)> {
+    let mut out = Vec::new();
+    let proc_stat = match std::fs::read_to_string(format!("/proc/{}/stat", pid)) {
+        Ok(s) => s,
+        Err(_) => return out,
+    };
+    let Some(p_snap) = garnet_fas::cpu::uclamp::parse_proc_stat_str(&proc_stat) else {
+        return out;
+    };
+    let Ok(entries) = std::fs::read_dir(format!("/proc/{}/task", pid)) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let Ok(tid) = entry.file_name().to_string_lossy().parse::<i32>() else {
+            continue;
+        };
+        let Ok(comm) = std::fs::read_to_string(entry.path().join("comm")) else {
+            continue;
+        };
+        let name = comm.trim();
+        let is_tier1 = critical_threads
+            .iter()
+            .any(|p| !p.is_empty() && name.starts_with(p))
+            || tier1_patterns
+                .iter()
+                .any(|p| !p.is_empty() && name.starts_with(p));
+        if !is_tier1 {
+            continue;
+        }
+        let Ok(t_stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        let Some(t_snap) = garnet_fas::cpu::uclamp::parse_proc_stat_str(&t_stat) else {
+            continue;
+        };
+        let policy = get_tid_sched_policy(tid);
+        if garnet_fas::macro_orch::containment::is_sched_other_policy(policy) {
+            out.push((tid, policy, p_snap.start_ticks, t_snap.start_ticks));
+        }
+    }
+    out
+}
+
+#[cfg(target_arch = "aarch64")]
+fn get_tid_sched_policy(tid: i32) -> u32 {
+    const SYS_SCHED_GETSCHEDULER: i64 = 120;
+    extern "C" {
+        fn syscall(num: i64, ...) -> i64;
+    }
+    let rc = unsafe { syscall(SYS_SCHED_GETSCHEDULER, tid as i64) };
+    if rc >= 0 {
+        rc as u32
+    } else {
+        u32::MAX
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn get_tid_sched_policy(_tid: i32) -> u32 {
+    u32::MAX
 }
 
 fn hardware_codename_cached(shared: &Arc<Mutex<SharedDaemonState>>) -> String {

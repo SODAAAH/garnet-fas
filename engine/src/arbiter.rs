@@ -6,12 +6,13 @@ use crate::cpu::uclamp::{
     TaskUclampOutcome, TrackedTidMap,
 };
 use crate::gpu::kgsl::apply_gpu_min_freq;
+use crate::journal::{read_real_target, write_real_target, JournalKind, JournalManager};
 use crate::types::{
     ActuationPlan, AzProfile, AzState, ControllerState, CpuTopologyInfo, GpuTelemetry,
     OperatingMode, OwnershipMode,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -85,6 +86,38 @@ pub trait HardwareBackend {
     }
     fn restore_all(&mut self) -> Vec<String>;
     fn has_active_overrides(&self) -> bool;
+
+    fn apply_cgroup_uclamp_journaled(
+        &mut self,
+        _journal: &mut JournalManager,
+        min: u32,
+        latency_sensitive: bool,
+    ) -> Result<(), String> {
+        self.apply_cgroup_uclamp(min, latency_sensitive)
+    }
+
+    fn apply_big_core_floor_journaled(
+        &mut self,
+        _journal: &mut JournalManager,
+        min_cpus: u32,
+        topology: &CpuTopologyInfo,
+    ) -> Result<(), String> {
+        self.apply_big_core_floor_with_topology(min_cpus, topology)
+    }
+
+    fn apply_gpu_min_freq_journaled(
+        &mut self,
+        _journal: &mut JournalManager,
+        min_hz: u64,
+        thermal_pwrlevel: u32,
+        max_hz: u64,
+    ) -> Result<(), String> {
+        self.apply_gpu_min_freq(min_hz, thermal_pwrlevel, max_hz)
+    }
+
+    fn restore_all_journaled(&mut self, _journal: &mut JournalManager) -> Vec<String> {
+        self.restore_all()
+    }
 }
 
 pub struct SysfsHardwareBackend {
@@ -92,6 +125,8 @@ pub struct SysfsHardwareBackend {
     backup_path: Option<String>,
     tracked_tids: TrackedTidMap,
     tid_cache: CachedGameTids,
+    journaled_paths: HashSet<String>,
+    last_written_journaled: HashMap<String, String>,
 }
 
 impl SysfsHardwareBackend {
@@ -101,7 +136,57 @@ impl SysfsHardwareBackend {
             backup_path,
             tracked_tids: HashMap::new(),
             tid_cache: CachedGameTids::default(),
+            journaled_paths: HashSet::new(),
+            last_written_journaled: HashMap::new(),
         }
+    }
+
+    fn write_sysfs_journaled(
+        &mut self,
+        journal: &mut JournalManager,
+        path: &str,
+        value: &str,
+    ) -> Result<(), String> {
+        if !Path::new(path).exists() {
+            return Ok(());
+        }
+        if self.last_written_journaled.get(path).map(String::as_str) == Some(value) {
+            return Ok(());
+        }
+        journal.write_controlled_with_ops(
+            path,
+            JournalKind::EphemeralSysfs,
+            value,
+            None,
+            || {
+                fs::read_to_string(path)
+                    .map(|s| s.trim().to_string())
+                    .map_err(|e| format!("read {}: {}", path, e))
+            },
+            |v| fs::write(path, v).map_err(|e| format!("write {}: {}", path, e)),
+        )?;
+        self.journaled_paths.insert(path.to_string());
+        self.last_written_journaled
+            .insert(path.to_string(), value.to_string());
+        Ok(())
+    }
+
+    fn restore_sysfs_path_journaled(
+        &mut self,
+        journal: &mut JournalManager,
+        path: &str,
+    ) -> Result<(), String> {
+        if !self.journaled_paths.remove(path) {
+            return Ok(());
+        }
+        self.last_written_journaled.remove(path);
+        journal
+            .restore_entry_with_ops(
+                path,
+                |entry, target| read_real_target(entry.kind, target),
+                |entry, target, val| write_real_target(entry.kind, target, val),
+            )
+            .map(|_| ())
     }
 
     fn persist_backup(&self) {
@@ -315,7 +400,80 @@ impl HardwareBackend for SysfsHardwareBackend {
     }
 
     fn has_active_overrides(&self) -> bool {
-        self.guard.has_active_overrides() || !self.tracked_tids.is_empty()
+        self.guard.has_active_overrides()
+            || !self.tracked_tids.is_empty()
+            || !self.journaled_paths.is_empty()
+    }
+
+    fn apply_cgroup_uclamp_journaled(
+        &mut self,
+        journal: &mut JournalManager,
+        min: u32,
+        latency_sensitive: bool,
+    ) -> Result<(), String> {
+        let min_pct = format!("{:.2}", (min.min(1024) as f64 / 1024.0) * 100.0);
+        let lat = if latency_sensitive { "1" } else { "0" };
+        self.write_sysfs_journaled(journal, "/dev/cpuctl/top-app/cpu.uclamp.min", &min_pct)?;
+        self.write_sysfs_journaled(
+            journal,
+            "/dev/cpuctl/top-app/cpu.uclamp.latency_sensitive",
+            lat,
+        )
+    }
+
+    fn apply_big_core_floor_journaled(
+        &mut self,
+        journal: &mut JournalManager,
+        min_cpus: u32,
+        topology: &CpuTopologyInfo,
+    ) -> Result<(), String> {
+        let path = if topology.core_ctl_path.is_empty() {
+            "/sys/devices/system/cpu/cpu4/core_ctl/min_cpus"
+        } else {
+            topology.core_ctl_path.as_str()
+        };
+        let clamped = min_cpus.clamp(2, 4).to_string();
+        self.write_sysfs_journaled(journal, path, &clamped)
+    }
+
+    fn apply_gpu_min_freq_journaled(
+        &mut self,
+        journal: &mut JournalManager,
+        min_hz: u64,
+        thermal_pwrlevel: u32,
+        max_hz: u64,
+    ) -> Result<(), String> {
+        let path = "/sys/class/kgsl/kgsl-3d0/devfreq/min_freq";
+        if thermal_pwrlevel > 0 {
+            return self.restore_sysfs_path_journaled(journal, path);
+        }
+        let capped = if max_hz > 0 {
+            min_hz.min(max_hz)
+        } else {
+            min_hz
+        };
+        self.write_sysfs_journaled(journal, path, &capped.to_string())
+    }
+
+    fn restore_all_journaled(&mut self, journal: &mut JournalManager) -> Vec<String> {
+        let _ = restore_task_uclamp_tracked(&mut self.tracked_tids);
+        self.tid_cache = CachedGameTids::default();
+        let mut errs = self.guard.restore_all();
+        let paths: Vec<String> = self.journaled_paths.drain().collect();
+        self.last_written_journaled.clear();
+        for p in paths {
+            if let Err(e) = journal.restore_entry_with_ops(
+                &p,
+                |entry, target| read_real_target(entry.kind, target),
+                |entry, target, val| write_real_target(entry.kind, target, val),
+            ) {
+                errs.push(e);
+            }
+        }
+        if errs.is_empty() {
+            self.clear_backup();
+        }
+        errs
     }
 }
 
@@ -463,12 +621,96 @@ impl HardwareArbiter {
         game_pid: Option<u32>,
         critical_threads: &[String],
     ) -> Vec<String> {
+        self.apply_v3_inner(
+            backend,
+            None,
+            now_ms,
+            mode,
+            game_monitoring_only,
+            observer_healthy,
+            ownership_mode,
+            state,
+            plan,
+            hw_cfg,
+            thread_rules,
+            topology,
+            az_state,
+            gpu_tel,
+            game_pid,
+            critical_threads,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_v3_with_journal(
+        &mut self,
+        backend: &mut dyn HardwareBackend,
+        journal: &mut JournalManager,
+        now_ms: u64,
+        mode: OperatingMode,
+        game_monitoring_only: bool,
+        observer_healthy: bool,
+        ownership_mode: OwnershipMode,
+        state: ControllerState,
+        plan: &mut ActuationPlan,
+        hw_cfg: &HardwareConfig,
+        thread_rules: &ThreadClassificationConfig,
+        topology: &CpuTopologyInfo,
+        az_state: &AzState,
+        gpu_tel: &GpuTelemetry,
+        game_pid: Option<u32>,
+        critical_threads: &[String],
+    ) -> Vec<String> {
+        self.apply_v3_inner(
+            backend,
+            Some(journal),
+            now_ms,
+            mode,
+            game_monitoring_only,
+            observer_healthy,
+            ownership_mode,
+            state,
+            plan,
+            hw_cfg,
+            thread_rules,
+            topology,
+            az_state,
+            gpu_tel,
+            game_pid,
+            critical_threads,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_v3_inner(
+        &mut self,
+        backend: &mut dyn HardwareBackend,
+        mut journal: Option<&mut JournalManager>,
+        now_ms: u64,
+        mode: OperatingMode,
+        game_monitoring_only: bool,
+        observer_healthy: bool,
+        ownership_mode: OwnershipMode,
+        state: ControllerState,
+        plan: &mut ActuationPlan,
+        hw_cfg: &HardwareConfig,
+        thread_rules: &ThreadClassificationConfig,
+        topology: &CpuTopologyInfo,
+        az_state: &AzState,
+        gpu_tel: &GpuTelemetry,
+        game_pid: Option<u32>,
+        critical_threads: &[String],
+    ) -> Vec<String> {
         let mut errors = Vec::new();
 
         // If AZenith changed profile mid-session, release any prior overrides so snapshots never go stale.
         if let Some(prev) = self.last_az_profile {
             if prev != az_state.profile && backend.has_active_overrides() {
-                errors.extend(backend.restore_all());
+                if let Some(ref mut j) = journal {
+                    errors.extend(backend.restore_all_journaled(j));
+                } else {
+                    errors.extend(backend.restore_all());
+                }
             }
         }
         self.last_az_profile = Some(az_state.profile);
@@ -491,7 +733,11 @@ impl HardwareArbiter {
             || game_pid.is_none()
         {
             if backend.has_active_overrides() {
-                errors.extend(backend.restore_all());
+                if let Some(ref mut j) = journal {
+                    errors.extend(backend.restore_all_journaled(j));
+                } else {
+                    errors.extend(backend.restore_all());
+                }
             }
             plan.clamped_tids_count = 0;
             plan.clamped_thread_names.clear();
@@ -535,7 +781,11 @@ impl HardwareArbiter {
         // enter a visible degraded state and NEVER compensate by boosting all top-app threads.
         if hw_cfg.allow_task_uclamp && plan.target_uclamp_min > 0 && clamped_tids_count == 0 {
             if backend.has_active_overrides() {
-                errors.extend(backend.restore_all());
+                if let Some(ref mut j) = journal {
+                    errors.extend(backend.restore_all_journaled(j));
+                } else {
+                    errors.extend(backend.restore_all());
+                }
             }
             plan.degraded_reason = Some(
                 "Critical game threads were not identified; broad top-app fallback disabled"
@@ -559,7 +809,12 @@ impl HardwareArbiter {
             } else {
                 plan.target_uclamp_min.min(hw_cfg.top_app_uclamp_cap)
             };
-            if let Err(e) = backend.apply_cgroup_uclamp(cgroup_min, plan.latency_sensitive) {
+            let res = if let Some(ref mut j) = journal {
+                backend.apply_cgroup_uclamp_journaled(j, cgroup_min, plan.latency_sensitive)
+            } else {
+                backend.apply_cgroup_uclamp(cgroup_min, plan.latency_sensitive)
+            };
+            if let Err(e) = res {
                 errors.push(e);
             }
         }
@@ -567,8 +822,12 @@ impl HardwareArbiter {
         if hw_cfg.allow_core_ctl_min_cpus
             && (topology.core_ctl_available || topology.topology_confidence == "fallback_default")
         {
-            if let Err(e) = backend.apply_big_core_floor_with_topology(plan.big_min_cpus, topology)
-            {
+            let res = if let Some(ref mut j) = journal {
+                backend.apply_big_core_floor_journaled(j, plan.big_min_cpus, topology)
+            } else {
+                backend.apply_big_core_floor_with_topology(plan.big_min_cpus, topology)
+            };
+            if let Err(e) = res {
                 errors.push(e);
             }
         }
@@ -580,11 +839,21 @@ impl HardwareArbiter {
             && !az_state.running
         {
             if let Some(gpu_floor) = plan.gpu_min_freq_hz {
-                if let Err(e) = backend.apply_gpu_min_freq(
-                    gpu_floor,
-                    gpu_tel.thermal_pwrlevel,
-                    gpu_tel.max_freq_hz,
-                ) {
+                let res = if let Some(ref mut j) = journal {
+                    backend.apply_gpu_min_freq_journaled(
+                        j,
+                        gpu_floor,
+                        gpu_tel.thermal_pwrlevel,
+                        gpu_tel.max_freq_hz,
+                    )
+                } else {
+                    backend.apply_gpu_min_freq(
+                        gpu_floor,
+                        gpu_tel.thermal_pwrlevel,
+                        gpu_tel.max_freq_hz,
+                    )
+                };
+                if let Err(e) = res {
                     errors.push(e);
                 }
             }

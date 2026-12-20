@@ -1,8 +1,7 @@
 # GARNET FAS — Master Technical Reference
 
-> **Audit Baseline:** Repository `garnet-fas/` at **v3.0.5** (`versionCode=305`), updated read-only offline on 2026-12-19 (delta audited from `v3.0.3` through `v3.0.5`, plus the 37.66-minute `v3.0.3` live soak test `benchmarks/soak_1h_20261219_121706/`).
-> **Documentation Policy:** Existing docs (`README.md`, `ARCHITECTURE.md`, etc.) still state `v3.0.0` (`versionCode=300`) and are treated strictly as secondary evidence. All claims below cite actual source code.
-> **Evidence Legend:** **Implemented** (executable code exists) · **Tested** (automated test executes behavior) · **Mock-verified** (synthetic fixtures / closures / temp files only) · **ROM-dependent** (depends on Android/OEM userspace) · **Hardware-dependent** (requires physical POCO X6 5G `garnet` validation) · **Unsupported** (intentionally locked/unavailable) · **Documentation-only** (claimed in docs/comments/UI/TOML but absent in live execution) · **Unverified** (insufficient evidence).
+> **Audit Baseline:** Repository `garnet-fas/` at **v3.1.2** (`versionCode=312`, git commit `9cd9323`), audited read-only offline on 2026-12-19 (delta updated from `v3.0.3` → `v3.0.5` → `v3.1.2`, incorporating the 37.66-min `v3.0.3` live soak test `benchmarks/soak_1h_20261219_121706/`).
+> **Evidence Legend:** **Implemented** (executable code exists) · **Tested** (automated test executes behavior) · **Mock-verified** (synthetic fixtures / closures / temp files only) · **ROM-dependent** (depends on Android/OEM userspace) · **Hardware-dependent** (requires physical POCO X6 5G `garnet` validation) · **Unsupported** (intentionally locked/unavailable) · **Library-only / Pending v3.2** (probed or helper code only; UI disabled in v3.1.0) · **Unverified** (insufficient evidence).
 
 ---
 
@@ -24,48 +23,49 @@ Historical device facts (`audit/device-audit.json`, recorded `2026-12-12T12:25:0
 | Coexisting Optimizer | AZenith `5.3 (2049-56aa3446-Stellars-Beta)` (`zx.azenith`), writes CPUFreq/KGSL on profile transitions only, not `uclamp` or `core_ctl/min_cpus` | Historical audit |
 | Primary Test Game | `com.mobile.legends` `2.2.25.12357` (`arm64-v8a`) | Historical audit |
 
-### Version Evolution (v1.0.0 → v3.0.3)
+### Version Evolution (v1.0.0 → v3.1.2)
 
-| Version | Key Changes (`CHANGELOG.md:1-60`, `releases/`) |
+| Version | Key Changes (`CHANGELOG.md:1-105`, `releases/`) |
 |---|---|
 | `v1.0.0` (2026-12-12) | Initial `garnet-fasd`, `SysfsSnapshotGuard`, `overrides_backup.json`, cgroup+task `uclamp`, `core_ctl`, Android Manager, Perf Lab |
-| `v1.1.0` (2026-12-18) | `recent_frame_seq_end`, `sensitivity=0.70`, 28-interval fast window, weighted thread tiers (`1.00/0.75/0.40`), `respect_azenith_profile` |
+| `v1.1.0` (2026-12-18) | `recent_frame_seq_end`, `sensitivity=0.70`, 28-interval fast window, weighted tiers (`1.00/0.75/0.40`), `respect_azenith_profile` |
 | `v1.2.0` (2026-12-19) | Runtime topology discovery, `sched_setattr` (`0x38`), `allow_cgroup_uclamp=false`, `taper_margin_c=3.5`, atomic TOML migration (`--merge-config`), 4-tab Swiss UI, data-app APK install |
-| `v2.0.0` (2026-12-19) | Universal ADPF: `SiliconOppCalibration` (`±24` snap), `AdpfPidController` + Jank Surge + Anti-Bounce Hold (`8000 ms`), 4-domain predictive thermal EMA/MPC (`4.0 s` lookahead), TDP conservation, `DynamicTargetLadder` `[30,45,60,90]`, `HotTidTracker`, non-CO-RE eBPF uprobe (`1500 ms` watchdog) + TimeStats fallback, `battery_watts` + `scorecards.json`; defaults enabled `use_ebpf_uprobe=true`, `daemon_little_affinity=true`, `daemon_nice_10=true` |
-| `v3.0.0` (2026-12-19) | Standalone AIO design: two-axis `ActivationTier` (`MonitorOnly`) × `SystemProfileMode` (`Auto`) + `disable_all_tweaks`, 7-step `recovery_journal.json` + `PairedAndroidSetting` + `ErrorSafeMode`, `service.sh` supervisor (`2→5→15→30 s`, 5 crashes/5 min halt), `macro_orch/` modules (library code — **see §6 live-wiring gap**), Stage 0/1/3 (`stage2_supported=false`, zero `scaling_max_freq` writes), ladder `[30,45,60,90,120]`, `daemon_little_affinity=false`/`daemon_nice_10=false` defaults, non-active `FasQuickTileService` |
-| `v3.0.1` (2026-12-19) | Live-device fixes: SELinux MLS `ipc.token` xattr copy (`getxattr`/`lsetxattr`), freezer-resilient `IpcClient.kt` retry, eBPF `map_name` offset fix (`32→28` in 64 B attr), `AzenithScreen.kt` → `SystemScreen.kt` |
-| `v3.0.2` (2026-12-19) | Dynamic post-boot WALT policy re-probe (`5 s` first 120 s or while unavailable, else `30 s`), optimistic UI toggles + animations |
-| `v3.0.3` (2026-12-19) | Snapshot mirroring inside daemon lock + `mutationEpoch`/`activeMutations` zero-bounce UI guards |
-| `v3.0.4` (2026-12-19) | Multi-PID eBPF `target_pid_map` (`BPF_MAP_TYPE_ARRAY` → 32-entry `BPF_MAP_TYPE_HASH`), `find_all_package_pids` (`/proc` scan incl. `:UnityKillsMe`), all-CPU uprobe attachment via `/sys/devices/system/cpu/online` (fixes C-2!), secondary `Surface::queueBuffer` ELF fallback, `ControllerLogDeduplicator` (`60 s` thermal retention heartbeat) |
-| `v3.0.5` (2026-12-19) | Truth-gated `EbpfWatchdog::check_corroborated_fallback` (`2500 ms`, gated on `sf_fps >= 15.0` or `sf_new_frames >= 8`, SF polled at `900 ms` during silence), `reset_grace` on late subprocess spawn, `fallback_was_watchdog` auto re-arm on next session, `customize.sh` banner fix (`versionCode=305`) |
+| `v2.0.0` (2026-12-19) | Universal ADPF: `SiliconOppCalibration` (`±24` snap), `AdpfPidController` + Jank Surge + Anti-Bounce Hold (`8000 ms`), 4-domain predictive thermal EMA/MPC (`4.0 s` lookahead), TDP conservation, `DynamicTargetLadder` `[30,45,60,90]`, `HotTidTracker`, non-CO-RE eBPF uprobe (`1500 ms` watchdog) + TimeStats fallback, `battery_watts` + `scorecards.json` |
+| `v3.0.0` (2026-12-19) | Two-axis `ActivationTier` (`MonitorOnly`) × `SystemProfileMode` (`Auto`) + `disable_all_tweaks`, 7-step `recovery_journal.json` + `PairedAndroidSetting` + `ErrorSafeMode` (library + `--restore-backup`), `service.sh` supervisor (`2→5→15→30 s`, 5 crashes/5 min), `macro_orch/` library modules (pending v3.2 live wiring), Stage 0/1/3 (`stage2_supported=false`), ladder `[30,45,60,90,120]`, non-active `FasQuickTileService` |
+| `v3.0.1` (2026-12-19) | SELinux MLS `ipc.token` xattr copy, freezer-resilient `IpcClient.kt` retry, eBPF `map_name` offset fix (`32→28` in 64 B attr), `AzenithScreen.kt` → `SystemScreen.kt` |
+| `v3.0.2` (2026-12-19) | Dynamic post-boot WALT policy re-probe (`5 s` first 120 s or while unavailable, then `30 s`), optimistic UI toggles + animations |
+| `v3.0.3` (2026-12-19) | Snapshot mirroring inside daemon lock + `mutationEpoch`/`activeMutations` zero-bounce UI guards. **37.66-min live soak test recorded** |
+| `v3.0.4` (2026-12-19) | Multi-PID `target_pid_map` (`ARRAY(1)` → `HASH(32)`), `find_all_package_pids`, all-CPU uprobe attach, `Surface::queueBuffer` secondary ELF fallback, `ControllerLogDeduplicator` (`60 s` heartbeat) |
+| `v3.0.5` (2026-12-19) | Truth-gated `EbpfWatchdog::check_corroborated_fallback` (`2500 ms`, `sf_fps>=15 \|\| sf_frames>=8`), `reset_grace` on late subprocess spawn, `fallback_was_watchdog` auto re-arm |
+| `v3.1.0` (2026-12-19) | **Major hardening:** real `ebpf_window` fast plane (**C-3 fixed**), `monotonic_ms()`, 32-PID cap + noise exclusion + `sys_bpf` error checks, `AdpfPid` GPU step decay (**H-6**), `HotTidTracker` cap retention, `start_ticks` restore + PID-switch clear (**H-8**), RT exclusion (`FIFO`/`RR`), `EPERM` backoff, quantized-sensor non-staleness, `target_arch="aarch64"` syscall guards (**H-9**), `UnknownOwnership` KGSL gate, 256-bit `/dev/urandom` token (**H-1**), bounded IPC / 8-client cap / `SO_PEERCRED` / loopback check (**H-2**), FD-based `O_NOFOLLOW` token provisioning, `H-3`/`H-4`/`H-5` journal/backup fixes, `service.sh`/`uninstall.sh`/`post-fs-data.sh` lock+PID+bootcount hardening (**H-10**), honest `"Pending v3.2 Runtime Wiring"` UI gating, deleted `DiagnosticsScreen.kt`, `package_release.py` excludes `local.properties` & `*.pftrace` |
+| `v3.1.1` (2026-12-19) | `EBPF_MIN_FRAME_GAP_NS = 1_000_000` (`1.0 ms`) dedup against ~8× duplicate `queueBuffer` calls/frame, `poll(ringbuf_fd, POLLIN, 50)`, relaxed SF anchor (`4500 ms`) & PID rescan (`3000 ms`) when eBPF healthy, skip SF `check_static_session` when eBPF active |
+| `v3.1.2` (2026-12-19) | Single-FD uprobe attachment (`select_single_uprobe_cpu`, removes 8× duplicate kernel traps), 24 B `frame_submit_event` with ARM64 `x0` (`producer_ptr`), `DominantProducerTracker` (2.0 s window, 1.5 s stale re-lock, 1024 cap) isolating primary game producer from UI overlays |
 
 ---
 
 ## 2. Repository Inventory & Build Boundaries
 
-Total files under `garnet-fas/` excluding `.agents/`, `target/`, `build/`, `.gradle/`, `__pycache__/`, `.git/`, `perf-lab/.venv/`: **231 files** (10,435 files inside `perf-lab/.venv/` skipped; `.agents/` ignored per audit rules).
+Total files under `garnet-fas/` excluding `.agents/`, `target/`, `build/`, `.gradle/`, `__pycache__/`, `.git/`, `perf-lab/.venv/`: **242 files** (10,435 files inside `perf-lab/.venv/` skipped; `.agents/` ignored). Note: `.pytest_cache/` at root (4 files) and `perf-lab/.pytest_cache/` exist on disk but are excluded from `GarnetFAS-Source.zip`.
 
 | Subsystem | Path(s) | Key Responsibility |
 |---|---|---|
-| Rust library & daemon | `engine/Cargo.toml`, `engine/.cargo/config.toml`, `engine/src/lib.rs`, `engine/src/main.rs` | `garnet-fasd` v`3.0.5` binary (`opt-level="s"`, `lto=true`, `codegen-units=1`, `strip="symbols"`, `panic="abort"`, deps: `serde`, `serde_json`, `toml`). Links `libdl.so`, `libc.so` (`/system/bin/linker64`, ELF64 LE DYN AArch64, 1,392,104 B) |
-| Core types & config | `engine/src/types.rs` (796 L), `engine/src/config.rs` (559 L), `config/garnet-fas.toml` (138 L), `config/games.toml` (14 L) | Serde models, TOML load/save/merge/migration |
-| Frame observation & eBPF | `ebpf/frame_uprobe.c` (82 L), `ebpf/frame_uprobe.o` (7,272 B), `engine/src/observer/{mod,ebpf_uprobe,surfaceflinger,stats}.rs` | Non-CO-RE uprobe object + multi-PID/all-CPU loader, SF `--latency`, SF `--timestats`, stats, `DynamicTargetLadder` |
-| Control & arbitration | `engine/src/controller/{mod,classifier,profile_fsm,state_machine}.rs`, `engine/src/arbiter.rs` | Bottleneck classifier, `AutoProfileFsm`, `AdpfPidController` / `DiscreteTiers`, `HardwareArbiter` + `SysfsHardwareBackend` |
-| CPU / GPU / Thermal | `engine/src/cpu/{mod,uclamp,core_ctl}.rs`, `engine/src/gpu/{mod,kgsl}.rs`, `engine/src/thermal/{mod,monitor}.rs` | `sched_setattr`, `HotTidTracker`, topology/OPP discovery, `core_ctl`, KGSL telemetry/`min_freq`, 4-domain thermal EMA/taper/watts |
-| Macro orchestration | `engine/src/macro_orch/{mod,walt_io,preload,containment,per_app,graphics_api,saturation,charge_guard}.rs` | Read-only capability probing (live) + journaled actuation helpers (**not wired into `main.rs`**) |
-| Recovery journal | `engine/src/journal.rs` (934 L) | 7-step two-phase JSON journal, `PairedTransaction`, cross-boot/same-boot recovery, `ErrorSafeMode` |
-| IPC | `engine/src/ipc/{mod,protocol,server}.rs` | NDJSON v1 over TCP `127.0.0.1:47621` (token auth) + Unix socket `/data/adb/garnet-fas/run/fas.sock` (`0660`, no auth) |
-| Detection & AZenith | `engine/src/game_detection/{mod,detector}.rs`, `engine/src/az_enith/{mod,adapter}.rs` | `mountinfo` cgroup discovery, screen state, foreground app detection, AZenith ownership probe |
-| Diagnostics | `engine/src/diagnostics/{mod,hardware_audit,logger,recorder}.rs` | Hardware probe, ring logger, CSV/JSON/scorecard session recorder |
-| Rust tests | `engine/tests/engine_tests.rs` (3,693 L) | 42 `#[test]` functions, 0 `#[ignore]` |
-| KernelSU module | `module/{module.prop,post-fs-data.sh,service.sh,customize.sh,uninstall.sh,action.sh}` | Bootloop guard, config migration, APK install, supervisor, recovery, uninstall |
-| Android Manager | `android/` (13 `.kt` files + Gradle/manifest/resources) | Compose Manager APK `com.garnet.fas.manager` v`3.0.5` (`minSdk=29`, `targetSdk=36`, `arm64-v8a`) |
-| Desktop Perf Lab | `perf-lab/` (15 code/test/config files + 5 synthetic fixtures + PyInstaller `dist/`) | PySide6/PyQtGraph telemetry, A/B/C/D analyzer, Perfetto importer, 10 pytest tests |
-| Tools & releases | `tools/` (7 scripts), `releases/` (21 artifacts: v1.0.0–v3.0.5 ZIP/APK + `GarnetFAS-Source.zip`) | Packaging, icon prep, sample generator, ADB benchmark harnesses |
-| Historical data & docs | `audit/` (10), `benchmarks/` (37), `research/` (5), root `*.md` (7), `docs/` (5) | Historical Dec 12–13 2026 measurements & prior docs |
-| Third-party archive | `AZenith-5.3-2049-56aa3446-Stellars-Beta.zip` (9,981,861 B) | Reference archive at repo root; excluded from `GarnetFAS-Source.zip` |
+| Rust library & daemon | `engine/Cargo.toml`, `engine/.cargo/config.toml`, `engine/src/lib.rs` (25 L), `engine/src/main.rs` (1,396 L) | `garnet-fasd` v`3.1.2` (`opt-level="s"`, `lto=true`, `codegen-units=1`, `strip="symbols"`, `panic="abort"`, deps: `serde`, `serde_json`, `toml`). ELF64 LE DYN AArch64, `1,429,280 B`. `lib.rs` exports 14 `pub mod`s + `monotonic_ms()` |
+| Core types & config | `engine/src/types.rs` (796 L), `engine/src/config.rs` (570 L), `config/garnet-fas.toml` (138 L), `config/games.toml` (14 L) | Serde models, TOML load/save/merge/migration, unique `.tmp.{pid}.{nanos}` atomic writes |
+| Frame observation & eBPF | `ebpf/frame_uprobe.c` (91 L), `ebpf/frame_uprobe.o` (7,944 B), `engine/src/observer/{mod,ebpf_uprobe,surfaceflinger,stats}.rs` | Non-CO-RE uprobe (`24 B` event w/ `x0` `producer_ptr`, `HASH(32)`, `RINGBUF(16 KiB)`), single-FD loader, `DominantProducerTracker`, `1.0 ms` dedup, SF `--latency`/`--timestats`, `ebpf_window`, `DynamicTargetLadder` |
+| Control & arbitration | `engine/src/controller/{mod,classifier,profile_fsm,state_machine}.rs`, `engine/src/arbiter.rs` (603 L) | Bottleneck classifier, `AutoProfileFsm`, `AdpfPidController` / `DiscreteTiers`, `ControllerLogDeduplicator`, `HardwareArbiter` + allowlisted crash backup restore |
+| CPU / GPU / Thermal | `engine/src/cpu/{mod,uclamp,core_ctl}.rs`, `engine/src/gpu/{mod,kgsl}.rs`, `engine/src/thermal/{mod,monitor}.rs` | `sched_setattr` (`0x38`), RT exclusion, `EPERM` backoff, `HotTidTracker`, `find_all_package_pids` (32 cap), OPP/`core_ctl`, KGSL `min_freq` + `NaN` filter, 4-domain thermal EMA/MPC/watts |
+| Macro orchestration | `engine/src/macro_orch/{mod,walt_io,preload,containment,per_app,graphics_api,saturation,charge_guard}.rs` | Live read-only capability probing + library-only actuation helpers (**pending v3.2 runtime wiring**) |
+| Recovery journal | `engine/src/journal.rs` (959 L) | 7-step two-phase JSON journal, `PairedTransaction` w/ recovery intermediates, cross-boot/same-boot recovery, `ErrorSafeMode` |
+| IPC | `engine/src/ipc/{mod,protocol,server}.rs` (2+140+1,091 L) | NDJSON v1 over loopback TCP `127.0.0.1:47621` (256-bit token) + UDS `/data/adb/garnet-fas/run/fas.sock` (`SO_PEERCRED`), bounded read, max 8 clients |
+| Detection & AZenith | `engine/src/game_detection/{mod,detector}.rs` (1+445 L), `engine/src/az_enith/{mod,adapter}.rs` (1+308 L) | `mountinfo` v1/v2 roots, `DisplayStateMonitor`, 4-tier foreground game, 4-signal AZenith ownership probe |
+| Diagnostics | `engine/src/diagnostics/{mod,hardware_audit,logger,recorder}.rs` | Hardware probe, `SelfCpuSampler`, ring logger, CSV/JSON/scorecard session recorder |
+| Rust tests | `engine/tests/engine_tests.rs` (4,344 L) | **48 `#[test]` functions, 0 `#[ignore]`** |
+| KernelSU module | `module/{module.prop,post-fs-data.sh,service.sh,customize.sh,uninstall.sh,action.sh}` | Safe `BOOTCOUNT` parse, `mkdir` supervisor lock, `is_matching_pid`, APK install, recovery, uninstall |
+| Android Manager | `android/` (**12 `.kt` files**; `DiagnosticsScreen.kt` deleted in v3.1.0) | Compose APK `com.garnet.fas.manager` v`3.1.2` (`versionCode=312`, `minSdk=29`, `targetSdk=36`, `arm64-v8a`) |
+| Desktop Perf Lab | `perf-lab/` (15 code/test/config files + 5 synthetic fixtures + PyInstaller `dist/`) | PySide6/PyQtGraph telemetry, legacy IPC v1/v2, ADB bridge, analyzer, 10 pytest tests |
+| Tools, data & releases | `tools/` (7), `releases/` (27 files: v1.0.0–v3.1.2 ZIP/APK + `Source.zip`), `audit/` (10), `benchmarks/` (45 incl. `soak_1h_20261219_121706/`), `research/` (5) | Packaging, icon prep, sample gen, harnesses, historical Dec 12–13 2026 & Dec 19 soak data |
 
-> Full file-by-file inventory with line counts and audit status is in [GARNET_FAS_IMPLEMENTATION_AUDIT.md](GARNET_FAS_IMPLEMENTATION_AUDIT.md).
+> Full file-by-file inventory, bugs, and release hashes are in [GARNET_FAS_IMPLEMENTATION_AUDIT.md](GARNET_FAS_IMPLEMENTATION_AUDIT.md).
 
 ---
 
@@ -74,34 +74,33 @@ Total files under `garnet-fas/` excluding `.agents/`, `target/`, `build/`, `.gra
 ```mermaid
 flowchart TB
     subgraph L5["Layer 5: KernelSU Module (module/)"]
-        PFD["post-fs-data.sh\n(BOOTCOUNT guard, clean sock/pid)"]
+        PFD["post-fs-data.sh\n(safe BOOTCOUNT int, clean sock/pid)"]
         CUST["customize.sh\n(ABI gate, --merge-config, pm install APK)"]
-        SVC["service.sh\n(wait boot, --restore-backup, supervise_daemon)"]
-        UNI["uninstall.sh\n(TERM/KILL, restore, rm owned APK & data)"]
+        SVC["service.sh\n(lockdir, --restore-backup, supervise_daemon)"]
+        UNI["uninstall.sh\n(kill supervisor -> daemon, restore, rm owned APK)"]
     end
-    subgraph L4["Layer 4: Android Manager (com.garnet.fas.manager)"]
-        UI["4 Tabs: Monitor / Tune / Games / System\n(+ orphaned DiagnosticsScreen.kt)"]
-        QS["FasQuickTileService\n(non-active, cycles SystemProfileMode)"]
-        VM["FasViewModel (1 s poll, optimistic epoch)"]
-        IPC_C["IpcClient (TCP 127.0.0.1:47621, token)"]
+    subgraph L4["Layer 4: Android Manager (com.garnet.fas.manager, 12 .kt)"]
+        UI["4 Tabs: Monitor / Tune / Games / System\n(v3.2 macro toggles disabled & badged)"]
+        QS["FasQuickTileService\n(non-active, Closeable IPC, cycles SystemProfileMode)"]
+        VM["FasViewModel (1 s poll, mutationEpoch)"]
+        IPC_C["IpcClient (Closeable TCP 127.0.0.1:47621, token)"]
     end
-    subgraph L3["Layer 3: Rust Daemon (garnet-fasd)"]
-        MAIN["main.rs loop\n(300-400ms active / 500-750ms stable / 2500ms idle)"]
-        IPC_S["ipc/server.rs\n(NDJSON v1: TCP auth + UDS 0660)"]
-        OBS["observer/\n(eBPF + SF latency + TimeStats + stats)"]
-        DET["detector.rs + az_enith/adapter.rs\n(foreground, screen, ownership)"]
-        TH["thermal/monitor.rs + gpu/kgsl.rs\n(4-domain EMA/MPC, watts, KGSL read)"]
-        CTRL["controller/\n(classifier, AutoProfileFsm, AdpfPid/DiscreteTiers)"]
-        ARB["arbiter.rs + SysfsHardwareBackend"]
-        MACRO["macro_orch/\n(probe_macro_capabilities ONLY in live loop)"]
-        JRN["journal.rs\n(open_or_safe_mode at boot; --restore-backup CLI)"]
+    subgraph L3["Layer 3: Rust Daemon (garnet-fasd v3.1.2)"]
+        MAIN["main.rs loop + monotonic_ms()"]
+        IPC_S["ipc/server.rs\n(NDJSON v1, 256-bit token, SO_PEERCRED, <=8 clients)"]
+        OBS["observer/\n(single-FD eBPF + producer lock + 1ms dedup\n-> ebpf_window + SF truth anchor)"]
+        DET["detector.rs + az_enith/adapter.rs"]
+        TH["thermal/monitor.rs + gpu/kgsl.rs"]
+        CTRL["controller/\n(classifier, AutoProfileFsm, AdpfPid/DiscreteTiers, LogDedup)"]
+        ARB["arbiter.rs + SysfsHardwareBackend (allowlisted backup)"]
+        MACRO["macro_orch/ (probe_macro_capabilities ONLY in live loop)"]
+        JRN["journal.rs (open_or_safe_mode at boot; --restore-backup CLI)"]
         REC["diagnostics/recorder.rs + logger.rs"]
     end
     subgraph L1["Layer 1: Linux 5.10 / Android Interfaces"]
-        SYS["uclamp (sched_setattr 0x38), core_ctl/min_cpus,\nKGSL devfreq/min_freq, thermal_zone*, cooling_device*,\npower_supply, cpuset/cpuctl, libgui.so uprobe, SurfaceFlinger"]
+        SYS["sched_setattr 0x38, core_ctl/min_cpus, KGSL min_freq,\nthermal_zone*, cooling_device*, power_supply,\ncpuset/cpuctl, libgui.so uprobe (1 FD), SurfaceFlinger"]
     end
-    PFD --> SVC
-    SVC --> MAIN
+    PFD --> SVC --> MAIN
     UI --> VM --> IPC_C --> IPC_S
     QS --> IPC_C
     IPC_S <-->|"Arc<Mutex<SharedDaemonState>>"| MAIN
@@ -113,133 +112,66 @@ flowchart TB
     SVC --> JRN
 ```
 
-### Layer 1 — Hardware & Kernel Interface Summary
-Full per-node matrix (exact path, R/W, units, owner, permissions, errors, restore) lives in [GARNET_FAS_HARDWARE_INTERFACE_REFERENCE.md](GARNET_FAS_HARDWARE_INTERFACE_REFERENCE.md). Key boundaries:
-- **Live writable by `garnet-fasd`:** per-task `uclamp.min` via `sched_setattr` (`0x38`, `uclamp.max` untouched), optional `/dev/cpuctl/top-app/cpu.uclamp.{min,latency_sensitive}` (default off), big-cluster `core_ctl/min_cpus` (`2..=4`), optional `/sys/class/kgsl/kgsl-3d0/devfreq/min_freq` (default off, gated strictly), daemon self affinity (`sched_setaffinity(0, ...)`) and self `setpriority(PRIO_PROCESS, 0, 10)`.
-- **Read-only:** CPU topology/OPPs/`cpu_capacity`/`scaling_{cur,min,max}_freq`, thermal zones & cooling devices, `power_supply/{battery,usb}`, `backlight`, `/proc/*`, `dumpsys SurfaceFlinger`/`power`/`display`/`activity`/`window`, `getprop`/`__system_property_get`, `getenforce`, `service check SurfaceFlinger`.
-- **Prohibited operations verified absent from executable `engine/src/`:** zero writes to `scaling_max_freq`, `scaling_min_freq`, `scaling_governor`, `thermal_zone*`, `cooling_device*`, `thermal_pwrlevel`, `uclamp.max`, `iostats`, `drop_caches`, `wm size`, `SIGSTOP`, `setenforce`, `mi_thermald`, charge-bypass nodes.
-
-### Layer 2 — Runtime Discovery
-- **CPU policies & clusters (`cpu/core_ctl.rs:8-55, 200-346`):** Scans `cpufreq/policy*` (lexicographic sort bug: `policy10` before `policy4`) and `cpu0..cpu15` (skips offline CPUs). Splits little/big using `cpu_capacity` midpoint (`"verified_sysfs"`, ignores `related_cpus`), else `cpuinfo_max_freq` midpoint (`"partial"`), else `id < 4` / `id >= 4` (`"fallback_default"`). Intersects `/dev/cpuset/top-app/cpus` when present. Re-probes WALT policies every `5 s` (first 120 s or while `!walt_available`) then `30 s` (`main.rs:339-364`).
-- **OPPs (`core_ctl.rs:173-188`, `gpu/kgsl.rs:10-55`):** Big cluster reads `policy{big_cores[0] ?? 4}/scaling_available_frequencies` (fallback: 13-step SM7435 A78 table `691.2–2400 MHz`). KGSL reads `/sys/class/kgsl/kgsl-3d0/devfreq/available_frequencies` (no fallback OPP table).
-- **Cgroup mounts (`game_detection/detector.rs:9-62`):** Parses `/proc/self/mountinfo` for `cgroup2` and `cgroup` (`cpuset`, `cpu`). Known bug: `mount_root` overwritten in hybrid v1+v2; dead `else if` at line `48`.
-- **Foreground app 4-tier fallback (`detector.rs:236-429`):** (1) AZenith `gameinfo`, (2) hardcoded `/data/adb/.config/AZenith/app_status` (`focused_app <pkg> <pid>`, ignores `cfg.azenith.config_dir`!), (3) `top-app/cgroup.procs` or `tasks` skipping `oom_score_adj > 0` and preferring main process over `:subprocess`, (4) if `!azenith.running`, `dumpsys activity activities` / `window displays` + `pidof <pkg>`.
-- **Screen state (`detector.rs:127-227`):** `DisplayStateMonitor` caches `5 s`, re-queries `dumpsys power` (fallback `dumpsys display`) immediately if backlight brightness changes. Never maps brightness `0` alone to `Off`.
-- **Thermal & battery (`thermal/monitor.rs:106-192, 285-344, 462-479`):** Scans `/sys/class/thermal/{thermal_zone*,cooling_device*}`, skips `mode=disabled`, maps `cpu*` (excl. `cpu_therm`), `gpuss*`, `quiet_therm`, `battery`/`batt_therm` (overridden by `/sys/class/power_supply/battery/temp`). Reads battery `capacity`/`status`/`current_now`/`voltage_now` and `usb/online`.
-- **AZenith ownership (`az_enith/adapter.rs:19-98`):** 4 signals: module dir without `disable`, `persist.sys.azenith.state == "running"`, `/proc/*/cmdline` substring `sys.azenith-service`/`sys.azenith-appmonitoring`, `{config_dir}/API` entry mtime `<= 300 s`. Any positive → `Coexistence`; none + `read_dir` error → `UnknownOwnership`; none + clean → `Standalone`.
-
-### Layer 3 — Rust Daemon (`garnet-fasd`) Execution Model
-- **CLI flags (`engine/src/main.rs:69-119`):** `--config`, `--games`, `--restore-backup` (`--journal-path`, `--backup-path`), `--merge-config` (`--defaults-config`, `--defaults-games`), `--check`. Note: `parse_arg` (`912-914`) uses `windows(2)` without `--flag=val` support.
-- **Startup (`main.rs:121-325`):** (1) load TOMLs (silent default fallback on error); (2) `RingLogger` (400 lines, `<diagnostics_dir>/garnet-fasd.log`, no rotation); (3) legacy `recover_from_crash_backup(LEGACY_BACKUP_PATH)`; (4) `JournalManager::open_or_safe_mode(DEFAULT_JOURNAL_PATH)` (**note: does NOT call `recover_journal_file` on startup!**); (5) probe macro caps, AZenith ownership, hardware audit, eBPF cap; (6) generate fresh IPC token (fallback `"gfas_fallback_token"` on error) + provision app token (spawns 60 s retry thread if app dir absent); (7) optional daemon little affinity & nice `+10`; (8) spawn IPC servers (TCP + Unix, 1 OS thread per connection); (9) construct observers, `GpuMonitor`, `ThermalMonitor`, `FasController` (`error_safe_mode` latched once at startup), `AutoProfileFsm`, `DisplayStateMonitor`, `HardwareArbiter`, `SessionRecorder`, `SelfCpuSampler`, `AzInotifyWaiter`.
-- **Threading & shared state:** Main control thread + optional unjoined 60 s token-retry thread + unbounded per-connection IPC threads + optional `gfas-ebpf` ringbuf consumer thread. Shared state protected by `Arc<Mutex<SharedDaemonState>>` (held across disk I/O during IPC writes). Cancellation via `shutdown: Arc<AtomicBool>` and static `SIGNAL_SHUTDOWN` (`SIGINT`/`SIGTERM`). No channels.
-- **Main loop cadence (`main.rs:865-886`):** `Idle`: `2500 ms` (via `AzInotifyWaiter`, aarch64 raw syscall `26`/`27`); `static_session || cap_locked || target_fps <= 60`: `1000 ms`; active boost (`CpuRequest|GpuRequest|BalancedRequest|Recovery`): `base_poll.clamp(300, 400)`; `ThermalLimited`: `750 ms`; `Stable|Observing`: `base_poll.clamp(500, 750)`; `ErrorSafeMode`: `1000 ms`.
-- **Shutdown (`main.rs:889-903`):** sets `shutdown=true`, disables TimeStats, deactivates eBPF, stops recorder (writes scorecard), calls `backend.restore_all()` (errors ignored), writes `/data/adb/garnet-fas/run/intentional_stop` = `"1\n"`, removes Unix socket & PID file. Does not join background threads.
-
-### Layer 4 — Android Manager (`com.garnet.fas.manager`)
-- 4 active tabs (`MainActivity.kt:224-229`): **Monitor** (`DashboardScreen`), **Tune** (`PerformanceScreen`), **Games** (`GamesScreen`), **System** (`SystemScreen`). **`DiagnosticsScreen.kt` (297 L) is orphaned/unreachable.**
-- `FasViewModel`: foreground `ON_START` polling every `1000 ms`, secondary fetches on cold start (double-fetch bug: 12 calls instead of 6) and on Games/System tab tap, optimistic UI mutations guarded by `mutationEpoch`.
-- `IpcClient`: cleartext TCP `127.0.0.1:47621`, reads `filesDir/ipc.token` directly (no `su`), `2 s` connect / `3 s` read timeout, 1-shot retry with token reload.
-- `FasQuickTileService`: non-active `TileService` (`BIND_QUICK_SETTINGS_TILE`, `QS_TILE`, no `ACTIVE_TILE`), cycles `SystemProfileMode` only (never promotes `ActivationTier`).
-- **Notifications:** `POST_NOTIFICATIONS` absent; `enable_profile_notifications` is unused in both Rust and Kotlin.
-
-### Layer 5 — KernelSU Module (`module/`)
-- `module.prop`: `id=garnet_fas`, `version=v3.0.5`, `versionCode=305`. Zero `system/` overlays.
-- Runtime dir: `/data/adb/garnet-fas/{config,run,diagnostics/sessions}`.
-- Boot sequence: `post-fs-data.sh` (BOOTCOUNT > 2 disables module, cleans stale `fas.sock` & PID) → `service.sh` (waits `sys.boot_completed=1`, resets `BOOTCOUNT=0`, device gate `garnet`/`23122PCD1G`, waits AZenith up to 10 s, retries APK install, copies missing TOMLs, `chmod 0755`, stops prior PID, runs `--restore-backup`, spawns background `supervise_daemon()` with `2→5→15→30 s` backoff halting into `ErrorSafeMode` after 5 crashes in 300 s).
-- `customize.sh`: aborts on non-`arm64-v8a`, runs `--merge-config`, installs/updates `apk/GarnetFASManager.apk`, writes `manager_owned` if freshly installed.
-- `uninstall.sh`: writes `intentional_stop`, `TERM` (3 s) then `KILL` on daemon PID, runs `--restore-backup` + legacy `awk` fallback, uninstalls APK only if `manager_owned`, deletes `/data/data/com.garnet.fas.manager/files/ipc.token` and `rm -rf /data/adb/garnet-fas`.
+### Key Runtime Layers
+- **Layer 1 (Interfaces):** See [GARNET_FAS_HARDWARE_INTERFACE_REFERENCE.md](GARNET_FAS_HARDWARE_INTERFACE_REFERENCE.md). Zero executable writes to `scaling_max_freq`, `scaling_min_freq`, `scaling_governor`, `thermal_zone*`, `cooling_device*`, `thermal_pwrlevel`, `uclamp.max`, `iostats`, `drop_caches`, `wm size`, `SIGSTOP`, `setenforce`, `mi_thermald`, or charge bypass.
+- **Layer 2 (Discovery):** CPU clusters via `cpu_capacity` midpoint (fallback `cpuinfo_max_freq`, then 4+4), OPPs from `policy{big}/scaling_available_frequencies` and KGSL `available_frequencies`, WALT policy re-probe (`5 s` early / `30 s` steady), cgroup v1/v2 `mountinfo` (`v1_root`/`v2_root` split in v3.1.0), 4-tier foreground game detection (`cfg.azenith.config_dir` honored), 4-signal AZenith ownership probe (`Standalone` / `Coexistence` / `UnknownOwnership`), 4-domain thermal + battery discovery.
+- **Layer 3 (Daemon `main.rs`, 1,396 L):** Single main control loop + optional unjoined 60 s token-retry thread + max-8 concurrent IPC threads + optional `gfas-ebpf` `poll(50 ms)` consumer thread (joined in `Drop`). Uses `monotonic_ms()` for watchdog, log dedup, PID/SF/policy timers, ladder, and thermal stale checks (note: `display_mon.query`, `profile_fsm.evaluate`, `controller.step`, `self_cpu.sample_pct` still receive wall-clock `loop_start`). Active loop cadence: `2500 ms` idle (`AzInotifyWaiter`), `1000 ms` static/cap-locked/`<=60 FPS`/`ErrorSafeMode`, `750 ms` thermal, `300–400 ms` boost, `500–750 ms` stable/observing (capped `500 ms` when eBPF silent).
+- **Layer 4 (Android Manager, 12 `.kt` files):** 4 tabs (`Monitor`, `Tune`, `Games`, `System`; `DiagnosticsScreen.kt` deleted in v3.1.0). All unwired macro/per-app toggles disabled and badged `"Pending v3.2 Runtime Wiring"`. `IpcClient` is `Closeable`; `FasQuickTileService` uses `.use {}` and cycles `SystemProfileMode` only (never promotes `ActivationTier`). No `POST_NOTIFICATIONS`.
+- **Layer 5 (KernelSU Module):** `id=garnet_fas`, `version=v3.1.2`, `versionCode=312`, zero `system/` overlays. `post-fs-data.sh` parses `BOOTCOUNT` safely (disables on 3rd incomplete boot). `service.sh` uses `mkdir` supervisor lock, `is_matching_pid`, `intentional_stop`, `--restore-backup`, and `2→5→15→30 s` backoff halting at 5 crashes/300 s. `uninstall.sh` kills supervisor before daemon, restores, uninstalls owned APK, and removes `/data/adb/garnet-fas`.
 
 ---
 
-## 4. Universal ADPF Engine Deep Dive
+## 4. Universal ADPF Engine Deep Dive (v3.1.2)
 
 ### 4.1 Three-Tier Frame Observation
-1. **Tier 1 — Dual-Plane eBPF Uprobe (`ebpf/frame_uprobe.c`, `observer/ebpf_uprobe.rs`) — *Implemented (C-2 fixed in v3.0.4; C-3 & new edge cases open), Multi-PID/5.10 runtime unverified post-v3.0.3*:**
-   - Non-CO-RE `SEC("uprobe/queue_buffer")` hooking `/system/lib64/libgui.so` (`BufferQueueProducer::queueBuffer` primary → `Surface::queueBuffer` secondary fallback via `try_fallback_symbol`; `.dynsym` + `PT_LOAD` file offset `st_value - p_vaddr + p_offset`), legacy `SEC("maps")`: **`target_pid_map` (`BPF_MAP_TYPE_HASH` (1), 4→4, `max_entries=32`)** + `frame_events` (`BPF_MAP_TYPE_RINGBUF`, 16 KiB), license `"Apache-2.0"`.
-   - Raw `syscall()` loader (`SYS_BPF=280`, `SYS_PERF_EVENT_OPEN=241`, `cfg(target_arch = "aarch64")`-guarded), 64 B `BPF_MAP_CREATE` (`map_name` @ offset `28..44`), `BPF_PROG_TYPE_KPROBE=2`, `SHT_REL` `lddw` fd patching, **all-CPU `perf_event_open` attach** via `/sys/devices/system/cpu/online` (`parse_online_cpus_list`, `ebpf_uprobe.rs:304-334, 1216-1256` — **fixes C-2**!), `BPF_MAP_DELETE_ELEM`/`UPDATE_ELEM` diffs against `find_all_package_pids` (`/proc` scan refreshed at `500 ms` while silent and every `3 s`), `mmap` ringbuf consumer thread `"gfas-ebpf"` pinned to little cores (8 ms idle sleep, 512-entry `VecDeque`).
-   - **v3.0.5 Truth-Gated Watchdog (`ebpf_uprobe.rs:17-19, 642-670`):** `EbpfWatchdog::check_corroborated_fallback` (`2500 ms` threshold, gated on `sf_observed_fps >= 15.0 || sf_new_frames >= 8`, SF polled at `900 ms` during silence), `reset_grace` on late subprocess PID spawn (`ebpf_uprobe.rs:831`), `fallback_was_watchdog` auto re-arm on next game session (`main.rs:458-485`).
-   - **Remaining open bugs:** (a) **C-3 still open** — `main.rs:543-547, 724, 773-788` discards `_ts` and feeds `sf_observer.samples()` into `compute_frame_metrics` (double-computed at `607` & `780`!) while labeling `EbpfQueueBufferSubmission`; (b) uncapped `>32` PIDs incl. noise subprocesses with ignored `sys_bpf` errors (`ebpf_uprobe.rs:1038, 1049`, `uclamp.rs:496-534`); (c) `3000 ms` PID refresh > `2500 ms` watchdog timeout on same-package PID change; (d) stale SF ring buffer can defeat truth anchor; (e) silent partial CPU attach failure, FD leak on `CString` error (`1206-1207`), `"Apache-2.0"` license, silent ringbuf/`VecDeque` drops.
-2. **Tier 2 — SurfaceFlinger `--latency` (`observer/surfaceflinger.rs:5-329`) — *Implemented, Mock-verified, Hardware-dependent*:**
-   - `dumpsys SurfaceFlinger --list` → prefers `SurfaceView[...](BLAST)` matching `package`, excludes `ActivityRecord*`/`Background for `/`Bounds for `. Polls `dumpsys SurfaceFlinger --latency <layer>`. Accepts refresh period `4–50 ms` (20–250 Hz); filters `actual == 0 || actual >= i64::MAX`. `drain_new_intervals_ms` keeps `0.1 < dt <= idle_gap_threshold_ms`. Static session: `>= 2000 ms` elapsed and `< 3` arrivals.
-3. **Tier 3 — SurfaceFlinger `--timestats` Fallback (`observer/surfaceflinger.rs:334-619`) — *Implemented, Mock-verified, ROM-dependent*:**
-   - Entered when `!ebpf_obs.active && latency_fail_streak >= 3` (`main.rs:496-533`). Runs `--timestats -clear -enable`, polls `--timestats -dump -clear`, re-probes latency every `15 s`. Expands `presentToPresent` histogram (hard `<= 250 ms`, `.min(240)` cap per bin!), aliases `low_0_1pct_fps = low_1pct_fps`, reuses full histogram for `fast_*`, labels `Measured` despite quantization.
+1. **Tier 1 — Dual-Plane eBPF Uprobe (`ebpf/frame_uprobe.c`, `observer/ebpf_uprobe.rs`, `main.rs`) — *Implemented, C-2 & C-3 resolved; `producer_ptr`/single-FD v3.1.2 pending live soak*:**
+   - Hooks `/system/lib64/libgui.so` `BufferQueueProducer::queueBuffer` (`STT_FUNC` + `PF_X` validated) with `Surface::queueBuffer` secondary fallback (`try_attach` tries all candidates; `try_fallback_symbol` preserves real errors & `fallback_was_watchdog=true`).
+   - `target_pid_map`: 32-entry `BPF_MAP_TYPE_HASH` (validated `map_type=1, key=4, value=4`), populated via `find_all_package_pids` (`uclamp.rs:515-590`: excludes `:push*`, `:remote*`, `:sandboxed_process*`, `:webview*`; prioritizes `primary_pid` > base > `:unity`/`:game`/`:render`).
+   - **Single-FD attach (v3.1.2):** `select_single_uprobe_cpu` (`ebpf_uprobe.rs:380-386, 1487-1505`) opens one `perf_event_open` FD (prefers CPU 0) so Linux `5.10.272-gki` registers one global `local_trace_uprobe` consumer instead of 8 duplicate traps.
+   - **24 B `frame_submit_event` (v3.1.2):** `{ timestamp_ns, pid, tid, producer_ptr = ctx->regs[0] }`. Consumer thread `"gfas-ebpf"` uses `poll(ringbuf_fd, POLLIN, 50)` (v3.1.1), runs `DominantProducerTracker` (2.0 s window, 1.5 s stale re-lock, 1024 cap) *before* `EBPF_MIN_FRAME_GAP_NS = 1_000_000` (`1.0 ms`) dedup.
+   - **Real fast-plane window (v3.1.0, C-3 FIXED):** `main.rs:598-608, 681-691, 890-906` feeds `ebpf_window: VecDeque<i64>` into `compute_frame_metrics_from_timestamps` (`EbpfQueueBufferSubmission`), overlaying SF truth-anchor metadata (`display_refresh_hz`, `late_fence_ratio`, `avg_render_to_present_ms`) without replacing eBPF intervals.
+   - **Truth-gated watchdog (v3.0.5/v3.1.0):** `EbpfWatchdog::check_corroborated_fallback` (`2500 ms`, `sf_fps>=15.0 || sf_new_frames>=8` gated on *fresh* SF frames only at `main.rs:719-725`); SF anchor relaxes `900 → 4500 ms` and PID scan `1000 → 3000 ms` when `ebpf_healthy_active`.
+   - **Remaining eBPF edge cases:** stale re-lock hijack on single overlay frame (`ebpf_uprobe.rs:461-466`), raw `producer_ptr` without `pid` key / 1024-entry window truncation, no kernel-side dedup or drop counter (`frame_uprobe.c:79-87`), `"Apache-2.0"` license, 1 dropped inter-batch interval/tick in CSV (`main.rs:832-836`), transient re-arm clears `fallback_was_watchdog` (`main.rs:485-512`).
+2. **Tier 2 — SurfaceFlinger `--latency` (`observer/surfaceflinger.rs:5-329`):** Prefers `SurfaceView[...](BLAST)` matching `package`; validates `4–50 ms` refresh period; ignores `actual == 0 || actual >= i64::MAX`.
+3. **Tier 3 — SurfaceFlinger `--timestats` Fallback (`observer/surfaceflinger.rs:334-619`):** Entered on `latency_fail_streak >= 3` (no longer incremented on SF errors while eBPF is active). Re-probes latency every `15 s`. `.min(240)` bin cap and aliased `low_0_1pct_fps`.
 
-### 4.2 Bottleneck Classifier (`controller/classifier.rs:28-141`)
-Stateless classifier returning `(BottleneckClass, BottleneckSignals)`:
-1. Flags: `single_core_sat` (`max_big >= single_core_sat_pct`), `cpu_sat` (`big >= 72 || total >= 75 || single_core_sat`), `little_sat` (`>= 82`, unused in primary), `gpu_sat` (`available && (util >= 76 || (cur >= 0.9*max && util >= 62))`), `thermal_warning` (`Unavailable || any domain >= warn`), `hw_thermal_throttled` (`throttling_active || pwrlevel > 0 || !vendor_cap_reasons.is_empty()`).
-2. Primary order: `ThermalLimited` (`throttling_active || pwrlevel > 0 || thermal_warning`; note `vendor_cap_reasons` omitted!) → `Unknown` (`Unavailable || samples < 8`) → `Stable` (miss `<= 0.08 - 0.05*sens` AND p95 `<= budget*(1.28 - 0.14*sens)`, fast window preferred) → if stressed: `(cpu_sat, gpu_sat)` maps to `CombinedCpuGpu` / `CpuBound` / `GpuBound`; `(false, false)` checks late-fence GPU heuristic (`late_fence >= 0.25 && gpu >= 58 && max_big < 65` → `GpuBound`), else `big >= 45 || var > 4.0` → `MemoryOrBandwidthLimited`, else fallback `CpuBound`.
-3. Anti-CPU-boost when GPU-bound lives in `state_machine.rs`: `gpu_tdp_conserve` freezes positive PID integral, caps Tier 1 to `big_migration_floor`, sets Tier 2/3 caps `Some(0)`, pins `big_min_cpus = 2`.
-
-### 4.3 Hot Thread Discovery & Uclamp Actuation (`cpu/uclamp.rs`)
-- Static anchors (`49-67`): Tier 1 (`UnityMain`, `RenderThread`, `GameThread`, `RHIThread`, `FEngineLoop`, `Godot`, `SDLThread`), Tier 2 (`UnityGfxDeviceW`, `RenderWorker`, `GLThread`, `Vulkan`, `HWUI`), Tier 3 (`Job.Worker`, `TaskGraph`, `WorkerThread`), plus noise filter (`34-47`), generic gate (`MainThread`, `NativeThread` blocked unless `enable_experimental_engines`), `per_game_critical` (checked *after* Tier 2/3 — bug!).
-- `HotTidTracker` (`156-285`): `4000 ms` cadence, `>= 12%` Tier 1 / `>= 7%` Tier 2, 2-window streak, assumes `USER_HZ=100`. **Bug (`uclamp.rs:254, 742-744`):** promoted TIDs are skipped from `hot_samples`, so `promoted.retain` drops them next window, defeating the 2+2 cap.
-- `start_ticks` validation (`692-703`) prunes dead/reused TIDs during active ticks, **but** `tracked_tids` is not cleared on `primary_pid` change (`705-708`) and `restore_task_uclamp_tracked` (`978-990`) does not verify `start_ticks` before restoring.
-- Actuation: `#[repr(C)] SchedAttr` (56 B), `SYS_SCHED_SETATTR=274` (aarch64-only number), `sched_flags = 0x38` (`KEEP_POLICY | KEEP_PARAMS | UTIL_CLAMP_MIN`), `uclamp.max` untouched. Periodic read-back only every 8th call (`809-810`). No RT-thread exclusion. `EINVAL` retries once clamped to `cur_max`; `EPERM` has no backoff.
-
-### 4.4 Controller, Thermal & KGSL Overview
-Detailed equations are in [GARNET_FAS_MATH_AND_CONTROL_LAWS.md](GARNET_FAS_MATH_AND_CONTROL_LAWS.md). Key behavioral notes:
-- `AdpfPidController` includes **P + I + D** (unfiltered `d_err`, no `dt`), asymmetric attack/decay gains, Jank Surge (`+180*sens`, cap `240`, decay `0.85`, 2-tick streak gate, **not** gated on `gpu_bound`), Anti-Bounce Hold (`8000 ms`), OPP snap (`±24` hysteresis).
-- **Bug (`state_machine.rs:618-629`):** in `AdpfPid` mode, `gpu_opp_boost_steps` increments up to 4 on `GpuBound`/`CombinedCpuGpu` and **never decrements on `Stable`**!
-- **Thermal:** `ThermalStage` has 3 variants only (`Nominal`, `PredictiveSoftTaper`, `HardThermalLimited`; `stage2_supported=false`). `cpu_critical_temp_c`, `gpu_critical_temp_c`, and `recovery_hysteresis_c` are unused in `monitor.rs` (hysteresis lives in `state_machine.rs:415-443`).
-- **Battery power (`monitor.rs:67-104`):** `P_battery = V_battery × I_battery` (whole-device discharge wattage, **not** SM7435 SoC package TDP); returns `0.0` when charging/full. Not coupled to KGSL floor lifting.
-- **KGSL floor lifting (`state_machine.rs:900-920`, `kgsl.rs:104-123`):** requires 13 simultaneous guards (`allow_gpu_min_freq && coupled_gpu_eligible && Standalone && kgsl_floor_available && !opps.is_empty() && Nominal && Measured && gpu_max_c < 70.0 && !azenith.running && gpu_opp_boost_steps > 0 && !eco_active && !lite_mode && !cap_locked`). Bug: `kgsl.rs:110-112` skips write when `thermal_pwrlevel > 0` without actively restoring prior `min_freq`.
+### 4.2 Controller, Thread Discovery, Thermal & KGSL Highlights
+- **Classifier (`controller/classifier.rs`):** Stateless; adaptive `miss_threshold = 0.08 - 0.05*s`, `p95_limit = budget*(1.28 - 0.14*s)`.
+- **`AdpfPidController` (`controller/state_machine.rs`):** Asymmetric P+I+D (no `dt`), Jank Surge (`+180*s`, cap `240`, decay `0.85`, 2-tick streak, now gated on `!gpu_bound` in v3.1.0!), Anti-Bounce Hold (`8000 ms`), **GPU step decay on `Stable` (H-6 fixed in v3.1.0)**, cadence guard now uses `effective_target <= 60` (`state_machine.rs:516, 822`). Inside `build_plan()`, `applied <= requested` holds (note `arbiter.rs:525, 594` overwrites `applied` with cached `last_min` on EPERM/error!).
+- **Hot threads & uclamp (`cpu/uclamp.rs`):** Empty pattern guard fixed, `per_game_critical` checked before Tier 2/3, RT exclusion (`SCHED_FIFO`/`SCHED_RR`, not `SCHED_DEADLINE`), `15 s` `EPERM` backoff, `primary_pid` switch restores+clears `tracked_tids`, `should_restore_tracked_tid` checks `start_ticks` (bypassed if `0`). Residual: `HotTidTracker` RT/unreadable slot leak, no immediate post-write read-back, `USER_HZ=100`, `EINVAL` retry storm when capped `< requested_min`.
+- **Thermal & battery (`thermal/monitor.rs`):** EMA `alpha=0.35`, clamp `[-5, +5]`, lookahead `4.0 s`, margin `3.5 °C`, Stage 0/1/3 (`stage2_supported=false`). Stale check now requires `>= 120 s` AND `>= 8 °C` CPU swing or `>= 3 W` power swing. Residual: `battery_status="Charging"` with positive `current_now` during net drain still returns `0.0 W` until integer `%` drops.
+- **KGSL (`gpu/kgsl.rs`):** `NaN` filter fixed; `thermal_pwrlevel > 0` calls `guard.restore_path(&path)` inside `kgsl.rs:112-115` (**bypassed** by `arbiter.rs:582` when `state_machine.rs:932` sets `gpu_min_freq_hz = None`!). `arbiter.rs:579-580` enforces `OwnershipMode::Standalone` for KGSL.
 
 ---
 
-## 5. IPC Protocol & Permission Architecture
+## 5. Master Feature Status Matrix (v3.1.2)
 
-- **NDJSON v1 (`PROTOCOL_VERSION=1`)** over:
-  - TCP `cfg.general.ipc_tcp_bind` (default `127.0.0.1:47621`, `require_auth=true`, token auth, no loopback enforcement)
-  - Unix socket `/data/adb/garnet-fas/run/fas.sock` (`chmod 0660`, `require_auth=false`, no `SO_PEERCRED`)
-- **24 `IpcRequest` variants** (`ipc/protocol.rs:17-78`): `auth`, `ping`, `get_snapshot`, `get_config`, `set_operating_mode`, `set_profile`, `update_profile_tuning`, `set_azenith_respect`, `get_games`, `upsert_game`, `get_logs`, `get_sessions`, `get_session_scorecards`, `set_control_mode`, `set_ebpf_enabled`, `set_activation_tier`, `set_system_profile_mode`, `set_disable_all_tweaks`, `set_macro_config`, `get_journal_status`, `get_macro_capabilities`, `get_hardware_report`, `export_diagnostic_report`, `safe_disable`.
-- **Android client sends 21/24** (never calls `set_azenith_respect`, `get_journal_status`, `get_macro_capabilities`).
-- **Perf Lab client sends 7/24** (`auth`, `ping`, `get_snapshot`, `get_logs`, `get_hardware_report`, `set_operating_mode`, `set_profile`).
-- **No handler checks `ActivationTier`, `OwnershipMode`, or `ErrorSafeMode`.** `set_azenith_respect` forces `respect_thermalcore=true`; `set_macro_config` forces `charge_hold_enabled=false`; `set_activation_tier` silently flips `operating_mode = Disabled → Adaptive` when choosing `Controlled`/`Autonomous`.
-
----
-
-## 6. Master Feature Status Matrix (Source-Verified)
-
-| Feature | Config Key | Live Runtime Status | Tier / Mode / Ownership Required | Recovery | Tests | Device Validated |
-|---|---|---|---|---|---|---|
-| Frame obs: SF `--latency` | `observer.use_surfaceflinger` | **Implemented** | Any (read-only) | N/A | Mock-verified (2 parse tests) | Unverified (v3.0.x); historical v1.0.0 |
-| Frame obs: SF `--timestats` | fallback on 3 fails | **Implemented** (distorted bins) | Any (read-only) | `--timestats -disable` | Mock-verified (1 parse test) | Unverified |
-| Frame obs: Dual-plane eBPF | `observer.use_ebpf_uprobe` | **Implemented (C-2 FIXED in v3.0.4; C-3 SF-metrics bug + >32 PID/refresh edges open)** | Any (read-only) | `Drop`/ioctl disable + auto re-arm | Mock-verified (ELF/multi-PID/watchdog) | v3.0.3 attached & tripped 1.5 s watchdog; v3.0.5 unverified on device |
-| `AdpfPidController` + Jank Surge | `general.control_mode` | **Implemented** | `Controlled`/`Autonomous`, `Adaptive`, not `MonitorOnly`/`Disabled` | `reset_actuation()` | Mock-verified | Unverified |
-| Legacy `DiscreteTiers` | `general.control_mode` | **Implemented** | Same | Same | Partially tested | Unverified |
-| Anti-Bounce Hold (`8000 ms`) | `hardware.enable_anti_bounce_hold`, `placement_hold_ms` | **Implemented** | Same + `!eco && !cap_locked` | Cleared on expiry/thermal/exit | Mock-verified (no expiry test) | Unverified |
-| Dynamic FPS Ladder `[30,45,60,90,120]` | per-game `target_fps` | **Implemented** | Any | Resets on game change | Mock-verified (60/120 only) | Unverified |
-| Per-task `uclamp.min` (`0x38`) | `hardware.allow_task_uclamp` | **Implemented** (`HotTidTracker` cap bug) | Same | `SysfsSnapshotGuard` (no `start_ticks` on restore) | Mock-verified (no real syscall) | Unverified (v3.0.x) |
-| Top-app cgroup `uclamp` | `hardware.allow_cgroup_uclamp` (default `false`) | **Implemented** | Same + `top_app_uclamp_cap > 0` | `SysfsSnapshotGuard` | Mock-verified | Unverified |
-| `core_ctl` big min floor | `hardware.allow_core_ctl_min_cpus` | **Implemented** | Same + `core_ctl_available` or fallback | `SysfsSnapshotGuard` | Mock-verified (no real write) | Unverified |
-| KGSL `min_freq` floor lift | `hardware.allow_gpu_min_freq` (default `false`) | **Implemented** (13 guards; step never decays in `AdpfPid`; no `pwrlevel>0` release) | `Autonomous` + `Standalone` + `Nominal` + `<70°C` | `SysfsSnapshotGuard` | Empty-dir probe only | Unverified |
-| 4-domain thermal EMA/taper | `thermal.*` | **Implemented** (stale bug on quantized temps) | Always read | Read-only | Mock-verified | Unverified |
-| Battery wattage & scorecards | `general.record_sessions` | **Implemented** (`V×I` heuristic) | Active game | N/A | Mock-verified | Unverified |
-| Daemon affinity / nice `+10` | `daemon_little_affinity`, `daemon_nice_10` (default `false`) | **Implemented** | Startup only | Process exit | Untested | Unverified |
-| Two-phase `recovery_journal.json` | N/A | **Implemented (CLI `--restore-backup` only; NOT run at daemon boot or live writes!)** | CLI / tests | 7-step + `ErrorSafeMode` | Mock-verified (paired crash bug) | Unverified |
-| `AutoProfileFsm` | `activation_tier`, `system_profile_mode` | **Implemented** (arg `battery_saver=false` hardcoded in `main.rs:712`) | `Autonomous` + `Auto` | Micro release on switch/off | Mock-verified | Unverified |
-| WALT tuning | `macro_orch.enable_walt_tuning` | **Documentation-only / Library-only** (no presets, no `main.rs` caller!) | Intended: `Standalone` | Journal helper only | Reprobe only | Unsupported live |
-| UFS `read_ahead_kb` | `macro_orch.enable_ufs_tuning` | **Documentation-only / Library-only** (no `main.rs` caller!) | Intended: `Standalone` | Journal helper only | Untested | Unsupported live |
-| Advisory game preload | `macro_orch.enable_game_preload` | **Documentation-only / Library-only** (NO `posix_fadvise` syscall, no `main.rs` caller!) | Intended: `Standalone` | Advisory | Budget/abort closure tests | Unsupported live |
-| Thread priority (`nice -6`, `ioprio`) | `macro_orch.enable_thread_priority` | **Documentation-only** (only `policy == 0` predicate!) | N/A | None | Untested | Unsupported live |
-| BG CPU contention | `macro_orch.enable_bg_contention_mgmt` | **Documentation-only / Library-only** (no `main.rs` caller!) | Intended: `Standalone` | Journal helper only | Math helper only | Unsupported live |
-| Per-app ANGLE driver | `games[].gl_driver` | **Documentation-only / Library-only** (no `main.rs` caller!) | Intended: `Standalone` | Paired helper only | Helper tests only | Unsupported live |
-| Global HWUI override | `macro_orch.enable_hwui_renderer_override`, `hwui_renderer` | **Documentation-only / Library-only** (no `main.rs` caller; `__UNSET__` errors on restore!) | Intended: `Standalone` | Fails on `__UNSET__` | Partial mock | Unsupported live |
-| GameManager downscale | `games[].gamemanager_downscale` | **Documentation-only / Library-only** (no apply/restore/caller!) | Intended: `Standalone` | None | Parser/validator only | Unsupported live |
-| DND / Refresh override | `games[].dnd_during_game`, `display_refresh_override_hz` | **Documentation-only / Library-only** (no `main.rs` caller; `display_refresh_override_hz` unused!) | Intended: `Standalone` | Helper only | Untested | Unsupported live |
-| Low-Boost Scheduling Mode | `games[].lite_mode` | **Implemented** (`0.5× uclamp.min`, `big=2`, no GPU lift) | Active game | Cleared on exit | Mock-verified | Unverified |
-| Display saturation (txn 1022) | `macro_orch.enable_saturation_override` | **Unsupported / Locked** (no txn 1022 code) | Hard-locked | N/A | 1 probe test | Unsupported |
-| Charge Guard | `macro_orch.charge_hold_enabled` | **Unsupported / Locked** (read-only `.exists()`; IPC forces `false`) | Hard-locked | N/A | 1 probe test | Unsupported |
-| Stage 2 thermal (`scaling_max_freq`) | N/A | **Unsupported** (`stage2_supported=false`) | Hard-locked | N/A | Checked via flag | Unsupported |
-| Profile notifications | `general.enable_profile_notifications` | **Documentation-only** (no Android permission/code) | N/A | N/A | Untested | Unsupported |
+| Feature | Config Key | Live Runtime Status | Device Validation Status |
+|---|---|---|---|
+| SF `--latency` | `observer.use_surfaceflinger` | **Implemented** | Validated in v3.0.3 37.7-min soak (99.82%) |
+| SF `--timestats` | fallback (`streak >= 3`) | **Implemented** (bin distortion) | Observed in v3.0.3 soak (0.18%) |
+| Dual-plane eBPF | `observer.use_ebpf_uprobe` | **Implemented** (v3.1.2 single-FD, `producer_ptr`, `1.0 ms` dedup, `ebpf_window`) | v3.0.3 attached & tripped 1.5 s watchdog; v3.1.2 unverified in soak archive |
+| `AdpfPidController` + Jank Surge + Hold | `general.control_mode` | **Implemented** (H-6 fixed; `!gpu_bound` surge gate) | Exercised in v3.0.3 soak (`1.07%` active; 98.63% thermal-limited) |
+| Per-task `uclamp.min` (`0x38`) + `HotTidTracker` | `hardware.allow_task_uclamp` | **Implemented** (H-8 fixed; RT excl; H-7 partial) | Exercised in v3.0.3 soak (`max 539`) |
+| Top-app cgroup `uclamp` | `hardware.allow_cgroup_uclamp` (`false`) | **Implemented** (v1 path hardcoded) | Unverified |
+| `core_ctl` big floor (`2..=4`) | `hardware.allow_core_ctl_min_cpus` | **Implemented** | Exercised in v3.0.3 soak (`0.84%` `>2`) |
+| KGSL `min_freq` | `hardware.allow_gpu_min_freq` (`false`) | **Implemented** (`Standalone` + 13 guards; `pwrlevel>0` restore bypassed) | Off in soak (`0%`) |
+| 4-domain thermal EMA/taper | `thermal.*` | **Implemented** (v3.1.0 non-stale rule) | Exercised in v3.0.3 soak (`avg taper 0.597`) |
+| Battery wattage & scorecards | `general.record_sessions` | **Implemented** (`"Charging"` positive-current drain blind spot) | Soak saw `0.0 W` while `38%→23%` |
+| `AutoProfileFsm` | `activation_tier`, `system_profile_mode` | **Implemented** (`battery_saver=false` hardcoded) | Exercised in v3.0.3 soak |
+| Two-phase `recovery_journal.json` | N/A | **Library + `--restore-backup` CLI** (runtime hooks deferred to v3.2.0) | `total_entries=0` in soak |
+| `macro_orch/*` (WALT, UFS, Preload, BG, ThreadPrio, ANGLE, HWUI, GameManager, DND, Refresh) | `macro_orch.*`, `games[].*` | **Library-only / Pending v3.2** (UI disabled & badged in v3.1.0) | None (intentionally off) |
+| Display Saturation (txn 1022) / Charge Guard / Stage 2 | locked | **Unsupported / Hard-locked** | None |
+| Low-Boost Scheduling Mode (`lite_mode`) | `games[].lite_mode` | **Implemented** (`0.5×`, `big=2`, no GPU lift) | Unverified |
+| Notifications | `general.enable_profile_notifications` | **Documentation-only** | None |
 
 ---
 
-## 7. Cross-Links to Companion Reference Documents
+## 6. Companion Reference Documents
 
-- Mathematics & worked SM7435 examples: [GARNET_FAS_MATH_AND_CONTROL_LAWS.md](GARNET_FAS_MATH_AND_CONTROL_LAWS.md)
-- Complete file inventory, bugs, UI mapping & release audit: [GARNET_FAS_IMPLEMENTATION_AUDIT.md](GARNET_FAS_IMPLEMENTATION_AUDIT.md)
-- Two-phase journal, crash diagrams, ownership & supervision: [GARNET_FAS_RECOVERY_AND_OWNERSHIP.md](GARNET_FAS_RECOVERY_AND_OWNERSHIP.md)
-- All TOML / Rust / IPC / Kotlin configuration keys: [GARNET_FAS_CONFIGURATION_REFERENCE.md](GARNET_FAS_CONFIGURATION_REFERENCE.md)
-- Full test matrix, fixtures, Perf Lab & coverage gaps: [GARNET_FAS_TEST_TRACEABILITY.md](GARNET_FAS_TEST_TRACEABILITY.md)
-- Every sysfs node, property, syscall, cgroup & Android command: [GARNET_FAS_HARDWARE_INTERFACE_REFERENCE.md](GARNET_FAS_HARDWARE_INTERFACE_REFERENCE.md)
+- [GARNET_FAS_MATH_AND_CONTROL_LAWS.md](GARNET_FAS_MATH_AND_CONTROL_LAWS.md)
+- [GARNET_FAS_IMPLEMENTATION_AUDIT.md](GARNET_FAS_IMPLEMENTATION_AUDIT.md)
+- [GARNET_FAS_RECOVERY_AND_OWNERSHIP.md](GARNET_FAS_RECOVERY_AND_OWNERSHIP.md)
+- [GARNET_FAS_CONFIGURATION_REFERENCE.md](GARNET_FAS_CONFIGURATION_REFERENCE.md)
+- [GARNET_FAS_TEST_TRACEABILITY.md](GARNET_FAS_TEST_TRACEABILITY.md)
+- [GARNET_FAS_HARDWARE_INTERFACE_REFERENCE.md](GARNET_FAS_HARDWARE_INTERFACE_REFERENCE.md)

@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const SLOPE_EMA_ALPHA: f32 = 0.35;
+const SLOPE_EMA_TAU_S: f64 = 1.2;
 const SLOPE_CLAMP_C_PER_S: f32 = 5.0;
 
 const STALE_MIN_DURATION_MS: u64 = 120_000;
@@ -69,8 +69,8 @@ impl DomainSlope {
             if (50..=60_000).contains(&dt_ms) {
                 let raw_rate = ((temp_c - prev_t) / (dt_ms as f64 / 1000.0)) as f32;
                 let clamped = raw_rate.clamp(-SLOPE_CLAMP_C_PER_S, SLOPE_CLAMP_C_PER_S);
-                self.rate_c_per_s =
-                    SLOPE_EMA_ALPHA * clamped + (1.0 - SLOPE_EMA_ALPHA) * self.rate_c_per_s;
+                let alpha = (1.0 - (-(dt_ms as f64 / 1000.0) / SLOPE_EMA_TAU_S).exp()) as f32;
+                self.rate_c_per_s = alpha * clamped + (1.0 - alpha) * self.rate_c_per_s;
             } else if dt_ms > 60_000 {
                 self.rate_c_per_s = 0.0;
             }

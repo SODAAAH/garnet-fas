@@ -22,12 +22,107 @@ pub struct FasConfig {
     pub profiles: ProfilesConfig,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaltPreset {
+    #[serde(default)]
+    pub up_rate_limit_us: Option<u64>,
+    #[serde(default)]
+    pub down_rate_limit_us: Option<u64>,
+    #[serde(default)]
+    pub hispeed_load: Option<u64>,
+    #[serde(default)]
+    pub hispeed_freq: Option<u64>,
+    #[serde(default)]
+    pub pl: Option<u64>,
+}
+
+impl WaltPreset {
+    /// Returns allowlisted `(key, value)` pairs configured on this preset.
+    pub fn entries(&self) -> Vec<(&'static str, String)> {
+        let mut out = Vec::new();
+        if let Some(v) = self.up_rate_limit_us {
+            out.push(("up_rate_limit_us", v.to_string()));
+        }
+        if let Some(v) = self.down_rate_limit_us {
+            out.push(("down_rate_limit_us", v.to_string()));
+        }
+        if let Some(v) = self.hispeed_load {
+            out.push(("hispeed_load", v.clamp(1, 100).to_string()));
+        }
+        if let Some(v) = self.hispeed_freq {
+            out.push(("hispeed_freq", v.to_string()));
+        }
+        if let Some(v) = self.pl {
+            out.push(("pl", v.min(1).to_string()));
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaltPresetsConfig {
+    #[serde(default = "default_walt_gaming")]
+    pub gaming: WaltPreset,
+    #[serde(default = "default_walt_balanced")]
+    pub balanced: WaltPreset,
+    #[serde(default = "default_walt_eco")]
+    pub eco: WaltPreset,
+}
+
+fn default_walt_gaming() -> WaltPreset {
+    WaltPreset {
+        up_rate_limit_us: Some(500),
+        down_rate_limit_us: Some(10_000),
+        hispeed_load: Some(85),
+        hispeed_freq: None,
+        pl: Some(1),
+    }
+}
+
+fn default_walt_balanced() -> WaltPreset {
+    WaltPreset {
+        up_rate_limit_us: Some(1_000),
+        down_rate_limit_us: Some(5_000),
+        hispeed_load: Some(90),
+        hispeed_freq: None,
+        pl: None,
+    }
+}
+
+fn default_walt_eco() -> WaltPreset {
+    WaltPreset {
+        up_rate_limit_us: Some(2_000),
+        down_rate_limit_us: Some(2_000),
+        hispeed_load: Some(95),
+        hispeed_freq: None,
+        pl: Some(0),
+    }
+}
+
+impl Default for WaltPresetsConfig {
+    fn default() -> Self {
+        Self {
+            gaming: default_walt_gaming(),
+            balanced: default_walt_balanced(),
+            eco: default_walt_eco(),
+        }
+    }
+}
+
+fn default_ufs_read_ahead_kb() -> u32 {
+    512
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MacroConfig {
     #[serde(default)]
     pub enable_walt_tuning: bool,
     #[serde(default)]
+    pub walt_presets: WaltPresetsConfig,
+    #[serde(default)]
     pub enable_ufs_tuning: bool,
+    #[serde(default = "default_ufs_read_ahead_kb")]
+    pub ufs_read_ahead_kb: u32,
     #[serde(default)]
     pub enable_game_preload: bool,
     #[serde(default)]
@@ -54,7 +149,9 @@ impl Default for MacroConfig {
     fn default() -> Self {
         Self {
             enable_walt_tuning: false,
+            walt_presets: WaltPresetsConfig::default(),
             enable_ufs_tuning: false,
+            ufs_read_ahead_kb: default_ufs_read_ahead_kb(),
             enable_game_preload: false,
             enable_thread_priority: false,
             enable_bg_contention_mgmt: false,

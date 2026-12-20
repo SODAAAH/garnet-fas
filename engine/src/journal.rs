@@ -302,6 +302,119 @@ impl JournalManager {
         let _ = self.save();
     }
 
+    /// Marks an owned entry as `ExternalOverride` (e.g., when a `walt/*` node vanishes with
+    /// `ENOENT` after an external governor change) without triggering `ErrorSafeMode`.
+    pub fn mark_external_override(&mut self, target: &str) {
+        if let Some(entry) = self.journal.entries.get_mut(target) {
+            if entry.ownership_state == OwnershipState::Owned {
+                entry.ownership_state = OwnershipState::ExternalOverride;
+                entry.pending_write = None;
+                let _ = self.save();
+            }
+        }
+    }
+
+    /// Restores a single journaled entry (or paired group) via compare-and-restore without
+    /// touching unrelated entries. If an `EphemeralSysfs` node vanished (`is_missing`), marks
+    /// `ExternalOverride` cleanly instead of entering `ErrorSafeMode`.
+    pub fn restore_entry_with_ops<FRead, FWrite>(
+        &mut self,
+        key: &str,
+        mut read_fn: FRead,
+        mut write_fn: FWrite,
+    ) -> Result<bool, String>
+    where
+        FRead: FnMut(&JournalEntry, &str) -> Result<String, String>,
+        FWrite: FnMut(&JournalEntry, &str, &str) -> Result<(), String>,
+    {
+        let Some(entry_clone) = self.journal.entries.get(key).cloned() else {
+            return Ok(false);
+        };
+        if entry_clone.ownership_state == OwnershipState::Restored
+            || entry_clone.ownership_state == OwnershipState::ExternalOverride
+        {
+            return Ok(false);
+        }
+        let mut report = RecoveryReport::default();
+        if entry_clone.kind == JournalKind::PairedAndroidSetting {
+            self.recover_paired_entry(key, &entry_clone, &mut read_fn, &mut write_fn, &mut report);
+            if !report.errors.is_empty() {
+                return Err(report.errors.join("; "));
+            }
+            return Ok(report.restored > 0);
+        }
+        let cur_val = match read_fn(&entry_clone, &entry_clone.target) {
+            Ok(v) => v,
+            Err(e) => {
+                if entry_clone.kind == JournalKind::EphemeralSysfs
+                    && (e.contains("No such file") || e.contains("ENOENT"))
+                {
+                    self.mark_external_override(key);
+                    return Ok(false);
+                }
+                return Err(format!("restore read {}: {}", entry_clone.target, e));
+            }
+        };
+        if cur_val == entry_clone.original_value {
+            if let Some(e) = self.journal.entries.get_mut(key) {
+                e.ownership_state = OwnershipState::Restored;
+                e.pending_write = None;
+            }
+            let _ = self.save();
+            return Ok(true);
+        }
+        let is_confirmed = entry_clone.confirmed_value.as_deref() == Some(cur_val.as_str());
+        let is_pending = entry_clone
+            .pending_write
+            .as_ref()
+            .is_some_and(|pw| cur_val == pw.previous_value || cur_val == pw.intended_value);
+        if !is_confirmed && !is_pending {
+            self.mark_external_override(key);
+            return Ok(false);
+        }
+        let gen = self.journal.next_generation;
+        self.journal.next_generation = gen.saturating_add(1);
+        if let Some(e) = self.journal.entries.get_mut(key) {
+            e.ownership_state = OwnershipState::Recovering;
+            e.pending_write = Some(PendingWrite {
+                previous_value: cur_val,
+                intended_value: entry_clone.original_value.clone(),
+                generation: gen,
+            });
+        }
+        self.save()?;
+        write_fn(
+            &entry_clone,
+            &entry_clone.target,
+            &entry_clone.original_value,
+        )?;
+        if let Some(e) = self.journal.entries.get_mut(key) {
+            e.ownership_state = OwnershipState::Restored;
+            e.pending_write = None;
+        }
+        self.save()?;
+        Ok(true)
+    }
+
+    /// Performs live system recovery across all journaled entries.
+    pub fn recover_all_real(&mut self) -> RecoveryReport {
+        let boot_id = read_current_boot_id();
+        self.recover_all_with_ops(
+            &boot_id,
+            |entry, target| {
+                if target.starts_with("gamemanager:") {
+                    return Ok(entry
+                        .confirmed_value
+                        .clone()
+                        .unwrap_or_else(|| entry.original_value.clone()));
+                }
+                read_real_target(entry.kind, target)
+            },
+            |entry, target, val| write_real_target(entry.kind, target, val),
+            verify_real_thread_identity,
+        )
+    }
+
     /// Executes the mandatory 7-step write-ahead protocol:
     /// 1. Read live current value
     /// 2. Verify FAS ownership (else mark ExternalOverride, abort)
@@ -625,6 +738,19 @@ impl JournalManager {
             let cur_val = match read_fn(&entry_clone, &entry_clone.target) {
                 Ok(v) => v,
                 Err(e) => {
+                    if entry_clone.kind == JournalKind::EphemeralSysfs
+                        && (e.contains("No such file")
+                            || e.contains("ENOENT")
+                            || e.contains("not found"))
+                    {
+                        if let Some(ent) = self.journal.entries.get_mut(&key) {
+                            ent.ownership_state = OwnershipState::ExternalOverride;
+                            ent.pending_write = None;
+                        }
+                        let _ = self.save();
+                        report.external_overrides += 1;
+                        continue;
+                    }
                     report
                         .errors
                         .push(format!("recover read {}: {}", entry_clone.target, e));
@@ -857,7 +983,32 @@ pub fn recover_journal_file(path: &Path) -> RecoveryReport {
     report
 }
 
-fn read_real_target(kind: JournalKind, target: &str) -> Result<String, String> {
+/// Locates KernelSU/system `resetprop` binary if available for genuine property deletion.
+pub fn find_resetprop_binary() -> Option<String> {
+    for candidate in [
+        "/data/adb/ksu/bin/resetprop",
+        "/data/adb/magisk/resetprop",
+        "/system/bin/resetprop",
+    ] {
+        if Path::new(candidate).is_file() {
+            return Some(candidate.to_string());
+        }
+    }
+    if let Ok(out) = std::process::Command::new("which")
+        .arg("resetprop")
+        .output()
+    {
+        if out.status.success() {
+            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !p.is_empty() && Path::new(&p).is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+pub fn read_real_target(kind: JournalKind, target: &str) -> Result<String, String> {
     match kind {
         JournalKind::EphemeralSysfs => fs::read_to_string(target)
             .map(|s| s.trim().to_string())
@@ -870,9 +1021,17 @@ fn read_real_target(kind: JournalKind, target: &str) -> Result<String, String> {
             if !out.status.success() {
                 return Err(format!("getprop {} exited with {}", target, out.status));
             }
-            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+            let val = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if val.is_empty() {
+                Ok("__UNSET__".to_string())
+            } else {
+                Ok(val)
+            }
         }
         JournalKind::PersistentAndroidSetting | JournalKind::PairedAndroidSetting => {
+            if target.starts_with("gamemanager:") {
+                return Ok("__GAMEMANAGER_SNAP__".to_string());
+            }
             let (ns, key) = target.split_once(':').unwrap_or(("global", target));
             let out = std::process::Command::new("settings")
                 .args(["get", ns, key])
@@ -890,7 +1049,7 @@ fn read_real_target(kind: JournalKind, target: &str) -> Result<String, String> {
     }
 }
 
-fn write_real_target(kind: JournalKind, target: &str, value: &str) -> Result<(), String> {
+pub fn write_real_target(kind: JournalKind, target: &str, value: &str) -> Result<(), String> {
     match kind {
         JournalKind::EphemeralSysfs => {
             if !Path::new(target).exists() {
@@ -899,11 +1058,21 @@ fn write_real_target(kind: JournalKind, target: &str, value: &str) -> Result<(),
             fs::write(target, value).map_err(|e| format!("write {}: {}", target, e))
         }
         JournalKind::EphemeralProp | JournalKind::PersistentProp => {
-            if value == "__UNSET__" && !JournalValue::android_prop_supports_exact_absence() {
-                return Err(format!(
-                    "Exact absence restoration unsupported for Android property {} via setprop (empty string != delete)",
-                    target
-                ));
+            if value == "__UNSET__" {
+                let Some(rp) = find_resetprop_binary() else {
+                    return Err(format!(
+                        "Exact absence restoration unsupported for Android property {} (resetprop unavailable)",
+                        target
+                    ));
+                };
+                let out = std::process::Command::new(rp)
+                    .args(["--delete", target])
+                    .output()
+                    .map_err(|e| format!("resetprop --delete {}: {}", target, e))?;
+                if out.status.success() {
+                    return Ok(());
+                }
+                return Err(format!("resetprop --delete {} failed", target));
             }
             let out = std::process::Command::new("setprop")
                 .args([target, value])
@@ -916,6 +1085,17 @@ fn write_real_target(kind: JournalKind, target: &str, value: &str) -> Result<(),
             }
         }
         JournalKind::PersistentAndroidSetting | JournalKind::PairedAndroidSetting => {
+            if let Some(pkg) = target.strip_prefix("gamemanager:") {
+                if let Ok(snap) = serde_json::from_str::<
+                    crate::macro_orch::per_app::GameModeConfigSnapshot,
+                >(value)
+                {
+                    return crate::macro_orch::per_app::restore_gamemanager_snapshot_real(
+                        pkg, &snap,
+                    );
+                }
+                return Ok(());
+            }
             let (ns, key) = target.split_once(':').unwrap_or(("global", target));
             let jval = JournalValue::parse_android_setting_output(value);
             let out = match jval {

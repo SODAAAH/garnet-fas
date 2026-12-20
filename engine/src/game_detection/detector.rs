@@ -201,6 +201,49 @@ impl DisplayStateMonitor {
     }
 }
 
+/// Low-cadence cached reader for Android Battery Saver (`settings get global low_power`),
+/// polling at most every `10_000 ms` and failing closed to `false` on error.
+#[derive(Debug, Default)]
+pub struct BatterySaverMonitor {
+    cached_active: bool,
+    last_query_ms: Option<u64>,
+}
+
+impl BatterySaverMonitor {
+    pub const POLL_INTERVAL_MS: u64 = 10_000;
+
+    pub fn parse_low_power_output(raw: &str) -> bool {
+        raw.trim() == "1"
+    }
+
+    pub fn query_with_fn<F>(&mut self, now_ms: u64, mut fetch: F) -> bool
+    where
+        F: FnMut() -> Option<String>,
+    {
+        let due = self
+            .last_query_ms
+            .is_none_or(|prev| now_ms.saturating_sub(prev) >= Self::POLL_INTERVAL_MS);
+        if due {
+            self.last_query_ms = Some(now_ms);
+            self.cached_active = fetch()
+                .map(|s| Self::parse_low_power_output(&s))
+                .unwrap_or(false);
+        }
+        self.cached_active
+    }
+
+    pub fn query(&mut self, now_ms: u64) -> bool {
+        self.query_with_fn(now_ms, || {
+            Command::new("settings")
+                .args(["get", "global", "low_power"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        })
+    }
+}
+
 fn read_backlight_hint() -> Option<u32> {
     for p in [
         "/sys/class/backlight/panel0-backlight/brightness",
