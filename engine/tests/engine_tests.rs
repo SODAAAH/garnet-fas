@@ -1,5 +1,4 @@
-use garnet_fas::arbiter::{HardwareArbiter, HardwareBackend, SysfsHardwareBackend};
-use garnet_fas::az_enith::adapter::{build_resource_ownership, parse_gameinfo};
+use garnet_fas::arbiter::{build_resource_ownership, HardwareArbiter, HardwareBackend, SysfsHardwareBackend};
 use garnet_fas::config::{
     load_config, FasConfig, GameProfileEntry, GamesConfig, ThreadClassificationConfig,
 };
@@ -19,7 +18,7 @@ use garnet_fas::thermal::monitor::{
     should_include_cooling_device, should_include_thermal_zone, ThermalMonitor,
 };
 use garnet_fas::types::{
-    ActuationPlan, AzProfile, AzState, BottleneckClass, BottleneckSignals, ControllerState,
+    ActuationPlan, BottleneckClass, BottleneckSignals, ControllerState,
     CpuTelemetry, CpuTopologyInfo, DaemonSnapshot, FasProfile, FrameMetrics, FrameSample,
     FrameSourceKind, GpuTelemetry, MetricConfidence, OperatingMode, ThermalTelemetry,
 };
@@ -298,12 +297,6 @@ fn test_controller_hysteresis_thermal_and_observer_failure_decay() {
         battery_c: 35.0,
         ..Default::default()
     };
-    let az = AzState {
-        installed: true,
-        running: true,
-        profile: AzProfile::Performance,
-        ..Default::default()
-    };
 
     // Single slow window must NOT trigger actuation
     let d1 = ctrl.step(
@@ -318,7 +311,6 @@ fn test_controller_hysteresis_thermal_and_observer_failure_decay() {
         &cpu_hot,
         &gpu_ok,
         &thermal_ok,
-        &az,
     );
     assert_eq!(d1.actuation.target_uclamp_min, 0);
 
@@ -335,7 +327,6 @@ fn test_controller_hysteresis_thermal_and_observer_failure_decay() {
         &cpu_hot,
         &gpu_ok,
         &thermal_ok,
-        &az,
     );
     assert_eq!(d2.state, ControllerState::CpuRequest);
     assert!(d2.actuation.target_uclamp_min > 0);
@@ -354,7 +345,6 @@ fn test_controller_hysteresis_thermal_and_observer_failure_decay() {
         &cpu_hot,
         &gpu_ok,
         &thermal_ok,
-        &az,
     );
     assert_eq!(d_obs.state, ControllerState::Observing);
     assert_eq!(d_obs.actuation.target_uclamp_min, 0);
@@ -378,7 +368,6 @@ fn test_controller_hysteresis_thermal_and_observer_failure_decay() {
         &cpu_hot,
         &gpu_ok,
         &thermal_hot,
-        &az,
     );
     assert_eq!(d3.state, ControllerState::ThermalLimited);
     assert_eq!(d3.actuation.target_uclamp_min, 0);
@@ -390,6 +379,7 @@ fn test_arbiter_strictly_blocks_writes_in_monitoring_only_and_observer_failure()
     let mut backend = MockHardwareBackend::default();
     let mut cfg = FasConfig::default();
     cfg.hardware.allow_gpu_min_freq = true;
+    cfg.hardware.allow_core_ctl_min_cpus = true;
     cfg.hardware.allow_cgroup_uclamp = true;
     cfg.hardware.top_app_uclamp_cap = 192;
 
@@ -400,11 +390,6 @@ fn test_arbiter_strictly_blocks_writes_in_monitoring_only_and_observer_failure()
         big_min_cpus: 4,
         gpu_min_freq_hz: Some(500_000_000),
         reason: "test".to_string(),
-        ..Default::default()
-    };
-    let az_stopped = AzState {
-        running: false,
-        profile: AzProfile::Balanced,
         ..Default::default()
     };
     let gpu = GpuTelemetry {
@@ -424,7 +409,6 @@ fn test_arbiter_strictly_blocks_writes_in_monitoring_only_and_observer_failure()
         ControllerState::CpuRequest,
         &plan,
         &cfg.hardware,
-        &az_stopped,
         &gpu,
         Some(1234),
         &threads,
@@ -434,7 +418,7 @@ fn test_arbiter_strictly_blocks_writes_in_monitoring_only_and_observer_failure()
     assert_eq!(backend.core_ctl_calls, 0);
     assert_eq!(backend.gpu_floor_calls, 0);
 
-    // 2. Adaptive + healthy observer applies Uclamp/core_ctl (+ GPU only when AZenith not running)
+    // 2. Adaptive + healthy observer applies Uclamp/core_ctl (+ GPU when enabled)
     arbiter.apply(
         &mut backend,
         OperatingMode::Adaptive,
@@ -443,7 +427,6 @@ fn test_arbiter_strictly_blocks_writes_in_monitoring_only_and_observer_failure()
         ControllerState::BalancedRequest,
         &plan,
         &cfg.hardware,
-        &az_stopped,
         &gpu,
         Some(1234),
         &threads,
@@ -463,7 +446,6 @@ fn test_arbiter_strictly_blocks_writes_in_monitoring_only_and_observer_failure()
         ControllerState::CpuRequest,
         &plan,
         &cfg.hardware,
-        &az_stopped,
         &gpu,
         Some(1234),
         &threads,
@@ -473,76 +455,18 @@ fn test_arbiter_strictly_blocks_writes_in_monitoring_only_and_observer_failure()
 }
 
 #[test]
-fn test_azenith_running_blocks_kgsl_and_profile_change_restores() {
-    let mut arbiter = HardwareArbiter::new();
-    let mut backend = MockHardwareBackend::default();
-    let mut cfg = FasConfig::default();
-    cfg.hardware.allow_gpu_min_freq = true;
-    cfg.hardware.allow_cgroup_uclamp = true;
-    cfg.hardware.top_app_uclamp_cap = 192;
-
-    let plan = ActuationPlan {
-        target_uclamp_min: 480,
-        target_uclamp_max: 1024,
-        latency_sensitive: true,
-        big_min_cpus: 3,
-        gpu_min_freq_hz: Some(600_000_000),
-        reason: "test".to_string(),
-        ..Default::default()
-    };
-    let gpu = GpuTelemetry {
-        available: true,
-        max_freq_hz: 940_000_000,
-        ..Default::default()
-    };
-    let az_perf = AzState {
-        installed: true,
-        running: true,
-        profile: AzProfile::Performance,
-        ..Default::default()
-    };
-
-    // AZenith running -> KGSL devfreq write MUST be blocked
-    arbiter.apply(
-        &mut backend,
-        OperatingMode::Adaptive,
-        false,
-        true,
-        ControllerState::BalancedRequest,
-        &plan,
-        &cfg.hardware,
-        &az_perf,
-        &gpu,
-        Some(1234),
-        &["UnityMain".to_string()],
-    );
-    assert_eq!(backend.gpu_floor_calls, 0);
-    assert_eq!(backend.cgroup_uclamp_calls, 1);
-
-    // AZenith switches profile to Balanced -> prior overrides restored first to avoid stale snapshots
-    let az_bal = AzState {
-        profile: AzProfile::Balanced,
-        ..az_perf
-    };
-    arbiter.apply(
-        &mut backend,
-        OperatingMode::Adaptive,
-        false,
-        true,
-        ControllerState::BalancedRequest,
-        &plan,
-        &cfg.hardware,
-        &az_bal,
-        &gpu,
-        Some(1234),
-        &["UnityMain".to_string()],
-    );
-    assert_eq!(backend.restore_calls, 1);
-
-    let ownership = build_resource_ownership(true, false);
-    assert!(ownership
+fn test_standalone_resource_ownership_table() {
+    let ro = build_resource_ownership(false);
+    assert!(ro
         .iter()
         .any(|o| o.resource.contains("KGSL") && o.fas_access.contains("Read-only")));
+    let rw = build_resource_ownership(true);
+    assert!(rw
+        .iter()
+        .any(|o| o.resource.contains("KGSL") && o.fas_access.contains("Conditional floor")));
+    assert!(ro
+        .iter()
+        .all(|o| !o.owner.contains("AZenith") && !o.notes.contains("AZenith")));
 }
 
 #[test]
@@ -575,20 +499,6 @@ fn test_snapshot_guard_and_crash_backup_recovery() {
     let _ = std::fs::remove_file(&tmp);
 }
 
-#[test]
-fn test_azenith_gameinfo_parser() {
-    let tmp = std::env::temp_dir().join("garnet_fas_test_gameinfo.txt");
-    std::fs::write(&tmp, "com.mobile.legends 12345 10380\nTime: 20:13:27\n").unwrap();
-    let (pkg, pid) = parse_gameinfo(&tmp.to_string_lossy());
-    assert_eq!(pkg.as_deref(), Some("com.mobile.legends"));
-    assert_eq!(pid, Some(12345));
-
-    std::fs::write(&tmp, "NULL 0 0\nTime: 20:13:27\n").unwrap();
-    let (pkg2, pid2) = parse_gameinfo(&tmp.to_string_lossy());
-    assert_eq!(pkg2, None);
-    assert_eq!(pid2, None);
-    let _ = std::fs::remove_file(&tmp);
-}
 
 #[test]
 fn test_ipc_dispatch_protocol_and_safe_disable() {
@@ -637,7 +547,6 @@ fn test_ipc_dispatch_protocol_and_safe_disable() {
             cpu: CpuTelemetry::default(),
             gpu: GpuTelemetry::default(),
             thermal: ThermalTelemetry::default(),
-            azenith: AzState::default(),
             actuation: Default::default(),
             resource_ownership: Vec::new(),
             observer_status: "idle".to_string(),
@@ -653,7 +562,6 @@ fn test_ipc_dispatch_protocol_and_safe_disable() {
             system_profile_mode: Default::default(),
             active_system_profile: Default::default(),
             disable_all_tweaks: false,
-            ownership_mode: Default::default(),
             screen_state: Default::default(),
             journal_summary: Default::default(),
             macro_caps: Default::default(),
@@ -821,7 +729,6 @@ fn test_simultaneous_gpu_saturation_and_thermal_warning_not_hidden() {
         &cpu,
         &gpu,
         &thermal,
-        &AzState::default(),
     );
     assert_ne!(decision.state, ControllerState::ThermalLimited);
     assert_eq!(
@@ -1067,7 +974,6 @@ fn test_thermal_hysteresis_holds_for_skin_and_battery_domains() {
         util_pct: 40.0,
         ..Default::default()
     };
-    let az = AzState::default();
 
     // Skin temp triggers Zone 2 ThermalLimited (crit=47.5, crit_hyst=1.5 -> exit at <= 46.0)
     // and drops into Zone 1 ThermalGuard (warn=45.5, hyst=1.0 -> exit at <= 44.5)
@@ -1090,7 +996,6 @@ fn test_thermal_hysteresis_holds_for_skin_and_battery_domains() {
         &cpu_hot,
         &gpu_ok,
         &skin_hot,
-        &az,
     );
     assert_eq!(d1.state, ControllerState::ThermalLimited);
     assert_eq!(
@@ -1115,7 +1020,6 @@ fn test_thermal_hysteresis_holds_for_skin_and_battery_domains() {
         &cpu_hot,
         &gpu_ok,
         &skin_warm,
-        &az,
     );
     assert_eq!(d2.state, ControllerState::ThermalLimited);
     assert_eq!(d2.actuation.reason, "thermal_hysteresis_hold");
@@ -1138,7 +1042,6 @@ fn test_thermal_hysteresis_holds_for_skin_and_battery_domains() {
         &cpu_hot,
         &gpu_ok,
         &batt_warm,
-        &az,
     );
     assert_eq!(d3.state, ControllerState::ThermalLimited);
 
@@ -1160,7 +1063,6 @@ fn test_thermal_hysteresis_holds_for_skin_and_battery_domains() {
         &cpu_hot,
         &gpu_ok,
         &to_guard,
-        &az,
     );
     assert_ne!(d4.state, ControllerState::ThermalLimited);
     assert_eq!(
@@ -1186,7 +1088,6 @@ fn test_thermal_hysteresis_holds_for_skin_and_battery_domains() {
         &cpu_hot,
         &gpu_ok,
         &all_cool,
-        &az,
     );
     assert_eq!(
         d5.actuation.thermal_zone,
@@ -1196,7 +1097,8 @@ fn test_thermal_hysteresis_holds_for_skin_and_battery_domains() {
 
 #[test]
 fn test_severity_escalation_gradual_core_ctl_recovery_and_eco_respect() {
-    let cfg = FasConfig::default();
+    let mut cfg = FasConfig::default();
+    cfg.hardware.allow_core_ctl_min_cpus = true;
     let tuning = cfg.profiles.for_profile(FasProfile::Gaming);
     let mut ctrl = FasController::default();
 
@@ -1240,12 +1142,6 @@ fn test_severity_escalation_gradual_core_ctl_recovery_and_eco_respect() {
         battery_c: 35.0,
         ..Default::default()
     };
-    let az_perf = AzState {
-        installed: true,
-        running: true,
-        profile: AzProfile::Performance,
-        ..Default::default()
-    };
 
     // Trigger 1 & 2 -> jumps straight to Tier 2 (uclamp 320, big_min_cpus 3)
     let mut t = 1000u64;
@@ -1262,7 +1158,6 @@ fn test_severity_escalation_gradual_core_ctl_recovery_and_eco_respect() {
             &cpu_hot,
             &gpu_ok,
             &thermal_ok,
-            &az_perf,
         );
         t += 800;
     }
@@ -1281,55 +1176,12 @@ fn test_severity_escalation_gradual_core_ctl_recovery_and_eco_respect() {
             &cpu_hot,
             &gpu_ok,
             &thermal_ok,
-            &az_perf,
         );
         if d.actuation.target_uclamp_min == 640 {
             assert_eq!(d.actuation.big_min_cpus, 4);
         }
     }
 
-    // AZenith Eco respect=true halves uclamp & caps big_min_cpus to 2; respect=false lifts Eco cap
-    let az_eco = AzState {
-        profile: AzProfile::Eco,
-        ..az_perf.clone()
-    };
-    t += 800;
-    let d_eco_res = ctrl.step(
-        t,
-        OperatingMode::Adaptive,
-        true,
-        false,
-        tuning,
-        &cfg.thermal,
-        &cfg.hardware,
-        &severe_frame,
-        &cpu_hot,
-        &gpu_ok,
-        &thermal_ok,
-        &az_eco,
-    );
-    assert_eq!(d_eco_res.actuation.target_uclamp_min, 320);
-    assert_eq!(d_eco_res.actuation.big_min_cpus, 2);
-
-    ctrl.set_respect_azenith_profile(false);
-    t += 800;
-    let d_eco_ign = ctrl.step(
-        t,
-        OperatingMode::Adaptive,
-        true,
-        false,
-        tuning,
-        &cfg.thermal,
-        &cfg.hardware,
-        &severe_frame,
-        &cpu_hot,
-        &gpu_ok,
-        &thermal_ok,
-        &az_eco,
-    );
-    assert_eq!(d_eco_ign.actuation.target_uclamp_min, 640);
-    assert_eq!(d_eco_ign.actuation.big_min_cpus, 4);
-    ctrl.set_respect_azenith_profile(true);
     ctrl.set_anti_bounce_hold(false); // Verify pure 0-decay path when placement hold is disabled
 
     // Gradual recovery step-down: Tier 4 (big=4) -> Tier 3 (big=3) -> Tier 2 (big=3) -> Tier 1 (big=2) -> Tier 0 (Stable)
@@ -1350,7 +1202,6 @@ fn test_severity_escalation_gradual_core_ctl_recovery_and_eco_respect() {
             &cpu_hot,
             &gpu_ok,
             &thermal_ok,
-            &az_perf,
         );
         if d.state == ControllerState::Recovery {
             saw_recovery = true;
@@ -1403,7 +1254,6 @@ fn test_weighted_uclamp_scoped_cgroup_and_dual_window_blast_fence() {
         ControllerState::CpuRequest,
         &mut plan,
         &cfg.hardware,
-        &AzState::default(),
         &GpuTelemetry::default(),
         Some(1234),
         &["UnityMain".to_string()],
@@ -1422,7 +1272,6 @@ fn test_weighted_uclamp_scoped_cgroup_and_dual_window_blast_fence() {
         ControllerState::CpuRequest,
         &mut plan,
         &cfg.hardware,
-        &AzState::default(),
         &GpuTelemetry::default(),
         Some(1234),
         &["UnityMain".to_string()],
@@ -1504,7 +1353,6 @@ respect_azenith_profile = true
     let merged = merge_config_file(&cfg_path, None).unwrap();
     assert_eq!(merged.general.operating_mode, OperatingMode::Adaptive);
     assert_eq!(merged.general.profile, FasProfile::Competitive);
-    assert!(merged.azenith.respect_thermalcore); // Non-disableable enforcement
     assert!((merged.thermal.cpu_warn_temp_c - 82.0).abs() < 0.01);
     assert!((merged.thermal.taper_margin_c - 3.5).abs() < 0.01);
     assert!(!merged.hardware.allow_cgroup_uclamp);
@@ -1637,7 +1485,6 @@ fn test_v120_thermal_taper_and_invalid_sensor_safety() {
         util_pct: 50.0,
         ..Default::default()
     };
-    let az = AzState::default();
     let mut d_warm = ctrl.step(
         10_000,
         OperatingMode::Adaptive,
@@ -1650,7 +1497,6 @@ fn test_v120_thermal_taper_and_invalid_sensor_safety() {
         &cpu_hot,
         &gpu_ok,
         &mid_taper,
-        &az,
     );
     for i in 1..=(tuning.trigger_windows + 2) {
         d_warm = ctrl.step(
@@ -1665,7 +1511,6 @@ fn test_v120_thermal_taper_and_invalid_sensor_safety() {
             &cpu_hot,
             &gpu_ok,
             &mid_taper,
-            &az,
         );
     }
     assert!(d_warm.actuation.requested_uclamp_min > 0);
@@ -1792,7 +1637,6 @@ fn test_v120_static_session_decay_cadence_guard_and_malformed_backup() {
         &CpuTelemetry::default(),
         &GpuTelemetry::default(),
         &ThermalTelemetry::default(),
-        &AzState::default(),
     );
     assert_eq!(d_static.actuation.target_uclamp_min, 0);
     assert_eq!(d_static.actuation.big_min_cpus, 2);
@@ -1823,7 +1667,6 @@ fn test_v120_static_session_decay_cadence_guard_and_malformed_backup() {
         &CpuTelemetry::default(),
         &GpuTelemetry::default(),
         &ThermalTelemetry::default(),
-        &AzState::default(),
     );
     assert_eq!(d_guard.actuation.target_uclamp_min, 0);
     assert!(d_guard
@@ -1859,7 +1702,6 @@ fn test_v120_static_session_decay_cadence_guard_and_malformed_backup() {
             &cpu_30,
             &GpuTelemetry::default(),
             &ThermalTelemetry::default(),
-            &AzState::default(),
         );
     }
     assert!(d_capped.actuation.requested_uclamp_min <= 384);
@@ -2039,7 +1881,6 @@ fn test_v200_adpf_pid_asymmetry_anti_windup_jank_surge_and_hold() {
             &cpu_ok,
             &GpuTelemetry::default(),
             &ThermalTelemetry::default(),
-            &AzState::default(),
         );
     }
     let mut saw_hold = false;
@@ -2057,7 +1898,6 @@ fn test_v200_adpf_pid_asymmetry_anti_windup_jank_surge_and_hold() {
             &CpuTelemetry::default(),
             &GpuTelemetry::default(),
             &ThermalTelemetry::default(),
-            &AzState::default(),
         );
         if d.actuation.anti_bounce_hold_active {
             saw_hold = true;
@@ -2087,7 +1927,6 @@ fn test_v200_adpf_pid_asymmetry_anti_windup_jank_surge_and_hold() {
         &CpuTelemetry::default(),
         &GpuTelemetry::default(),
         &hot,
-        &AzState::default(),
     );
     assert!(!d_hot.actuation.anti_bounce_hold_active);
     assert_eq!(d_hot.actuation.target_uclamp_min, 0);
@@ -2162,7 +2001,6 @@ fn test_v200_predictive_thermal_mpc_and_tdp_routing() {
         &single_cpu,
         &gpu_idle,
         &ThermalTelemetry::default(),
-        &AzState::default(),
     );
     assert_eq!(d_sc.actuation.big_min_cpus, 2);
     assert!(d_sc.actuation.tier3_uclamp_cap.unwrap_or(999) < 368);
@@ -2193,7 +2031,6 @@ fn test_v200_predictive_thermal_mpc_and_tdp_routing() {
         &cpu_light,
         &gpu_sat,
         &ThermalTelemetry::default(),
-        &AzState::default(),
     );
     assert!(d_gpu.actuation.tdp_conservation_active);
     assert!(d_gpu.actuation.target_uclamp_min <= 368);
@@ -2486,7 +2323,6 @@ presentToPresent
             battery_power_dir: garnet_fas::types::BatteryPowerDirection::Discharging,
             ..Default::default()
         },
-        azenith: AzState::default(),
         actuation: garnet_fas::types::ActuationPlan {
             tdp_conservation_active: true,
             ..Default::default()
@@ -2505,7 +2341,6 @@ presentToPresent
         system_profile_mode: Default::default(),
         active_system_profile: Default::default(),
         disable_all_tweaks: false,
-        ownership_mode: Default::default(),
         screen_state: Default::default(),
         journal_summary: Default::default(),
         macro_caps: Default::default(),
@@ -2868,7 +2703,7 @@ fn test_v300_two_axis_activation_fsm_screen_state_and_thermal_safety() {
     use garnet_fas::controller::profile_fsm::AutoProfileFsm;
     use garnet_fas::game_detection::detector::parse_authoritative_screen_state;
     use garnet_fas::types::{
-        ActivationTier, OwnershipMode, ScreenState, SystemProfileMode, ThermalStage,
+        ActivationTier, ScreenState, SystemProfileMode, ThermalStage,
     };
 
     // Authoritative screen state never guesses Off from brightness
@@ -3020,7 +2855,6 @@ fn test_v300_two_axis_activation_fsm_screen_state_and_thermal_safety() {
     ctrl.set_lite_mode(true);
     ctrl.set_coupled_gpu_context(
         true,
-        OwnershipMode::Standalone,
         true,
         vec![295_000_000, 500_000_000, 650_000_000],
     );
@@ -3063,7 +2897,6 @@ fn test_v300_two_axis_activation_fsm_screen_state_and_thermal_safety() {
             gpu_max_c: 55.0,
             ..Default::default()
         },
-        &AzState::default(),
     );
     assert!(d_lite.actuation.target_uclamp_min <= 320); // 0.5 * 640
     assert_eq!(d_lite.actuation.big_min_cpus, 2);
@@ -3072,7 +2905,6 @@ fn test_v300_two_axis_activation_fsm_screen_state_and_thermal_safety() {
 
 #[test]
 fn test_v300_macro_orch_probes_contention_preload_and_full_ladder() {
-    use garnet_fas::az_enith::adapter::{resolve_ownership_mode, OwnershipSignals};
     use garnet_fas::cpu::core_ctl::discover_cpu_policies_from;
     use garnet_fas::game_detection::detector::{
         parse_mountinfo_cgroups, resolve_process_cgroup_path,
@@ -3087,30 +2919,11 @@ fn test_v300_macro_orch_probes_contention_preload_and_full_ladder() {
     use garnet_fas::macro_orch::preload::{compute_preload_budget, run_advisory_preload_batches};
     use garnet_fas::macro_orch::saturation::evaluate_saturation_probe;
     use garnet_fas::observer::stats::TARGET_LADDER_STEPS;
-    use garnet_fas::types::{CgroupVersion, HwuiRendererMode, OwnershipMode};
+    use garnet_fas::types::{CgroupVersion, HwuiRendererMode};
 
     // Full FPS ladder includes 120
     assert_eq!(TARGET_LADDER_STEPS, &[30, 45, 60, 90, 120]);
 
-    // Multi-signal fail-closed ownership
-    assert_eq!(
-        resolve_ownership_mode(&OwnershipSignals {
-            probe_error: true,
-            ..Default::default()
-        }),
-        OwnershipMode::UnknownOwnership
-    );
-    assert_eq!(
-        resolve_ownership_mode(&OwnershipSignals::default()),
-        OwnershipMode::Standalone
-    );
-    assert_eq!(
-        resolve_ownership_mode(&OwnershipSignals {
-            module_enabled: true,
-            ..Default::default()
-        }),
-        OwnershipMode::Coexistence
-    );
 
     // GameManager strict ratios (rejects 0.95) & snapshot parser
     assert!(validate_downscale_ratio(0.75).is_ok());
@@ -3935,7 +3748,6 @@ fn test_v310_gpu_decay_hot_tid_cap_start_ticks_app_le_req_and_thermal_battery() 
         &cpu_light,
         &gpu_busy,
         &nominal_thermal,
-        &AzState::default(),
     );
     assert!(d_gpu.actuation.reason.contains("_gpu1_"));
     // Verify app <= req invariant even under thermal taper + OPP snap
@@ -3978,7 +3790,6 @@ fn test_v310_gpu_decay_hot_tid_cap_start_ticks_app_le_req_and_thermal_battery() 
             &cpu_light,
             &gpu_idle,
             &nominal_thermal,
-            &AzState::default(),
         );
         last_reason = d.actuation.reason;
     }
@@ -4466,7 +4277,6 @@ fn test_v313_adpf_pid_cadence_invariance_and_no_target_kick() {
         &CpuTelemetry::default(),
         &GpuTelemetry::default(),
         &ThermalTelemetry::default(),
-        &AzState::default(),
     );
     assert_eq!(idle_d.state, ControllerState::Idle);
     assert_eq!(ctrl.pid_state().integral, 0.0);
@@ -4732,7 +4542,7 @@ fn test_v320_macro_orchestrator_gates_thermal_and_teardown() {
     use garnet_fas::config::GameProfileEntry;
     use garnet_fas::macro_orch::{MacroOrchestrator, MacroReconcileContext};
     use garnet_fas::types::{
-        ActivationTier, CpuPolicyInfo, GlDriverMode, MacroCapabilities, OwnershipMode,
+        ActivationTier, CpuPolicyInfo, GlDriverMode, MacroCapabilities,
         SystemProfileMode,
     };
 
@@ -4782,27 +4592,12 @@ fn test_v320_macro_orchestrator_gates_thermal_and_teardown() {
         gamemanager_downscale: None,
     };
 
-    // Strict gate: Coexistence, UnknownOwnership, MonitorOnly, disable_all_tweaks => ZERO writes
-    for (own, tier, kill) in [
-        (
-            OwnershipMode::Coexistence,
-            ActivationTier::Autonomous,
-            false,
-        ),
-        (
-            OwnershipMode::UnknownOwnership,
-            ActivationTier::Autonomous,
-            false,
-        ),
-        (
-            OwnershipMode::Standalone,
-            ActivationTier::MonitorOnly,
-            false,
-        ),
-        (OwnershipMode::Standalone, ActivationTier::Autonomous, true),
+    // Strict gate: MonitorOnly, disable_all_tweaks => ZERO writes
+    for (tier, kill) in [
+        (ActivationTier::MonitorOnly, false),
+        (ActivationTier::Autonomous, true),
     ] {
         let mut ctx = MacroReconcileContext {
-            ownership: own,
             disable_all_tweaks: kill,
             tier,
             error_safe_mode: false,
@@ -4820,7 +4615,6 @@ fn test_v320_macro_orchestrator_gates_thermal_and_teardown() {
 
     // Standalone + Autonomous + Gaming => applies WALT, UFS, DND
     let mut ctx = MacroReconcileContext {
-        ownership: OwnershipMode::Standalone,
         disable_all_tweaks: false,
         tier: ActivationTier::Autonomous,
         error_safe_mode: false,
@@ -4843,7 +4637,6 @@ fn test_v320_macro_orchestrator_gates_thermal_and_teardown() {
 
     // ThermalLimited releases WALT tunables cleanly
     let mut ctx_t = MacroReconcileContext {
-        ownership: OwnershipMode::Standalone,
         disable_all_tweaks: false,
         tier: ActivationTier::Autonomous,
         error_safe_mode: false,
@@ -4860,7 +4653,6 @@ fn test_v320_macro_orchestrator_gates_thermal_and_teardown() {
 
     // disable_all_tweaks triggers full teardown restoring exact originals
     let mut ctx_off = MacroReconcileContext {
-        ownership: OwnershipMode::Standalone,
         disable_all_tweaks: true,
         tier: ActivationTier::Autonomous,
         error_safe_mode: false,
@@ -5505,7 +5297,7 @@ fn test_v322_stage1_partial_restore_retains_snapshot_and_retries_without_externa
     use garnet_fas::config::{GameProfileEntry, MacroConfig};
     use garnet_fas::journal::OwnershipState;
     use garnet_fas::macro_orch::{MacroOrchestrator, MacroReconcileContext};
-    use garnet_fas::types::{ActivationTier, MacroCapabilities, OwnershipMode, SystemProfileMode};
+    use garnet_fas::types::{ActivationTier, MacroCapabilities, SystemProfileMode};
 
     let (dir, mut jm) = make_temp_journal("s1_partial_restore");
     let mut ops = MockMacroOps::default();
@@ -5538,7 +5330,6 @@ fn test_v322_stage1_partial_restore_retains_snapshot_and_retries_without_externa
 
     // 1. Apply priority on non-thermal tick
     let mut ctx = MacroReconcileContext {
-        ownership: OwnershipMode::Standalone,
         disable_all_tweaks: false,
         tier: ActivationTier::Controlled,
         error_safe_mode: false,
@@ -5559,7 +5350,6 @@ fn test_v322_stage1_partial_restore_retains_snapshot_and_retries_without_externa
         fail_next_set: true,
     };
     let mut ctx_thermal = MacroReconcileContext {
-        ownership: OwnershipMode::Standalone,
         disable_all_tweaks: false,
         tier: ActivationTier::Controlled,
         error_safe_mode: false,
@@ -5579,7 +5369,6 @@ fn test_v322_stage1_partial_restore_retains_snapshot_and_retries_without_externa
     // 3. Subsequent non-thermal tick retries restore cleanly and NEVER marks ExternalOverride
     macro_cfg.enable_thread_priority = true;
     let mut ctx_recover = MacroReconcileContext {
-        ownership: OwnershipMode::Standalone,
         disable_all_tweaks: false,
         tier: ActivationTier::Controlled,
         error_safe_mode: false,
@@ -5934,7 +5723,7 @@ fn test_v322_stage2_gamemanager_restart_and_no_double_restore() {
     use garnet_fas::config::MacroConfig;
     use garnet_fas::journal::OwnershipState;
     use garnet_fas::macro_orch::{MacroOrchestrator, MacroReconcileContext};
-    use garnet_fas::types::{ActivationTier, MacroCapabilities, OwnershipMode, SystemProfileMode};
+    use garnet_fas::types::{ActivationTier, MacroCapabilities, SystemProfileMode};
 
     let (dir, mut jm) = make_temp_journal("s2_gm_restart");
     let mut ops = StatefulGmOps::new(
@@ -5950,7 +5739,6 @@ fn test_v322_stage2_gamemanager_restart_and_no_double_restore() {
 
     let mut orch1 = MacroOrchestrator::new();
     let mut ctx = MacroReconcileContext {
-        ownership: OwnershipMode::Standalone,
         disable_all_tweaks: false,
         tier: ActivationTier::Controlled,
         error_safe_mode: false,
@@ -5982,7 +5770,6 @@ fn test_v322_stage2_gamemanager_restart_and_no_double_restore() {
     let startup_errs = orch2.reconcile_persistent_on_startup(&mut jm, &mut ops);
     assert!(startup_errs.is_empty());
     let mut ctx2 = MacroReconcileContext {
-        ownership: OwnershipMode::Standalone,
         disable_all_tweaks: false,
         tier: ActivationTier::Controlled,
         error_safe_mode: false,
@@ -6164,7 +5951,7 @@ fn test_v322_stage2_external_override_suppression_unresolved_backoff_and_restore
     use garnet_fas::config::MacroConfig;
     use garnet_fas::journal::{JournalEntry, JournalKind, OwnershipState};
     use garnet_fas::macro_orch::{MacroOrchestrator, MacroReconcileContext};
-    use garnet_fas::types::{ActivationTier, MacroCapabilities, OwnershipMode, SystemProfileMode};
+    use garnet_fas::types::{ActivationTier, MacroCapabilities, SystemProfileMode};
 
     // G-3: Genuine ExternalOverride -> zero gm_list calls on subsequent ticks, single transition WARN
     let (dir, mut jm) = make_temp_journal("s2_g3_suppress");
@@ -6180,7 +5967,6 @@ fn test_v322_stage2_external_override_suppression_unresolved_backoff_and_restore
     };
     let mut orch = MacroOrchestrator::new();
     let mut ctx = MacroReconcileContext {
-        ownership: OwnershipMode::Standalone,
         disable_all_tweaks: false,
         tier: ActivationTier::Controlled,
         error_safe_mode: false,
@@ -6210,7 +5996,6 @@ fn test_v322_stage2_external_override_suppression_unresolved_backoff_and_restore
 
     for _ in 0..5 {
         let mut ctx_n = MacroReconcileContext {
-            ownership: OwnershipMode::Standalone,
             disable_all_tweaks: false,
             tier: ActivationTier::Controlled,
             error_safe_mode: false,
@@ -6236,7 +6021,6 @@ fn test_v322_stage2_external_override_suppression_unresolved_backoff_and_restore
     let mut orch_u = MacroOrchestrator::new();
     for _ in 0..20 {
         let mut ctx_u = MacroReconcileContext {
-            ownership: OwnershipMode::Standalone,
             disable_all_tweaks: false,
             tier: ActivationTier::Controlled,
             error_safe_mode: false,
@@ -6392,7 +6176,7 @@ fn test_v322_stage3_dnd_set_dnd_args_precondition_and_restore_table() {
     use garnet_fas::journal::OwnershipState;
     use garnet_fas::macro_orch::per_app::{apply_dnd_during_game_with_ops, build_dnd_set_args};
     use garnet_fas::macro_orch::{MacroOrchestrator, MacroReconcileContext};
-    use garnet_fas::types::{ActivationTier, MacroCapabilities, OwnershipMode, SystemProfileMode};
+    use garnet_fas::types::{ActivationTier, MacroCapabilities, SystemProfileMode};
 
     assert_eq!(
         build_dnd_set_args("1").unwrap(),
@@ -6416,7 +6200,6 @@ fn test_v322_stage3_dnd_set_dnd_args_precondition_and_restore_table() {
         let macro_cfg = MacroConfig::default();
         let mut caps = MacroCapabilities::default();
         let mut ctx = MacroReconcileContext {
-            ownership: OwnershipMode::Standalone,
             disable_all_tweaks: false,
             tier: ActivationTier::Controlled,
             error_safe_mode: false,
@@ -6493,7 +6276,6 @@ fn test_v322_stage3_dnd_set_dnd_args_precondition_and_restore_table() {
         let macro_cfg = MacroConfig::default();
         let mut caps = MacroCapabilities::default();
         let mut ctx = MacroReconcileContext {
-            ownership: OwnershipMode::Standalone,
             disable_all_tweaks: false,
             tier: ActivationTier::Controlled,
             error_safe_mode: false,
@@ -6530,7 +6312,6 @@ fn test_v322_stage3_dnd_set_dnd_args_precondition_and_restore_table() {
         let macro_cfg = MacroConfig::default();
         let mut caps = MacroCapabilities::default();
         let mut ctx = MacroReconcileContext {
-            ownership: OwnershipMode::Standalone,
             disable_all_tweaks: false,
             tier: ActivationTier::Controlled,
             error_safe_mode: false,
@@ -6618,7 +6399,6 @@ fn test_v322_stage3_dnd_set_dnd_args_precondition_and_restore_table() {
         let macro_cfg = MacroConfig::default();
         let mut caps = MacroCapabilities::default();
         let mut ctx = MacroReconcileContext {
-            ownership: OwnershipMode::Standalone,
             disable_all_tweaks: false,
             tier: ActivationTier::Controlled,
             error_safe_mode: false,
@@ -6753,7 +6533,7 @@ fn test_v322_stage5_csv_schema_blockers_effective_uclamp_and_zoh() {
     use garnet_fas::types::{
         ActivationTier, ActuationPlan, BatteryPowerDirection, BottleneckClass, BottleneckSignals,
         ControllerState, CpuTelemetry, DaemonSnapshot, FrameMetrics, GpuTelemetry,
-        MetricConfidence, OperatingMode, OwnershipMode, ScreenState, SystemProfileMode,
+        MetricConfidence, OperatingMode, ScreenState, SystemProfileMode,
         ThermalTelemetry,
     };
 
@@ -6957,7 +6737,6 @@ fn test_v322_stage5_csv_schema_blockers_effective_uclamp_and_zoh() {
                 usb_online: Some(true),
                 ..Default::default()
             },
-            azenith: AzState::default(),
             actuation: act,
             resource_ownership: vec![],
             observer_status: "active".to_string(),
@@ -6973,7 +6752,6 @@ fn test_v322_stage5_csv_schema_blockers_effective_uclamp_and_zoh() {
             system_profile_mode: SystemProfileMode::Gaming,
             active_system_profile: SystemProfileMode::Gaming,
             disable_all_tweaks: false,
-            ownership_mode: OwnershipMode::Standalone,
             screen_state: ScreenState::On,
             journal_summary: Default::default(),
             macro_caps: Default::default(),
@@ -7295,7 +7073,6 @@ fn test_v323_stage2_3zone_policy_decoupled_taper_and_blocker_parity() {
         &cpu_load,
         &gpu_ok,
         &gpu_warn_th,
-        &AzState::default(),
     );
     assert_ne!(d_warn.bottleneck, BottleneckClass::ThermalLimited);
     assert_ne!(d_warn.state, ControllerState::ThermalLimited);
@@ -7321,7 +7098,6 @@ fn test_v323_stage2_3zone_policy_decoupled_taper_and_blocker_parity() {
         &cpu_load,
         &gpu_ok,
         &gpu_cool_th,
-        &AzState::default(),
     );
     assert_eq!(d_norm.actuation.thermal_zone, ThermalZone::Normal);
     assert!(d_norm.actuation.thermal_guard_blockers.is_empty());
@@ -7343,7 +7119,6 @@ fn test_v323_stage2_3zone_policy_decoupled_taper_and_blocker_parity() {
         &cpu_load,
         &gpu_ok,
         &gpu_crit_th,
-        &AzState::default(),
     );
     assert_eq!(d_crit.bottleneck, BottleneckClass::ThermalLimited);
     assert_eq!(d_crit.state, ControllerState::ThermalLimited);
@@ -7353,6 +7128,8 @@ fn test_v323_stage2_3zone_policy_decoupled_taper_and_blocker_parity() {
     // 4. Arbiter !allow_state restores baselines when ControllerState::ThermalLimited
     let mut arbiter = HardwareArbiter::new();
     let mut backend = MockHardwareBackend::default();
+    let mut hw_with_core_ctl = cfg.hardware.clone();
+    hw_with_core_ctl.allow_core_ctl_min_cpus = true;
     let mut plan_on = d_warn.actuation.clone();
     let _ = arbiter.apply_with_readback(
         &mut backend,
@@ -7361,8 +7138,7 @@ fn test_v323_stage2_3zone_policy_decoupled_taper_and_blocker_parity() {
         true,
         d_warn.state,
         &mut plan_on,
-        &cfg.hardware,
-        &AzState::default(),
+        &hw_with_core_ctl,
         &gpu_ok,
         Some(1234),
         &["UnityMain".to_string()],
@@ -7380,7 +7156,6 @@ fn test_v323_stage2_3zone_policy_decoupled_taper_and_blocker_parity() {
         d_crit.state,
         &mut plan_off,
         &cfg.hardware,
-        &AzState::default(),
         &gpu_ok,
         Some(1234),
         &["UnityMain".to_string()],
@@ -7422,7 +7197,6 @@ fn test_v323_stage2_3zone_policy_decoupled_taper_and_blocker_parity() {
         &CpuTelemetry::default(),
         &gpu_ok,
         &th_for_skin(47.0),
-        &AzState::default(),
     );
     assert_eq!(d_zero.actuation.thermal_zone, ThermalZone::ThermalGuard);
     assert_eq!(d_zero.actuation.target_uclamp_min, 0);
@@ -7456,7 +7230,6 @@ fn test_v323_stage2_3zone_policy_decoupled_taper_and_blocker_parity() {
             &cpu_load,
             &gpu_ok,
             &th,
-            &AzState::default(),
         );
         assert_eq!(d.actuation.thermal_zone, ThermalZone::ThermalLimited);
         assert_eq!(d.state, ControllerState::ThermalLimited);
@@ -7481,7 +7254,6 @@ fn test_v323_stage2_3zone_policy_decoupled_taper_and_blocker_parity() {
             battery_c: 44.5,
             ..Default::default()
         },
-        &AzState::default(),
     );
     let d_to_z1 = c_exit.step(
         2000,
@@ -7501,7 +7273,6 @@ fn test_v323_stage2_3zone_policy_decoupled_taper_and_blocker_parity() {
             battery_c: 43.0,
             ..Default::default()
         },
-        &AzState::default(),
     );
     assert_eq!(d_to_z1.actuation.thermal_zone, ThermalZone::ThermalGuard);
     assert_ne!(d_to_z1.state, ControllerState::ThermalLimited);
@@ -7557,7 +7328,6 @@ fn test_v323_stage2_3zone_policy_decoupled_taper_and_blocker_parity() {
             &cpu_load,
             &gp,
             &th,
-            &AzState::default(),
         );
         assert_eq!(d.actuation.thermal_zone, ThermalZone::ThermalLimited);
         assert_eq!(d.bottleneck, BottleneckClass::ThermalLimited);
@@ -7584,7 +7354,6 @@ fn test_v323_stage2_3zone_policy_decoupled_taper_and_blocker_parity() {
         &cpu_load,
         &gpu_ok,
         &vendor_only,
-        &AzState::default(),
     );
     assert_eq!(d_vc.actuation.thermal_zone, ThermalZone::Normal);
     assert_ne!(d_vc.bottleneck, BottleneckClass::ThermalLimited);
@@ -7637,7 +7406,7 @@ fn test_v323_stage2_3zone_policy_decoupled_taper_and_blocker_parity() {
 fn test_v323_stage3_csv_41_columns_vendor_cap_and_thermal_guard_pct() {
     use garnet_fas::diagnostics::recorder::{SessionRecorder, CSV_HEADER_V322, CSV_HEADER_V323};
     use garnet_fas::types::{
-        ActivationTier, ActuationPlan, OwnershipMode, ScreenState, SystemProfileMode, ThermalZone,
+        ActivationTier, ActuationPlan, ScreenState, SystemProfileMode, ThermalZone,
     };
 
     assert!(CSV_HEADER_V323.starts_with(CSV_HEADER_V322));
@@ -7695,7 +7464,6 @@ fn test_v323_stage3_csv_41_columns_vendor_cap_and_thermal_guard_pct() {
             vendor_cap_reasons: vendor_caps.into_iter().map(str::to_string).collect(),
             ..Default::default()
         },
-        azenith: AzState::default(),
         actuation: ActuationPlan {
             thermal_zone: zone,
             thermal_guard_blockers: guard_blockers.into_iter().map(str::to_string).collect(),
@@ -7715,7 +7483,6 @@ fn test_v323_stage3_csv_41_columns_vendor_cap_and_thermal_guard_pct() {
         system_profile_mode: SystemProfileMode::Gaming,
         active_system_profile: SystemProfileMode::Gaming,
         disable_all_tweaks: false,
-        ownership_mode: OwnershipMode::Standalone,
         screen_state: ScreenState::On,
         journal_summary: Default::default(),
         macro_caps: Default::default(),
@@ -7764,4 +7531,436 @@ fn test_v323_stage3_csv_41_columns_vendor_cap_and_thermal_guard_pct() {
     assert_eq!(row2_cols[40], "");
 
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_stage1a_read_proc_stat_error_discrimination() {
+    use garnet_fas::cpu::uclamp::read_proc_stat_with_reader;
+
+    let valid = "1234 (UnityMain) R 100 100 100 0 -1 4194304 0 0 0 0 12 34 0 0 20 0 10 0 98765 0 0";
+    let ok = read_proc_stat_with_reader("/proc/1/task/1234/stat", |_| Ok(valid.to_string()))
+        .expect("valid stat should succeed");
+    assert_eq!(ok.unwrap().start_ticks, 98765);
+
+    let not_found = read_proc_stat_with_reader("/proc/1/task/1234/stat", |_| {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "gone",
+        ))
+    })
+    .expect("NotFound must map to Ok(None)");
+    assert!(not_found.is_none());
+
+    let esrch = read_proc_stat_with_reader("/proc/1/task/1234/stat", |_| {
+        Err(std::io::Error::from_raw_os_error(3))
+    })
+    .expect("ESRCH must map to Ok(None)");
+    assert!(esrch.is_none());
+
+    let eacces = read_proc_stat_with_reader("/proc/1/task/1234/stat", |_| {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "denied",
+        ))
+    });
+    assert!(eacces.is_err(), "EACCES must stay Err (UnverifiedIdentity)");
+
+    let malformed =
+        read_proc_stat_with_reader("/proc/1/task/1234/stat", |_| Ok("corrupt".to_string()));
+    assert!(
+        malformed.is_err(),
+        "malformed stat must stay Err (UnverifiedIdentity)"
+    );
+}
+
+#[test]
+fn test_stage1a_restore_task_uclamp_compare_before_restore_5way() {
+    use garnet_fas::cpu::uclamp::{
+        restore_task_uclamp_tracked_with_ops, ProcStatSnapshot, TrackedTidMap, TrackedTidState,
+    };
+    use std::cell::RefCell;
+
+    let mk = |pid: u32, start: u64, orig: u32, last: u32| TrackedTidState {
+        pid,
+        proc_start_ticks: 100,
+        thread_start_ticks: start,
+        orig_min: orig,
+        orig_max: 1024,
+        last_min: last,
+        tier: 1,
+        comm: "UnityMain".to_string(),
+        prev_cpu_ticks: 0,
+    };
+    let alive = |start: u64| {
+        Ok(Some(ProcStatSnapshot {
+            state: "R".to_string(),
+            cpu_ticks: 10,
+            start_ticks: start,
+        }))
+    };
+
+    // 1. current == orig_min -> Restored, zero writes
+    let mut map = TrackedTidMap::new();
+    map.insert(10, mk(100, 1000, 64, 512));
+    let writes = RefCell::new(Vec::<(i32, u32)>::new());
+    let s = restore_task_uclamp_tracked_with_ops(
+        &mut map,
+        |_, _| alive(1000),
+        |_| Ok((64, 1024)),
+        |t, v| {
+            writes.borrow_mut().push((t, v));
+            Ok(())
+        },
+    );
+    assert_eq!(s.restored, 1);
+    assert!(writes.borrow().is_empty());
+    assert!(map.is_empty());
+
+    // 2. current == last_applied -> writes orig_min, verifies readback, retires
+    let mut map = TrackedTidMap::new();
+    map.insert(11, mk(100, 1000, 64, 512));
+    let live = RefCell::new(512u32);
+    let writes = RefCell::new(Vec::<(i32, u32)>::new());
+    let s = restore_task_uclamp_tracked_with_ops(
+        &mut map,
+        |_, _| alive(1000),
+        |_| Ok((*live.borrow(), 1024)),
+        |t, v| {
+            writes.borrow_mut().push((t, v));
+            *live.borrow_mut() = v;
+            Ok(())
+        },
+    );
+    assert_eq!(s.restored, 1);
+    assert_eq!(*writes.borrow(), vec![(11, 64)]);
+    assert!(map.is_empty());
+
+    // 3. current differs from both -> ExternalOverride, relinquishes without writing
+    let mut map = TrackedTidMap::new();
+    map.insert(12, mk(100, 1000, 64, 512));
+    let writes = RefCell::new(Vec::<(i32, u32)>::new());
+    let s = restore_task_uclamp_tracked_with_ops(
+        &mut map,
+        |_, _| alive(1000),
+        |_| Ok((256, 1024)),
+        |t, v| {
+            writes.borrow_mut().push((t, v));
+            Ok(())
+        },
+    );
+    assert_eq!(s.relinquished_external, 1);
+    assert!(writes.borrow().is_empty());
+    assert!(map.is_empty());
+
+    // 4. Exited (NotFound or start_ticks mismatch) -> retires cleanly without writing
+    let mut map = TrackedTidMap::new();
+    map.insert(13, mk(100, 1000, 64, 512));
+    map.insert(14, mk(100, 1000, 64, 512));
+    let writes = RefCell::new(Vec::<(i32, u32)>::new());
+    let s = restore_task_uclamp_tracked_with_ops(
+        &mut map,
+        |_, tid| if tid == 13 { Ok(None) } else { alive(9999) },
+        |_| Ok((512, 1024)),
+        |t, v| {
+            writes.borrow_mut().push((t, v));
+            Ok(())
+        },
+    );
+    assert_eq!(s.exited, 2);
+    assert!(writes.borrow().is_empty());
+    assert!(map.is_empty());
+
+    // 5. TransientIoError (non-ESRCH write failure & readback mismatch) -> retained with orig_min
+    let mut map = TrackedTidMap::new();
+    map.insert(15, mk(100, 1000, 64, 512));
+    map.insert(16, mk(100, 1000, 64, 512));
+    let s = restore_task_uclamp_tracked_with_ops(
+        &mut map,
+        |_, _| alive(1000),
+        |_| Ok((512, 1024)),
+        |tid, _| if tid == 15 { Err(1) } else { Ok(()) }, // tid 16 readback stays 512
+    );
+    assert_eq!(s.unresolved_transient, 2);
+    assert_eq!(map.len(), 2);
+    assert_eq!(map[&15].orig_min, 64);
+    assert_eq!(map[&16].thread_start_ticks, 1000);
+
+    // 6. UnverifiedIdentity (stat error or get_uclamp error) -> zero writes, retained
+    let mut map = TrackedTidMap::new();
+    map.insert(17, mk(100, 1000, 64, 512));
+    map.insert(18, mk(100, 1000, 64, 512));
+    let writes = RefCell::new(Vec::<(i32, u32)>::new());
+    let s = restore_task_uclamp_tracked_with_ops(
+        &mut map,
+        |_, tid| {
+            if tid == 17 {
+                Err("EACCES".to_string())
+            } else {
+                alive(1000)
+            }
+        },
+        |tid| if tid == 18 { Err(5) } else { Ok((512, 1024)) },
+        |t, v| {
+            writes.borrow_mut().push((t, v));
+            Ok(())
+        },
+    );
+    assert_eq!(s.unresolved_unverified, 2);
+    assert!(writes.borrow().is_empty());
+    assert_eq!(map.len(), 2);
+}
+
+#[test]
+fn test_stage1a_restore_journaled_paths_retains_failures_and_relinquishes_external() {
+    use garnet_fas::arbiter::restore_journaled_paths_with_ops;
+    use garnet_fas::journal::{JournalKind, JournalManager};
+    use std::cell::RefCell;
+    use std::collections::{HashMap, HashSet};
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("garnet_s1a_jrestore_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let jpath = tmp_dir.join("journal.json");
+    let mut jm = JournalManager::open_or_safe_mode(&jpath);
+
+    let p_ext = "/sys/fake/ext";
+    let p_fail = "/sys/fake/fail";
+    let p_ok = "/sys/fake/ok";
+    let live = RefCell::new(HashMap::from([
+        (p_ext.to_string(), "2".to_string()),
+        (p_fail.to_string(), "2".to_string()),
+        (p_ok.to_string(), "2".to_string()),
+    ]));
+
+    for p in [p_ext, p_fail, p_ok] {
+        jm.write_controlled_with_ops(
+            p,
+            JournalKind::EphemeralSysfs,
+            "4",
+            None,
+            || Ok(live.borrow()[p].clone()),
+            |v| {
+                live.borrow_mut().insert(p.to_string(), v.to_string());
+                Ok(())
+            },
+        )
+        .unwrap();
+    }
+    // External owner modifies p_ext to "9"
+    live.borrow_mut().insert(p_ext.to_string(), "9".to_string());
+
+    let mut journaled_paths: HashSet<String> =
+        [p_ext, p_fail, p_ok].into_iter().map(String::from).collect();
+    let mut last_written: HashMap<String, String> = [p_ext, p_fail, p_ok]
+        .into_iter()
+        .map(|p| (p.to_string(), "4".to_string()))
+        .collect();
+
+    let errs = restore_journaled_paths_with_ops(
+        &mut journaled_paths,
+        &mut last_written,
+        &mut jm,
+        |_, t| Ok(live.borrow()[t].clone()),
+        |_, t, v| {
+            if t == p_fail {
+                Err("transient EIO".to_string())
+            } else {
+                live.borrow_mut().insert(t.to_string(), v.to_string());
+                Ok(())
+            }
+        },
+    );
+
+    assert_eq!(errs.len(), 1);
+    assert_eq!(live.borrow()[p_ext], "9", "ExternalOverride must NOT be overwritten");
+    assert_eq!(live.borrow()[p_ok], "2");
+    assert!(!journaled_paths.contains(p_ext), "relinquished path must leave journaled_paths");
+    assert!(!journaled_paths.contains(p_ok), "restored path must leave journaled_paths");
+    assert!(journaled_paths.contains(p_fail), "failed path MUST remain in journaled_paths");
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_stage1a_config_exact_legacy_migration_custom_preserve_and_condition_c_defaults() {
+    use garnet_fas::config::merge_config_file;
+
+    // Condition C off-by-default flags + v4 thermal defaults
+    let def = FasConfig::default();
+    assert!(!def.hardware.allow_core_ctl_min_cpus);
+    assert!(!def.hardware.allow_gpu_min_freq);
+    assert!(!def.macro_orch.enable_walt_tuning);
+    assert!(!def.macro_orch.enable_ufs_tuning);
+    assert!(!def.macro_orch.enable_thread_priority);
+    assert_eq!(def.thermal.cpu_warn_temp_c, 78.0);
+    assert_eq!(def.thermal.cpu_critical_temp_c, 86.0);
+    assert_eq!(def.thermal.gpu_warn_temp_c, 74.0);
+    assert_eq!(def.thermal.gpu_critical_temp_c, 82.0);
+    assert_eq!(def.thermal.skin_warn_temp_c, 45.5);
+    assert_eq!(def.thermal.skin_critical_temp_c, 47.5);
+    assert_eq!(def.thermal.battery_warn_temp_c, 42.5);
+    assert_eq!(def.thermal.battery_critical_temp_c, 44.5);
+
+    let tmp_dir = std::env::temp_dir().join(format!("garnet_s1a_cfg_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    // Known shipped legacy defaults (46.5 / 44.5) migrate when critical keys absent + [azenith] tolerated
+    let legacy_path = tmp_dir.join("legacy.toml");
+    std::fs::write(
+        &legacy_path,
+        r#"
+[azenith]
+enabled = true
+respect_azenith_profile = true
+[thermal]
+skin_warn_temp_c = 46.5
+battery_warn_temp_c = 44.5
+"#,
+    )
+    .unwrap();
+    let migrated = merge_config_file(&legacy_path, None).unwrap();
+    assert_eq!(migrated.thermal.skin_warn_temp_c, 45.5);
+    assert_eq!(migrated.thermal.battery_warn_temp_c, 42.5);
+    assert!(!migrated.hardware.allow_core_ctl_min_cpus);
+
+    // Custom warning value >= critical (e.g. 48.0) must NOT be silently overwritten; returns explicit Err
+    let custom_path = tmp_dir.join("custom.toml");
+    std::fs::write(
+        &custom_path,
+        r#"
+[thermal]
+skin_warn_temp_c = 48.0
+"#,
+    )
+    .unwrap();
+    let err = merge_config_file(&custom_path, None).unwrap_err();
+    assert!(
+        err.contains("skin_warn_temp_c"),
+        "expected explicit validation error for custom skin_warn_temp_c=48.0, got: {}",
+        err
+    );
+
+    // Loading a config with legacy [azenith] section directly succeeds cleanly
+    let raw_legacy_path = tmp_dir.join("direct_legacy.toml");
+    let base_toml = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("config")
+            .join("garnet-fas.toml"),
+    )
+    .unwrap();
+    std::fs::write(
+        &raw_legacy_path,
+        format!("{}\n[azenith]\nenabled = true\n", base_toml),
+    )
+    .unwrap();
+    assert!(load_config(&raw_legacy_path).is_ok());
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_stage1a_containment_errno_cleared_getpriority_and_esrch() {
+    use garnet_fas::journal::{JournalKind, JournalManager, OwnershipState, ThreadIdentity};
+    use garnet_fas::macro_orch::containment::{
+        parse_getpriority_result, parse_setpriority_result, restore_tier1_priority_with_typed_ops,
+        PriorityOpError, ThreadPrioritySnapshot,
+    };
+
+    // Legitimate nice == -1 with errno == 0 MUST succeed
+    assert_eq!(parse_getpriority_result(123, -1, 0), Ok(-1));
+    assert_eq!(
+        parse_getpriority_result(123, -1, 3),
+        Err(PriorityOpError::Esrch(123))
+    );
+    assert!(matches!(
+        parse_getpriority_result(123, -1, 13),
+        Err(PriorityOpError::Other(ref m)) if m.contains("errno=13")
+    ));
+    assert!(matches!(
+        parse_setpriority_result(123, 0, -1, 3),
+        Err(PriorityOpError::Esrch(123))
+    ));
+    assert!(matches!(
+        parse_setpriority_result(123, 0, -1, 30),
+        Err(PriorityOpError::Other(ref m)) if m.contains("errno=30")
+    ));
+
+    let tmp_dir = std::env::temp_dir().join(format!("garnet_s1a_prio_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let mut jm = JournalManager::open_or_safe_mode(&tmp_dir.join("journal.json"));
+
+    let seed = |jm: &mut JournalManager, tid: i32| {
+        let live = std::cell::RefCell::new("0:0".to_string());
+        jm.write_controlled_with_ops(
+            &format!("thread_prio:{}", tid),
+            JournalKind::EphemeralThread,
+            "-6:8192",
+            Some(ThreadIdentity {
+                pid: 100,
+                tid,
+                proc_start_ticks: 10,
+                tid_start_ticks: 20,
+            }),
+            || Ok(live.borrow().clone()),
+            |v| {
+                *live.borrow_mut() = v.to_string();
+                Ok(())
+            },
+        )
+        .unwrap();
+        ThreadPrioritySnapshot {
+            pid: 100,
+            tid,
+            proc_start_ticks: 10,
+            tid_start_ticks: 20,
+            orig_nice: 0,
+            orig_ioprio: 0,
+        }
+    };
+
+    // setpriority ESRCH retires cleanly with Ok(false)
+    let snap1 = seed(&mut jm, 501);
+    let r1 = restore_tier1_priority_with_typed_ops(
+        &mut jm,
+        &snap1,
+        |_, _, _, _| true,
+        |_| Ok((0, 0)),
+        |_, _, _| Err(PriorityOpError::Esrch(501)),
+    );
+    assert_eq!(r1, Ok(false));
+    assert_eq!(jm.entry_ownership_state("thread_prio:501"), None);
+
+    // getpriority ESRCH on read-back retires cleanly with Ok(false)
+    let snap2 = seed(&mut jm, 502);
+    let r2 = restore_tier1_priority_with_typed_ops(
+        &mut jm,
+        &snap2,
+        |_, _, _, _| true,
+        |_| Err(PriorityOpError::Esrch(502)),
+        |_, _, _| Ok(()),
+    );
+    assert_eq!(r2, Ok(false));
+    assert_eq!(jm.entry_ownership_state("thread_prio:502"), None);
+
+    // Non-ESRCH errno=30 MUST NOT be swallowed as ESRCH
+    let snap3 = seed(&mut jm, 503);
+    let r3 = restore_tier1_priority_with_typed_ops(
+        &mut jm,
+        &snap3,
+        |_, _, _, _| true,
+        |_| Err(PriorityOpError::Other("getpriority(503) errno=30".to_string())),
+        |_, _, _| Err(PriorityOpError::Other("setpriority(503, 0) errno=30".to_string())),
+    );
+    assert!(r3.is_err());
+    assert_eq!(
+        jm.entry_ownership_state("thread_prio:503"),
+        Some(OwnershipState::RestorePending)
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

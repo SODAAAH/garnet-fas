@@ -340,12 +340,6 @@ fun SystemScreen(
                     }
                     if (snap != null) {
                         Text(
-                            text = "Ownership mode: ${snap.ownership_mode.name}",
-                            fontSize = 11.sp,
-                            fontFamily = FontFamily.Monospace,
-                            color = c.textSecondary
-                        )
-                        Text(
                             text = "Daemon: ${String.format(Locale.US, "%.1f MB", snap.daemon_rss_kb / 1024.0)} RSS · ${String.format(Locale.US, "%.1f%%", snap.daemon_cpu_pct)} CPU",
                             fontSize = 11.sp,
                             fontFamily = FontFamily.Monospace,

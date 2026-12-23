@@ -24,7 +24,6 @@ import com.garnet.fas.manager.data.JournalSummary
 import com.garnet.fas.manager.data.MacroCapabilities
 import com.garnet.fas.manager.data.MetricConfidence
 import com.garnet.fas.manager.data.OperatingMode
-import com.garnet.fas.manager.data.OwnershipMode
 import com.garnet.fas.manager.data.SessionScorecard
 import com.garnet.fas.manager.data.SystemProfileMode
 import com.garnet.fas.manager.data.ThermalStage
@@ -152,7 +151,6 @@ private fun sampleUiState(
         system_profile_mode = systemProfileMode,
         active_system_profile = if (systemProfileMode == SystemProfileMode.AUTO) SystemProfileMode.GAMING else systemProfileMode,
         disable_all_tweaks = paused,
-        ownership_mode = OwnershipMode.STANDALONE,
         journal_summary = JournalSummary(
             total_entries = 4,
             owned_count = 2,

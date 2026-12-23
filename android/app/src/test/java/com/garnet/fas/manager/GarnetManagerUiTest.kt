@@ -23,7 +23,6 @@ import com.garnet.fas.manager.data.JournalSummary
 import com.garnet.fas.manager.data.MacroCapabilities
 import com.garnet.fas.manager.data.MetricConfidence
 import com.garnet.fas.manager.data.OperatingMode
-import com.garnet.fas.manager.data.OwnershipMode
 import com.garnet.fas.manager.data.SessionScorecard
 import com.garnet.fas.manager.data.SystemProfileMode
 import com.garnet.fas.manager.data.ThermalStage
@@ -65,7 +64,6 @@ class GarnetManagerUiTest {
             system_profile_mode = SystemProfileMode.AUTO,
             active_system_profile = SystemProfileMode.GAMING,
             disable_all_tweaks = paused,
-            ownership_mode = OwnershipMode.STANDALONE,
             frame = FrameMetrics(
                 source = FrameSourceKind.EBPF_QUEUE_BUFFER_SUBMISSION,
                 confidence = MetricConfidence.MEASURED,

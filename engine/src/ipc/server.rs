@@ -779,19 +779,6 @@ pub fn dispatch_request(
             logger.log("INFO", "ipc", &format!("Tuning updated for {:?}", profile));
             IpcResponse::empty_ok("tuning_updated")
         }
-        IpcRequest::SetAzenithRespect {
-            respect_profile,
-            respect_thermalcore: _,
-        } => {
-            guard.config.azenith.respect_azenith_profile = respect_profile;
-            // Thermal deference is always enforced and cannot be disabled via IPC.
-            guard.config.azenith.respect_thermalcore = true;
-            guard.config_dirty = true;
-            if let Err(e) = save_config_atomic(&guard.config_path, &guard.config) {
-                return IpcResponse::err("persist_failed", &e);
-            }
-            IpcResponse::empty_ok("azenith_prefs_updated")
-        }
         IpcRequest::GetGames => IpcResponse::Ok {
             protocol_version: PROTOCOL_VERSION,
             message: None,

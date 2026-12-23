@@ -545,7 +545,7 @@ impl ThermalMonitor {
         }
 
         // Informational check: record when policy0/policy4 scaling_max_freq sits below hardware max
-        // (either AZenith Balanced cap or userspace mi_thermald throttling). Never triggers ThermalLimited alone.
+        // (e.g. userspace mi_thermald throttling). Never triggers ThermalLimited alone.
         let mut vendor_cap_reasons = Vec::new();
         for (policy, label) in [("policy0", "little"), ("policy4", "big")] {
             let info_p = format!(

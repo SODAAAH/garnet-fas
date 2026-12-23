@@ -22,15 +22,6 @@ pub enum SystemProfileMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum OwnershipMode {
-    Standalone,
-    Coexistence,
-    #[default]
-    UnknownOwnership,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum ScreenState {
     On,
     Off,
@@ -604,46 +595,6 @@ impl Default for ThermalTelemetry {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AzProfile {
-    Performance,
-    Balanced,
-    Eco,
-    Unknown,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AzState {
-    pub installed: bool,
-    pub running: bool,
-    pub version: String,
-    pub profile: AzProfile,
-    pub auto_mode: bool,
-    pub thermalcore_enabled: bool,
-    pub active_game_pkg: Option<String>,
-    pub active_game_pid: Option<u32>,
-    pub refresh_rate_hz: Option<u32>,
-    pub conflict_warnings: Vec<String>,
-}
-
-impl Default for AzState {
-    fn default() -> Self {
-        Self {
-            installed: false,
-            running: false,
-            version: String::new(),
-            profile: AzProfile::Unknown,
-            auto_mode: false,
-            thermalcore_enabled: false,
-            active_game_pkg: None,
-            active_game_pid: None,
-            refresh_rate_hz: None,
-            conflict_warnings: Vec::new(),
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResourceOwnershipEntry {
     pub resource: String,
@@ -826,7 +777,6 @@ pub struct DaemonSnapshot {
     pub cpu: CpuTelemetry,
     pub gpu: GpuTelemetry,
     pub thermal: ThermalTelemetry,
-    pub azenith: AzState,
     pub actuation: ActuationPlan,
     pub resource_ownership: Vec<ResourceOwnershipEntry>,
     pub observer_status: String,
@@ -849,8 +799,6 @@ pub struct DaemonSnapshot {
     pub active_system_profile: SystemProfileMode,
     #[serde(default)]
     pub disable_all_tweaks: bool,
-    #[serde(default)]
-    pub ownership_mode: OwnershipMode,
     #[serde(default)]
     pub screen_state: ScreenState,
     #[serde(default)]

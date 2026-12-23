@@ -47,16 +47,6 @@ if [ "$DEVICE" != "garnet" ] && [ "$MODEL" != "23122PCD1G" ]; then
     exit 0
 fi
 
-# Give AZenith a short window to finish startup if installed
-if [ -d "/data/adb/modules/AZenith" ] && [ ! -f "/data/adb/modules/AZenith/disable" ]; then
-    WAIT=0
-    while [ "$WAIT" -lt 10 ]; do
-        [ "$(getprop persist.sys.azenith.state)" = "running" ] && break
-        sleep 1
-        WAIT=$((WAIT + 1))
-    done
-fi
-
 mkdir -p "$DATA_DIR/config" "$RUN_DIR" "$LOG_DIR/sessions"
 
 # Install/update bundled Manager APK as a regular data app if needed

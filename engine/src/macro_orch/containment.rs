@@ -195,6 +195,22 @@ where
     Ok(true)
 }
 
+fn is_exact_esrch_message(msg: &str) -> bool {
+    if msg.contains("ESRCH") {
+        return true;
+    }
+    let mut rest = msg;
+    while let Some(idx) = rest.find("errno=") {
+        let after = &rest[idx + "errno=".len()..];
+        let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits == "3" {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
 /// Restores a snapshotted thread's original `(nice, ioprio)` with canonical read-back verification
 /// and transactional partial-restore handling:
 /// - Skips writes and retires the stale entry when thread identity mismatches (dead/reused TID).
@@ -225,6 +241,10 @@ where
     }
     let set_ioprio = normalize_ioprio_for_set(snap.orig_ioprio);
     if let Err(err) = set_nice_ioprio(snap.tid, snap.orig_nice, set_ioprio) {
+        if is_exact_esrch_message(&err) {
+            journal.retire_ephemeral_entry(&key);
+            return Ok(false);
+        }
         let live = get_nice_ioprio(snap.tid)
             .ok()
             .map(|(n, io)| format!("{}:{}", n, io));
@@ -249,6 +269,132 @@ where
             }
         }
         Err(e) => {
+            if is_exact_esrch_message(&e) {
+                journal.retire_ephemeral_entry(&key);
+                return Ok(false);
+            }
+            journal.record_partial_restore(&key, None);
+            Err(format!("thread_prio:{} read-back failed: {}", snap.tid, e))
+        }
+    }
+}
+
+pub const ESRCH_ERRNO: i32 = 3;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PriorityOpError {
+    Esrch(i32),
+    Other(String),
+}
+
+impl std::fmt::Display for PriorityOpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PriorityOpError::Esrch(tid) => write!(f, "ESRCH: thread {} exited", tid),
+            PriorityOpError::Other(msg) => write!(f, "{}", msg),
+        }
+    }
+}
+
+/// Evaluates POSIX `getpriority(PRIO_PROCESS, tid)` after caller cleared `errno = 0`.
+/// Legitimate `nice == -1` with `errno == 0` succeeds; `errno == ESRCH` retires stale TID.
+pub fn parse_getpriority_result(tid: i32, nice: i32, errno: i32) -> Result<i32, PriorityOpError> {
+    if nice == -1 && errno != 0 {
+        if errno == ESRCH_ERRNO {
+            Err(PriorityOpError::Esrch(tid))
+        } else {
+            Err(PriorityOpError::Other(format!(
+                "getpriority({}) errno={}",
+                tid, errno
+            )))
+        }
+    } else {
+        Ok(nice)
+    }
+}
+
+/// Evaluates POSIX `setpriority(PRIO_PROCESS, tid, nice)` return code + errno.
+pub fn parse_setpriority_result(
+    tid: i32,
+    nice: i32,
+    rc: i32,
+    errno: i32,
+) -> Result<(), PriorityOpError> {
+    if rc == 0 {
+        Ok(())
+    } else if errno == ESRCH_ERRNO {
+        Err(PriorityOpError::Esrch(tid))
+    } else {
+        Err(PriorityOpError::Other(format!(
+            "setpriority({}, {}) errno={}",
+            tid, nice, errno
+        )))
+    }
+}
+
+/// Restores a snapshotted thread's original `(nice, ioprio)` with explicit typed `ESRCH` handling:
+/// - `ESRCH` (`errno=3`) from either `getpriority` or `setpriority` retires the stale TID cleanly
+///   (`Ok(false)`) without emitting error logs.
+/// - Non-`ESRCH` errors propagate explicitly as `Err` and retain `RestorePending` for retry.
+pub fn restore_tier1_priority_with_typed_ops<FVerify, FGet, FSet>(
+    journal: &mut JournalManager,
+    snap: &ThreadPrioritySnapshot,
+    mut verify_ticks: FVerify,
+    mut get_nice_ioprio: FGet,
+    mut set_nice_ioprio: FSet,
+) -> Result<bool, String>
+where
+    FVerify: FnMut(u32, i32, u64, u64) -> bool,
+    FGet: FnMut(i32) -> Result<(i32, i32), PriorityOpError>,
+    FSet: FnMut(i32, i32, i32) -> Result<(), PriorityOpError>,
+{
+    let key = format!("thread_prio:{}", snap.tid);
+    if !verify_ticks(
+        snap.pid,
+        snap.tid,
+        snap.proc_start_ticks,
+        snap.tid_start_ticks,
+    ) {
+        journal.retire_ephemeral_entry(&key);
+        return Ok(false);
+    }
+    let set_ioprio = normalize_ioprio_for_set(snap.orig_ioprio);
+    match set_nice_ioprio(snap.tid, snap.orig_nice, set_ioprio) {
+        Ok(()) => {}
+        Err(PriorityOpError::Esrch(_)) => {
+            journal.retire_ephemeral_entry(&key);
+            return Ok(false);
+        }
+        Err(PriorityOpError::Other(err)) => {
+            let live = get_nice_ioprio(snap.tid)
+                .ok()
+                .map(|(n, io)| format!("{}:{}", n, io));
+            journal.record_partial_restore(&key, live.as_deref());
+            return Err(err);
+        }
+    }
+    match get_nice_ioprio(snap.tid) {
+        Ok((live_nice, live_io)) => {
+            if live_nice == snap.orig_nice && ioprio_matches(live_io, snap.orig_ioprio) {
+                journal.mark_entry_restored(&key);
+                Ok(true)
+            } else {
+                let live_str = format!("{}:{}", live_nice, live_io);
+                journal.record_partial_restore(&key, Some(&live_str));
+                Err(format!(
+                    "thread_prio:{} read-back mismatch (expected '{}:{}', live '{}')",
+                    snap.tid,
+                    snap.orig_nice,
+                    canonical_ioprio(snap.orig_ioprio),
+                    live_str
+                ))
+            }
+        }
+        Err(PriorityOpError::Esrch(_)) => {
+            journal.retire_ephemeral_entry(&key);
+            Ok(false)
+        }
+        Err(PriorityOpError::Other(e)) => {
             journal.record_partial_restore(&key, None);
             Err(format!("thread_prio:{} read-back failed: {}", snap.tid, e))
         }
@@ -256,7 +402,7 @@ where
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-pub fn get_real_nice_ioprio(tid: i32) -> Result<(i32, i32), String> {
+pub fn get_real_nice_ioprio_typed(tid: i32) -> Result<(i32, i32), PriorityOpError> {
     const PRIO_PROCESS: i32 = 0;
     extern "C" {
         fn getpriority(which: i32, who: u32) -> i32;
@@ -269,30 +415,39 @@ pub fn get_real_nice_ioprio(tid: i32) -> Result<(i32, i32), String> {
         }
         let nice = getpriority(PRIO_PROCESS, tid as u32);
         let err = if !ep.is_null() { *ep } else { 0 };
-        if nice == -1 && err != 0 {
-            return Err(format!("getpriority({}) errno={}", tid, err));
-        }
-        let ioprio = get_real_ioprio(tid)?;
+        let nice = parse_getpriority_result(tid, nice, err)?;
+        let ioprio = get_real_ioprio(tid).map_err(PriorityOpError::Other)?;
         Ok((nice, ioprio))
     }
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-pub fn set_real_nice_ioprio(tid: i32, nice: i32, ioprio: i32) -> Result<(), String> {
+pub fn get_real_nice_ioprio(tid: i32) -> Result<(i32, i32), String> {
+    get_real_nice_ioprio_typed(tid).map_err(|e| e.to_string())
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn set_real_nice_ioprio_typed(tid: i32, nice: i32, ioprio: i32) -> Result<(), PriorityOpError> {
     const PRIO_PROCESS: i32 = 0;
     extern "C" {
         fn setpriority(which: i32, who: u32, prio: i32) -> i32;
+        fn __errno() -> *mut i32;
     }
-    let rc = unsafe { setpriority(PRIO_PROCESS, tid as u32, nice) };
-    if rc != 0 {
-        return Err(format!(
-            "setpriority({}, {}) failed: {}",
-            tid,
-            nice,
-            std::io::Error::last_os_error()
-        ));
+    unsafe {
+        let ep = __errno();
+        if !ep.is_null() {
+            *ep = 0;
+        }
+        let rc = setpriority(PRIO_PROCESS, tid as u32, nice);
+        let err = if !ep.is_null() { *ep } else { 0 };
+        parse_setpriority_result(tid, nice, rc, err)?;
     }
-    set_real_ioprio(tid, ioprio)
+    set_real_ioprio(tid, ioprio).map_err(PriorityOpError::Other)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn set_real_nice_ioprio(tid: i32, nice: i32, ioprio: i32) -> Result<(), String> {
+    set_real_nice_ioprio_typed(tid, nice, ioprio).map_err(|e| e.to_string())
 }
 
 #[cfg(target_arch = "aarch64")]

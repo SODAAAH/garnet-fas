@@ -30,18 +30,11 @@ control_mode = "adpf_pid"
 [observer]
 # Primary ground-truth presentation timing via SurfaceFlinger --latency
 use_surfaceflinger = true
-# Dual-plane non-CO-RE eBPF uprobe with automatic 1500ms watchdog fallback to SurfaceFlinger
+# Dual-plane non-CO-RE eBPF uprobe with automatic watchdog fallback to SurfaceFlinger
 use_ebpf_uprobe = true
 frame_window_size = 120
 idle_gap_threshold_ms = 250.0
 missed_deadline_tolerance_pct = 12.0
-
-[azenith]
-enabled = true
-config_dir = "/data/adb/.config/AZenith"
-respect_azenith_profile = true
-# ThermalCore & vendor thermal deference is always enforced and cannot be disabled.
-fallback_foreground_poll = true
 
 [thermal]
 # Never disable or override system thermal protection.
@@ -80,13 +73,13 @@ thermal_guard_min_uclamp = 160
 thermal_guard_big_min_cpus = 2
 
 [hardware]
-# Resource ownership policy:
-# Garnet FAS uses per-task uclamp & core_ctl min_cpus (unclaimed by AZenith).
-# CPUFreq scaling_max_freq and scaling_governor remain owned by AZenith / PowerHAL.
+# Standalone resource ownership policy:
+# Garnet FAS uses per-task uclamp as the primary control lever.
+# CPUFreq scaling_max_freq and scaling_governor remain owned by System/PowerHAL.
 allow_task_uclamp = true
 allow_cgroup_uclamp = false
-allow_core_ctl_min_cpus = true
-# Disabled by default when AZenith/PowerHAL manages kgsl-3d0/devfreq/min_freq
+# Optional D+ actuators (off by default in Condition C):
+allow_core_ctl_min_cpus = false
 allow_gpu_min_freq = false
 single_core_saturation_pct = 88.0
 top_app_uclamp_cap = 0
@@ -104,8 +97,8 @@ enable_experimental_engines = false
 auto_discover_hot_tids = true
 
 [macro_orch]
-# All standalone AZenith-replacement orchestration features are opt-in and require
-# OwnershipMode::Standalone + ActivationTier >= Controlled.
+# All standalone macro orchestration features are opt-in and require
+# ActivationTier >= Controlled.
 enable_walt_tuning = false
 enable_ufs_tuning = false
 ufs_read_ahead_kb = 512

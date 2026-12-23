@@ -2,9 +2,9 @@ use crate::config::{HardwareConfig, ProfileTuning, ThermalConfig};
 use crate::controller::classifier::evaluate_bottleneck_signals_with_threshold;
 use crate::cpu::core_ctl::SiliconOppCalibration;
 use crate::types::{
-    ActuationPlan, AzProfile, AzState, BottleneckClass, BottleneckSignals, ControlLawMode,
+    ActuationPlan, BottleneckClass, BottleneckSignals, ControlLawMode,
     ControllerState, CpuTelemetry, FasProfile, FrameMetrics, GpuTelemetry, MetricConfidence,
-    OperatingMode, OwnershipMode, ThermalStage, ThermalTelemetry, ThermalZone,
+    OperatingMode, ThermalStage, ThermalTelemetry, ThermalZone,
 };
 
 /// Returns `true` when any temperature domain crosses its Zone 1 (`ThermalGuard`) warning threshold.
@@ -289,7 +289,6 @@ pub struct FasController {
     gpu_opp_boost_steps: usize,
     big_min_cpus: u32,
     in_error_safe_mode: bool,
-    respect_azenith_profile: bool,
     single_core_sat_pct: f64,
     enable_anti_bounce_hold: bool,
     placement_hold_ms: u64,
@@ -302,7 +301,6 @@ pub struct FasController {
     opp_calibration: SiliconOppCalibration,
     lite_mode: bool,
     coupled_gpu_eligible: bool,
-    ownership_mode: OwnershipMode,
     kgsl_floor_available: bool,
     discovered_gpu_opps_hz: Vec<u64>,
 }
@@ -319,7 +317,6 @@ impl Default for FasController {
             gpu_opp_boost_steps: 0,
             big_min_cpus: 2,
             in_error_safe_mode: false,
-            respect_azenith_profile: true,
             single_core_sat_pct: 88.0,
             enable_anti_bounce_hold: true,
             placement_hold_ms: 8000,
@@ -332,7 +329,6 @@ impl Default for FasController {
             opp_calibration: SiliconOppCalibration::default(),
             lite_mode: false,
             coupled_gpu_eligible: false,
-            ownership_mode: OwnershipMode::UnknownOwnership,
             kgsl_floor_available: false,
             discovered_gpu_opps_hz: Vec::new(),
         }
@@ -340,10 +336,6 @@ impl Default for FasController {
 }
 
 impl FasController {
-    pub fn set_respect_azenith_profile(&mut self, respect: bool) {
-        self.respect_azenith_profile = respect;
-    }
-
     pub fn set_single_core_sat_pct(&mut self, pct: f64) {
         self.single_core_sat_pct = pct.clamp(50.0, 100.0);
     }
@@ -377,12 +369,10 @@ impl FasController {
     pub fn set_coupled_gpu_context(
         &mut self,
         eligible: bool,
-        ownership: OwnershipMode,
         kgsl_floor_available: bool,
         discovered_opps_hz: Vec<u64>,
     ) {
         self.coupled_gpu_eligible = eligible;
-        self.ownership_mode = ownership;
         self.kgsl_floor_available = kgsl_floor_available;
         self.discovered_gpu_opps_hz = discovered_opps_hz;
     }
@@ -436,7 +426,6 @@ impl FasController {
         cpu: &CpuTelemetry,
         gpu: &GpuTelemetry,
         thermal: &ThermalTelemetry,
-        azenith: &AzState,
     ) -> ControllerDecision {
         let effective_mode = if mode == OperatingMode::Disabled {
             OperatingMode::Disabled
@@ -735,15 +724,10 @@ impl FasController {
         let gpu_tdp_conserve =
             bottleneck == BottleneckClass::GpuBound && !cpu.single_core_saturated;
 
-        let eco_active = self.respect_azenith_profile && azenith.profile == AzProfile::Eco;
-        if eco_active || frame.cap_locked {
+        if frame.cap_locked {
             self.anti_bounce_until_ms = 0;
         }
-        let eco_cap_factor = if eco_active || self.lite_mode {
-            0.5
-        } else {
-            1.0
-        };
+        let lite_cap_factor = if self.lite_mode { 0.5 } else { 1.0 };
 
         // Cap-locked cadence guard uses DynamicTargetLadder (or effective_target <= 60 fallback)
         let cadence_cap = if frame.cap_locked || effective_target <= 60 {
@@ -752,7 +736,7 @@ impl FasController {
             tuning.max_uclamp_min
         };
         let max_uclamp =
-            ((tuning.max_uclamp_min.min(cadence_cap) as f64) * eco_cap_factor).round() as u32;
+            ((tuning.max_uclamp_min.min(cadence_cap) as f64) * lite_cap_factor).round() as u32;
         let taper = thermal.thermal_taper_scale.clamp(0.35, 1.0);
         let base_effective_max_uclamp =
             ((max_uclamp as f64) * taper).round().clamp(0.0, 1024.0) as u32;
@@ -822,7 +806,6 @@ impl FasController {
                 self.anti_bounce_until_ms = 0;
             } else if prev_had_boost
                 && self.enable_anti_bounce_hold
-                && !eco_active
                 && !frame.cap_locked
             {
                 self.had_active_boost = false;
@@ -914,7 +897,6 @@ impl FasController {
                             self.state = ControllerState::Stable;
                             if self.enable_anti_bounce_hold
                                 && prev_tier == 1
-                                && !eco_active
                                 && !frame.cap_locked
                             {
                                 self.anti_bounce_until_ms =
@@ -1016,7 +998,6 @@ impl FasController {
             thermal_cfg,
             hw_cfg,
             thermal,
-            azenith,
             effective_mode,
             bottleneck,
             &reason,
@@ -1045,7 +1026,6 @@ impl FasController {
         thermal_cfg: &ThermalConfig,
         hw_cfg: &HardwareConfig,
         thermal: &ThermalTelemetry,
-        azenith: &AzState,
         effective_mode: OperatingMode,
         bottleneck: BottleneckClass,
         reason: &str,
@@ -1057,16 +1037,10 @@ impl FasController {
         guard_cap_opt: Option<u32>,
         thermal_guard_blockers: Vec<String>,
     ) -> ActuationPlan {
-        // Respect AZenith Eco mode by capping adaptive boost gently when respect_azenith_profile is enabled
-        let eco_active = self.respect_azenith_profile && azenith.profile == AzProfile::Eco;
-        if eco_active || cap_locked {
+        if cap_locked {
             self.anti_bounce_until_ms = 0;
         }
-        let eco_cap_factor = if eco_active || self.lite_mode {
-            0.5
-        } else {
-            1.0
-        };
+        let lite_cap_factor = if self.lite_mode { 0.5 } else { 1.0 };
 
         let cadence_cap = if cap_locked || effective_target <= 60 {
             384
@@ -1074,7 +1048,7 @@ impl FasController {
             tuning.max_uclamp_min
         };
         let max_uclamp =
-            ((tuning.max_uclamp_min.min(cadence_cap) as f64) * eco_cap_factor).round() as u32;
+            ((tuning.max_uclamp_min.min(cadence_cap) as f64) * lite_cap_factor).round() as u32;
         let taper = thermal.thermal_taper_scale.clamp(0.35, 1.0);
         let base_effective_max_uclamp =
             ((max_uclamp as f64) * taper).round().clamp(0.0, 1024.0) as u32;
@@ -1148,7 +1122,6 @@ impl FasController {
             && self.thermal_zone != ThermalZone::ThermalGuard
             && applied_uclamp_min == 0
             && now_ms < self.anti_bounce_until_ms
-            && !eco_active
             && !cap_locked
         {
             applied_uclamp_min = migration_floor;
@@ -1177,7 +1150,6 @@ impl FasController {
         let big_min_cpus = if self.thermal_zone == ThermalZone::ThermalGuard {
             thermal_cfg.thermal_guard_big_min_cpus.clamp(2, 4)
         } else if hw_cfg.allow_core_ctl_min_cpus
-            && !eco_active
             && !self.lite_mode
             && !gpu_tdp_conserve
             && !anti_bounce_hold_active
@@ -1187,20 +1159,17 @@ impl FasController {
             2
         };
 
-        // Coupled GPU Floor Lifting: strictly gated on Autonomous + Standalone + discovered OPPs
-        // + ThermalZone::Normal + ThermalStage::Nominal + healthy sensors + gpu_max_c < 70.0 + !lite_mode + !eco_active
+        // Coupled GPU Floor Lifting: strictly gated on Autonomous + discovered OPPs
+        // + ThermalZone::Normal + ThermalStage::Nominal + healthy sensors + gpu_max_c < 70.0 + !lite_mode
         let gpu_min_freq_hz = if hw_cfg.allow_gpu_min_freq
             && self.coupled_gpu_eligible
-            && self.ownership_mode == OwnershipMode::Standalone
             && self.kgsl_floor_available
             && !self.discovered_gpu_opps_hz.is_empty()
             && self.thermal_zone == ThermalZone::Normal
             && thermal.thermal_stage == ThermalStage::Nominal
             && thermal.sensor_confidence == MetricConfidence::Measured
             && thermal.gpu_max_c < 70.0
-            && !azenith.running
             && self.gpu_opp_boost_steps > 0
-            && !eco_active
             && !self.lite_mode
             && !cap_locked
         {
@@ -1223,17 +1192,6 @@ impl FasController {
             format!(
                 "Thermal Guard: boost floor capped at {} (cap {}, big min {})",
                 applied_uclamp_min, guard_cap, big_min_cpus
-            )
-        } else if eco_active && taper < 0.99 {
-            format!(
-                "AZenith Eco & thermal taper ({:.0}%) limit Tier {} boost",
-                taper * 100.0,
-                self.uclamp_tier
-            )
-        } else if eco_active {
-            format!(
-                "AZenith Eco restricts performance (Tier {})",
-                self.uclamp_tier
             )
         } else if thermal.predictive_taper_active {
             format!(

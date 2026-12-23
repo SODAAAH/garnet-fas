@@ -53,7 +53,6 @@ import com.garnet.fas.manager.data.GameProfileEntry
 import com.garnet.fas.manager.data.HwuiRendererMode
 import com.garnet.fas.manager.data.MacroConfig
 import com.garnet.fas.manager.data.OperatingMode
-import com.garnet.fas.manager.data.OwnershipMode
 import com.garnet.fas.manager.data.ProfileTuning
 import com.garnet.fas.manager.data.SystemProfileMode
 import com.garnet.fas.manager.ui.components.SectionHeader
@@ -99,10 +98,9 @@ fun PerformanceScreen(
     val persistedFasProfile = cfg?.general?.profile ?: snap?.profile ?: FasProfile.GAMING
     val persistedCustom = cfg?.profiles?.custom ?: ProfileTuning()
     val killSwitch = snap?.disable_all_tweaks ?: cfg?.general?.disable_all_tweaks ?: false
-    val ownership = snap?.ownership_mode ?: OwnershipMode.UNKNOWN_OWNERSHIP
     val macroCfg = cfg?.macro_orch ?: MacroConfig()
     val macroCaps = snap?.macro_caps
-    val standaloneActive = ownership == OwnershipMode.STANDALONE && persistedTier != ActivationTier.MONITOR_ONLY && !killSwitch
+    val standaloneActive = persistedTier != ActivationTier.MONITOR_ONLY && !killSwitch
 
     val selectedBoostMode = TuneStateMapper.deriveBoostMode(persistedOpMode, persistedTier)
     val selectedProfileChoice = TuneStateMapper.deriveProfileChoice(persistedSysMode, persistedFasProfile)

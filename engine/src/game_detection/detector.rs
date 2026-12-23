@@ -1,5 +1,5 @@
 use crate::config::{GameProfileEntry, GamesConfig};
-use crate::types::{AzState, CgroupMountInfo, CgroupVersion, ScreenState};
+use crate::types::{CgroupMountInfo, CgroupVersion, ScreenState};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -282,63 +282,8 @@ pub struct DetectedGame {
     pub profile_entry: GameProfileEntry,
 }
 
-pub fn detect_active_game(
-    games: &GamesConfig,
-    azenith: &AzState,
-    fallback_poll: bool,
-) -> Option<DetectedGame> {
-    detect_active_game_with_az_dir(games, azenith, fallback_poll, "/data/adb/.config/AZenith")
-}
-
-pub fn detect_active_game_with_az_dir(
-    games: &GamesConfig,
-    azenith: &AzState,
-    fallback_poll: bool,
-    az_config_dir: &str,
-) -> Option<DetectedGame> {
-    // 1. Prefer verified AZenith gameinfo when available (zero extra polling overhead)
-    if let (Some(pkg), Some(pid)) = (&azenith.active_game_pkg, azenith.active_game_pid) {
-        if let Some(entry) = games.games.iter().find(|g| g.enabled && g.package == *pkg) {
-            if is_pid_alive(pid) {
-                return Some(DetectedGame {
-                    package: pkg.clone(),
-                    pid,
-                    profile_entry: entry.clone(),
-                });
-            }
-        }
-    }
-
-    if !fallback_poll {
-        return None;
-    }
-
-    // 2. Fallback: read AZenith app_status focused_app from configured az_config_dir if present
-    let status_path = format!("{}/app_status", az_config_dir.trim_end_matches('/'));
-    if let Ok(app_status) = fs::read_to_string(&status_path) {
-        for line in app_status.lines() {
-            if let Some(rest) = line.strip_prefix("focused_app ") {
-                let mut parts = rest.split_whitespace();
-                if let (Some(pkg), Some(pid_s)) = (parts.next(), parts.next()) {
-                    if let Ok(pid) = pid_s.parse::<u32>() {
-                        if let Some(entry) =
-                            games.games.iter().find(|g| g.enabled && g.package == pkg)
-                        {
-                            if is_pid_alive(pid) {
-                                return Some(DetectedGame {
-                                    package: pkg.to_string(),
-                                    pid,
-                                    profile_entry: entry.clone(),
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // 3. Passive zero-IPC probe via discovered cgroup top-app (`cgroup.procs` or legacy `tasks`)
+pub fn detect_active_game(games: &GamesConfig) -> Option<DetectedGame> {
+    // 1. Passive zero-IPC probe via discovered cgroup top-app (`cgroup.procs` or legacy `tasks`)
     let cg_info = discover_cgroup_mounts();
     let mut cgroup_candidates: Vec<PathBuf> = Vec::new();
     if let Some(ref m) = cg_info.cpuset_mount {
@@ -357,21 +302,19 @@ pub fn detect_active_game_with_az_dir(
         }
     }
 
-    // 4. Direct lightweight dumpsys check only when AZenith is unavailable/stopped
-    if !azenith.running {
-        if let Some(focused_pkg) = query_focused_window_package() {
-            if let Some(entry) = games
-                .games
-                .iter()
-                .find(|g| g.enabled && g.package == focused_pkg)
-            {
-                if let Some(pid) = pidof_package(&focused_pkg) {
-                    return Some(DetectedGame {
-                        package: focused_pkg,
-                        pid,
-                        profile_entry: entry.clone(),
-                    });
-                }
+    // 2. Direct lightweight dumpsys fallback when cgroup probe did not match
+    if let Some(focused_pkg) = query_focused_window_package() {
+        if let Some(entry) = games
+            .games
+            .iter()
+            .find(|g| g.enabled && g.package == focused_pkg)
+        {
+            if let Some(pid) = pidof_package(&focused_pkg) {
+                return Some(DetectedGame {
+                    package: focused_pkg,
+                    pid,
+                    profile_entry: entry.clone(),
+                });
             }
         }
     }
@@ -452,10 +395,6 @@ pub fn parse_dumpsys_focus_output(text: &str) -> Option<String> {
         }
     }
     None
-}
-
-fn is_pid_alive(pid: u32) -> bool {
-    Path::new(&format!("/proc/{}", pid)).exists()
 }
 
 fn pidof_package(pkg: &str) -> Option<u32> {

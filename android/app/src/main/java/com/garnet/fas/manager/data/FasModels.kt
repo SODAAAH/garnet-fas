@@ -20,13 +20,6 @@ enum class SystemProfileMode {
 }
 
 @Serializable
-enum class OwnershipMode {
-    @SerialName("standalone") STANDALONE,
-    @SerialName("coexistence") COEXISTENCE,
-    @SerialName("unknown_ownership") UNKNOWN_OWNERSHIP
-}
-
-@Serializable
 enum class ScreenState {
     @SerialName("on") ON,
     @SerialName("off") OFF,
@@ -258,7 +251,6 @@ data class FrameMetrics(
     val system_profile_mode: SystemProfileMode = SystemProfileMode.AUTO,
     val active_system_profile: SystemProfileMode = SystemProfileMode.AUTO,
     val disable_all_tweaks: Boolean = false,
-    val ownership_mode: OwnershipMode = OwnershipMode.UNKNOWN_OWNERSHIP,
     val screen_state: ScreenState = ScreenState.UNKNOWN,
     val journal_summary: JournalSummary = JournalSummary(),
     val macro_caps: MacroCapabilities = MacroCapabilities(),
@@ -443,7 +435,6 @@ data class DaemonSnapshot(
     val system_profile_mode: SystemProfileMode = SystemProfileMode.AUTO,
     val active_system_profile: SystemProfileMode = SystemProfileMode.AUTO,
     val disable_all_tweaks: Boolean = false,
-    val ownership_mode: OwnershipMode = OwnershipMode.UNKNOWN_OWNERSHIP,
     val screen_state: ScreenState = ScreenState.UNKNOWN,
     val journal_summary: JournalSummary = JournalSummary(),
     val macro_caps: MacroCapabilities = MacroCapabilities(),

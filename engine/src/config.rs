@@ -12,7 +12,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub struct FasConfig {
     pub general: GeneralConfig,
     pub observer: ObserverConfig,
-    pub azenith: AzenithConfig,
     pub thermal: ThermalConfig,
     pub hardware: HardwareConfig,
     #[serde(default)]
@@ -200,21 +199,13 @@ pub struct ObserverConfig {
     pub missed_deadline_tolerance_pct: f64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AzenithConfig {
-    pub enabled: bool,
-    pub config_dir: String,
-    pub respect_azenith_profile: bool,
-    #[serde(default = "default_true")]
-    pub respect_thermalcore: bool,
-    pub fallback_foreground_poll: bool,
-}
-
 fn default_true() -> bool {
     true
 }
 
 pub const BATTERY_CRITICAL_MAX_TEMP_C: f64 = 44.5;
+pub const LEGACY_SKIN_WARN_DEFAULT_C: f64 = 46.5;
+pub const LEGACY_BATTERY_WARN_DEFAULT_C: f64 = 44.5;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ThermalConfig {
@@ -635,13 +626,6 @@ impl Default for FasConfig {
                 idle_gap_threshold_ms: 250.0,
                 missed_deadline_tolerance_pct: 12.0,
             },
-            azenith: AzenithConfig {
-                enabled: true,
-                config_dir: "/data/adb/.config/AZenith".to_string(),
-                respect_azenith_profile: true,
-                respect_thermalcore: true,
-                fallback_foreground_poll: true,
-            },
             thermal: ThermalConfig {
                 cpu_warn_temp_c: 78.0,
                 cpu_critical_temp_c: 86.0,
@@ -669,7 +653,7 @@ impl Default for FasConfig {
             hardware: HardwareConfig {
                 allow_task_uclamp: true,
                 allow_cgroup_uclamp: false,
-                allow_core_ctl_min_cpus: true,
+                allow_core_ctl_min_cpus: false,
                 allow_gpu_min_freq: false,
                 single_core_saturation_pct: 88.0,
                 top_app_uclamp_cap: 0,
@@ -840,16 +824,12 @@ pub fn merge_config_file(
         .is_none();
     merge_toml_values(&mut merged_val, user_val);
 
-    // Migrate pre-v3.2.3 shipped chassis warn defaults (46.5 / 44.5) when new critical keys
-    // were absent so upgrade merges stay valid under warn < critical.
+    // Migrate ONLY known shipped pre-v3.2.3 chassis warning defaults (46.5 / 44.5) when the
+    // corresponding critical key was absent from the original TOML. Never overwrite custom values.
     if let Some(th_tbl) = merged_val.get_mut("thermal").and_then(|v| v.as_table_mut()) {
         if legacy_missing_skin_crit {
-            let warn = th_tbl.get("skin_warn_temp_c").and_then(|v| v.as_float());
-            let crit = th_tbl
-                .get("skin_critical_temp_c")
-                .and_then(|v| v.as_float());
-            if let (Some(w), Some(c)) = (warn, crit) {
-                if w >= c {
+            if let Some(w) = th_tbl.get("skin_warn_temp_c").and_then(|v| v.as_float()) {
+                if (w - LEGACY_SKIN_WARN_DEFAULT_C).abs() < 1e-6 {
                     th_tbl.insert(
                         "skin_warn_temp_c".to_string(),
                         toml::Value::Float(default_cfg.thermal.skin_warn_temp_c),
@@ -858,12 +838,8 @@ pub fn merge_config_file(
             }
         }
         if legacy_missing_batt_crit {
-            let warn = th_tbl.get("battery_warn_temp_c").and_then(|v| v.as_float());
-            let crit = th_tbl
-                .get("battery_critical_temp_c")
-                .and_then(|v| v.as_float());
-            if let (Some(w), Some(c)) = (warn, crit) {
-                if w >= c {
+            if let Some(w) = th_tbl.get("battery_warn_temp_c").and_then(|v| v.as_float()) {
+                if (w - LEGACY_BATTERY_WARN_DEFAULT_C).abs() < 1e-6 {
                     th_tbl.insert(
                         "battery_warn_temp_c".to_string(),
                         toml::Value::Float(default_cfg.thermal.battery_warn_temp_c),
@@ -873,18 +849,14 @@ pub fn merge_config_file(
         }
     }
 
-    // Enforce non-disableable thermal deference even in migrated v1.0/v1.1 configs
-    if let Some(az_tbl) = merged_val.get_mut("azenith").and_then(|v| v.as_table_mut()) {
-        az_tbl.insert(
-            "respect_thermalcore".to_string(),
-            toml::Value::Boolean(true),
-        );
+    // Strip legacy [azenith] section if present in older on-device configs.
+    if let Some(root_tbl) = merged_val.as_table_mut() {
+        root_tbl.remove("azenith");
     }
 
-    let mut merged_cfg: FasConfig = merged_val
+    let merged_cfg: FasConfig = merged_val
         .try_into()
         .map_err(|e| format!("Merged config failed schema validation: {}", e))?;
-    merged_cfg.azenith.respect_thermalcore = true;
     merged_cfg.thermal.validate()?;
 
     let backup_path = backup_path_for(user_cfg_path);

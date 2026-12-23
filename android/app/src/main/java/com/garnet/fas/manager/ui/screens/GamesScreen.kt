@@ -53,7 +53,6 @@ import com.garnet.fas.manager.data.ConnectionState
 import com.garnet.fas.manager.data.FasProfile
 import com.garnet.fas.manager.data.GameProfileEntry
 import com.garnet.fas.manager.data.GlDriverMode
-import com.garnet.fas.manager.data.OwnershipMode
 import com.garnet.fas.manager.ui.components.AppIconBadge
 import com.garnet.fas.manager.ui.components.SectionHeader
 import com.garnet.fas.manager.ui.components.SegmentedStrip
@@ -81,8 +80,7 @@ fun GamesScreen(
     val globalProfile = cfg?.general?.profile ?: state.snapshot?.profile ?: FasProfile.GAMING
     val tier = state.snapshot?.activation_tier ?: cfg?.general?.activation_tier ?: ActivationTier.MONITOR_ONLY
     val killSwitch = state.snapshot?.disable_all_tweaks ?: cfg?.general?.disable_all_tweaks ?: false
-    val ownership = state.snapshot?.ownership_mode ?: OwnershipMode.UNKNOWN_OWNERSHIP
-    val standaloneActive = ownership == OwnershipMode.STANDALONE && tier != ActivationTier.MONITOR_ONLY && !killSwitch
+    val standaloneActive = tier != ActivationTier.MONITOR_ONLY && !killSwitch
     val macroCaps = state.snapshot?.macro_caps
     val macroUnlocked = connected && !state.isBusy && standaloneActive
     val angleOk = macroCaps?.angle_driver_available == true

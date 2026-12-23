@@ -16,7 +16,7 @@ use crate::macro_orch::per_app::{
 use crate::macro_orch::preload::PreloadHandle;
 use crate::macro_orch::walt_io::{apply_ufs_read_ahead_with_ops, apply_walt_tunable_with_ops};
 use crate::types::{
-    ActivationTier, HwuiRendererMode, MacroCapabilities, OwnershipMode, SystemProfileMode,
+    ActivationTier, HwuiRendererMode, MacroCapabilities, SystemProfileMode,
 };
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -24,17 +24,15 @@ use std::path::Path;
 use std::process::Command;
 
 /// Non-negotiable strict macro orchestration gate:
-/// Requires `OwnershipMode::Standalone`, `!disable_all_tweaks`, `ActivationTier >= Controlled`,
+/// Requires `!disable_all_tweaks`, `ActivationTier >= Controlled`,
 /// `!error_safe_mode`, and `active_system_profile != SystemProfileMode::Disabled`.
 pub fn macro_gate_allows(
-    ownership: OwnershipMode,
     disable_all_tweaks: bool,
     tier: ActivationTier,
     error_safe_mode: bool,
     active_system_profile: SystemProfileMode,
 ) -> bool {
-    ownership == OwnershipMode::Standalone
-        && !disable_all_tweaks
+    !disable_all_tweaks
         && matches!(
             tier,
             ActivationTier::Controlled | ActivationTier::Autonomous
@@ -45,7 +43,6 @@ pub fn macro_gate_allows(
 
 #[derive(Debug)]
 pub struct MacroReconcileContext<'a> {
-    pub ownership: OwnershipMode,
     pub disable_all_tweaks: bool,
     pub tier: ActivationTier,
     pub error_safe_mode: bool,
@@ -413,7 +410,6 @@ impl MacroOrchestrator {
     ) -> Vec<String> {
         let mut errs = Vec::new();
         let allowed = macro_gate_allows(
-            ctx.ownership,
             ctx.disable_all_tweaks,
             ctx.tier,
             ctx.error_safe_mode,

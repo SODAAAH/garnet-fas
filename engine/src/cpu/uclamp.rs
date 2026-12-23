@@ -19,6 +19,39 @@ pub struct TrackedTidState {
 
 pub type TrackedTidMap = HashMap<i32, TrackedTidState>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreOutcome {
+    Restored,
+    Exited,
+    ExternalOverride,
+    TransientIoError,
+    UnverifiedIdentity,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TaskRestoreSummary {
+    pub restored: usize,
+    pub exited: usize,
+    pub relinquished_external: usize,
+    pub unresolved_transient: usize,
+    pub unresolved_unverified: usize,
+    pub errors: Vec<String>,
+}
+
+impl TaskRestoreSummary {
+    pub fn total_retired(&self) -> usize {
+        self.restored + self.exited + self.relinquished_external
+    }
+
+    pub fn total_unresolved(&self) -> usize {
+        self.unresolved_transient + self.unresolved_unverified
+    }
+
+    pub fn is_clean(&self) -> bool {
+        self.total_unresolved() == 0 && self.errors.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct TaskUclampOutcome {
     pub syscalls_updated: usize,
@@ -434,10 +467,39 @@ pub fn parse_proc_stat_str(raw: &str) -> Option<ProcStatSnapshot> {
     })
 }
 
+/// Maps a `/proc/<pid>/task/<tid>/stat` read result into:
+/// - `Ok(None)`: confirmed gone (`NotFound` / `ESRCH`) — safe to retire.
+/// - `Ok(Some(snap))`: valid parsed snapshot.
+/// - `Err(reason)`: transient I/O or malformed parse (`UnverifiedIdentity`) — retain & retry.
+pub fn read_proc_stat_with_reader<F>(
+    stat_path: &str,
+    mut read_fn: F,
+) -> Result<Option<ProcStatSnapshot>, String>
+where
+    F: FnMut(&str) -> std::io::Result<String>,
+{
+    match read_fn(stat_path) {
+        Ok(raw) => parse_proc_stat_str(&raw)
+            .map(Some)
+            .ok_or_else(|| format!("unparseable proc stat at {}", stat_path)),
+        Err(e) => {
+            if e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(3) {
+                Ok(None)
+            } else {
+                Err(format!("read {}: {}", stat_path, e))
+            }
+        }
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn read_proc_stat(stat_path: &str) -> Option<ProcStatSnapshot> {
-    let raw = fs::read_to_string(stat_path).ok()?;
-    parse_proc_stat_str(&raw)
+pub fn read_proc_stat_result(stat_path: &str) -> Result<Option<ProcStatSnapshot>, String> {
+    read_proc_stat_with_reader(stat_path, |p| fs::read_to_string(p))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub fn read_proc_stat_result(stat_path: &str) -> Result<Option<ProcStatSnapshot>, String> {
+    read_proc_stat_with_reader(stat_path, |p| fs::read_to_string(p))
 }
 
 /// Finds the primary PID plus any child/multiprocess sub-processes sharing the same
@@ -837,17 +899,21 @@ pub fn apply_task_uclamp_cached_with_caps(
 ) -> TaskUclampOutcome {
     const ESRCH: i32 = 3;
 
-    let cur_proc_stat = read_proc_stat(&format!("/proc/{}/stat", primary_pid));
+    let cur_proc_stat = read_proc_stat_result(&format!("/proc/{}/stat", primary_pid))
+        .ok()
+        .flatten();
     let cur_proc_start = cur_proc_stat.as_ref().map(|s| s.start_ticks).unwrap_or(0);
 
-    // Prune exited or reused TIDs by checking `/proc/<pid>/task/<tid>/stat` start_ticks
+    // Prune ONLY confirmed exited or reused TIDs (`Ok(None)` or `start_ticks` mismatch).
+    // Never retire on transient I/O or parse errors (`Err`).
     tracked_tids.retain(|&tid, st| {
-        let alive =
-            if let Some(tstat) = read_proc_stat(&format!("/proc/{}/task/{}/stat", st.pid, tid)) {
-                tstat.start_ticks == st.thread_start_ticks
-            } else {
-                false
-            };
+        let alive = match read_proc_stat_result(&format!("/proc/{}/task/{}/stat", st.pid, tid)) {
+            Ok(Some(tstat)) => {
+                st.thread_start_ticks == 0 || tstat.start_ticks == st.thread_start_ticks
+            }
+            Ok(None) => false,
+            Err(_) => true,
+        };
         if !alive {
             cache.last_applied_uclamp.remove(&tid);
         }
@@ -883,7 +949,9 @@ pub fn apply_task_uclamp_cached_with_caps(
         }
 
         for &target_pid in &cache.pids {
-            let p_start = read_proc_stat(&format!("/proc/{}/stat", target_pid))
+            let p_start = read_proc_stat_result(&format!("/proc/{}/stat", target_pid))
+                .ok()
+                .flatten()
                 .map(|s| s.start_ticks)
                 .unwrap_or(0);
             let task_dir = format!("/proc/{}/task", target_pid);
@@ -908,7 +976,9 @@ pub fn apply_task_uclamp_cached_with_caps(
                     continue;
                 };
                 let comm_trim = comm.trim();
-                let tstat = read_proc_stat(&format!("/proc/{}/task/{}/stat", target_pid, tid));
+                let tstat = read_proc_stat_result(&format!("/proc/{}/task/{}/stat", target_pid, tid))
+                    .ok()
+                    .flatten();
                 let t_start = tstat.as_ref().map(|s| s.start_ticks).unwrap_or(0);
                 let t_ticks = tstat.as_ref().map(|s| s.cpu_ticks).unwrap_or(0);
 
@@ -1061,7 +1131,9 @@ pub fn apply_task_uclamp_cached_with_caps(
 
         let mut runtime_ms = 0u64;
         let mut sched_state = "?".to_string();
-        if let Some(tstat) = read_proc_stat(&format!("/proc/{}/task/{}/stat", state.pid, tid)) {
+        if let Ok(Some(tstat)) =
+            read_proc_stat_result(&format!("/proc/{}/task/{}/stat", state.pid, tid))
+        {
             let d_ticks = tstat.cpu_ticks.saturating_sub(state.prev_cpu_ticks);
             state.prev_cpu_ticks = tstat.cpu_ticks;
             runtime_ms = d_ticks * 10; // USER_HZ=100 -> 10ms/tick
@@ -1177,22 +1249,147 @@ pub fn should_restore_tracked_tid(
     state.thread_start_ticks == 0 || tstat.start_ticks == state.thread_start_ticks
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
-pub fn restore_task_uclamp_tracked(tracked_tids: &mut TrackedTidMap) -> usize {
+/// Evaluates and executes compare-before-restore ownership rules for tracked TIDs:
+/// - `Ok(None)` or `start_ticks` mismatch -> `Exited` (retire, no write).
+/// - Identity read error or current `uclamp.min` read error -> `UnverifiedIdentity` (retain, no write).
+/// - `current == orig_min` -> `Restored` (retire, no write).
+/// - `current == last_min` -> write `orig_min` + verify readback (`Restored` / `Exited` / `TransientIoError`).
+/// - `current` differs from both `orig_min` and `last_min` -> `ExternalOverride` (relinquish, no write).
+/// Never clears unresolved entries from `tracked_tids`.
+#[must_use]
+pub fn restore_task_uclamp_tracked_with_ops<FStat, FGet, FSet>(
+    tracked_tids: &mut TrackedTidMap,
+    mut read_stat: FStat,
+    mut get_uclamp: FGet,
+    mut set_uclamp: FSet,
+) -> TaskRestoreSummary
+where
+    FStat: FnMut(u32, i32) -> Result<Option<ProcStatSnapshot>, String>,
+    FGet: FnMut(i32) -> Result<(u32, u32), i32>,
+    FSet: FnMut(i32, u32) -> Result<(), i32>,
+{
+    const ESRCH: i32 = 3;
+    let mut summary = TaskRestoreSummary::default();
     if tracked_tids.is_empty() {
-        return 0;
+        return summary;
     }
-    let mut restored = 0;
-    for (&tid, state) in tracked_tids.iter() {
-        let tstat = read_proc_stat(&format!("/proc/{}/task/{}/stat", state.pid, tid));
-        if should_restore_tracked_tid(state, tstat.as_ref())
-            && set_tid_uclamp_min_only(tid, state.orig_min).is_ok()
-        {
-            restored += 1;
+
+    let tids: Vec<i32> = tracked_tids.keys().copied().collect();
+    let mut to_retire: Vec<i32> = Vec::new();
+
+    for tid in tids {
+        let Some(state) = tracked_tids.get(&tid).cloned() else {
+            continue;
+        };
+
+        // 1. Verify identity via PID/TID + start_ticks
+        let live_stat = match read_stat(state.pid, tid) {
+            Ok(Some(s)) => s,
+            Ok(None) => {
+                summary.exited += 1;
+                to_retire.push(tid);
+                continue;
+            }
+            Err(e) => {
+                summary.unresolved_unverified += 1;
+                summary
+                    .errors
+                    .push(format!("tid {} ({}) unverified identity: {}", tid, state.comm, e));
+                continue;
+            }
+        };
+        if state.thread_start_ticks != 0 && live_stat.start_ticks != state.thread_start_ticks {
+            summary.exited += 1;
+            to_retire.push(tid);
+            continue;
+        }
+
+        // 2. Read current uclamp.min before deciding whether to write
+        let current_min = match get_uclamp(tid) {
+            Ok((min_v, _)) => min_v,
+            Err(ESRCH) => {
+                summary.exited += 1;
+                to_retire.push(tid);
+                continue;
+            }
+            Err(errno) => {
+                summary.unresolved_unverified += 1;
+                summary.errors.push(format!(
+                    "tid {} ({}) unverified current uclamp (errno={})",
+                    tid, state.comm, errno
+                ));
+                continue;
+            }
+        };
+
+        if current_min == state.orig_min {
+            summary.restored += 1;
+            to_retire.push(tid);
+            continue;
+        }
+
+        if current_min != state.last_min {
+            // External owner modified target; relinquish cleanly without overwriting.
+            summary.relinquished_external += 1;
+            to_retire.push(tid);
+            continue;
+        }
+
+        // 3. current == last_applied: write orig_min and verify readback.
+        match set_uclamp(tid, state.orig_min) {
+            Ok(()) => match get_uclamp(tid) {
+                Ok((post_min, _)) if post_min == state.orig_min => {
+                    summary.restored += 1;
+                    to_retire.push(tid);
+                }
+                Err(ESRCH) => {
+                    summary.exited += 1;
+                    to_retire.push(tid);
+                }
+                Ok((post_min, _)) => {
+                    summary.unresolved_transient += 1;
+                    summary.errors.push(format!(
+                        "tid {} ({}) restore readback mismatch (expected={}, live={})",
+                        tid, state.comm, state.orig_min, post_min
+                    ));
+                }
+                Err(errno) => {
+                    summary.unresolved_transient += 1;
+                    summary.errors.push(format!(
+                        "tid {} ({}) restore readback failed (errno={})",
+                        tid, state.comm, errno
+                    ));
+                }
+            },
+            Err(ESRCH) => {
+                summary.exited += 1;
+                to_retire.push(tid);
+            }
+            Err(errno) => {
+                summary.unresolved_transient += 1;
+                summary.errors.push(format!(
+                    "tid {} ({}) restore sched_setattr failed (errno={})",
+                    tid, state.comm, errno
+                ));
+            }
         }
     }
-    tracked_tids.clear();
-    restored
+
+    for tid in to_retire {
+        tracked_tids.remove(&tid);
+    }
+    summary
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[must_use]
+pub fn restore_task_uclamp_tracked(tracked_tids: &mut TrackedTidMap) -> TaskRestoreSummary {
+    restore_task_uclamp_tracked_with_ops(
+        tracked_tids,
+        |pid, tid| read_proc_stat_result(&format!("/proc/{}/task/{}/stat", pid, tid)),
+        get_tid_uclamp,
+        set_tid_uclamp_min_only,
+    )
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -1301,8 +1498,9 @@ pub fn apply_task_uclamp_tracked(
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
-pub fn restore_task_uclamp_tracked(_tracked_tids: &mut TrackedTidMap) -> usize {
-    0
+#[must_use]
+pub fn restore_task_uclamp_tracked(_tracked_tids: &mut TrackedTidMap) -> TaskRestoreSummary {
+    TaskRestoreSummary::default()
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]

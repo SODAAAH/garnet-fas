@@ -9,10 +9,6 @@ use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 
-fn default_true() -> bool {
-    true
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum IpcRequest {
@@ -33,11 +29,6 @@ pub enum IpcRequest {
     UpdateProfileTuning {
         profile: FasProfile,
         tuning: ProfileTuning,
-    },
-    SetAzenithRespect {
-        respect_profile: bool,
-        #[serde(default = "default_true")]
-        respect_thermalcore: bool,
     },
     GetGames,
     UpsertGame {

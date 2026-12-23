@@ -18,12 +18,6 @@ if [ "$DEVICE" != "garnet" ] && [ "$MODEL" != "23122PCD1G" ]; then
     ui_print "! Warning: Garnet FAS is tuned specifically for POCO X6 5G (garnet)."
 fi
 
-if [ -d "/data/adb/modules/AZenith" ]; then
-    ui_print "- AZenith detected: coexistence mode enabled"
-else
-    ui_print "- AZenith not detected: standalone mode enabled"
-fi
-
 DATA_DIR="/data/adb/garnet-fas"
 RUN_DIR="$DATA_DIR/run"
 PKG="com.garnet.fas.manager"

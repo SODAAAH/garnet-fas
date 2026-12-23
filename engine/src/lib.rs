@@ -1,5 +1,4 @@
 pub mod arbiter;
-pub mod az_enith;
 pub mod config;
 pub mod controller;
 pub mod cpu;

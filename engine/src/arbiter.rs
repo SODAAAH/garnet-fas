@@ -6,10 +6,10 @@ use crate::cpu::uclamp::{
     TaskUclampOutcome, TrackedTidMap,
 };
 use crate::gpu::kgsl::apply_gpu_min_freq;
-use crate::journal::{read_real_target, write_real_target, JournalKind, JournalManager};
+use crate::journal::{read_real_target, write_real_target, JournalKind, JournalManager, OwnershipState};
 use crate::types::{
-    ActuationPlan, AzProfile, AzState, ControllerState, CpuTopologyInfo, GpuTelemetry,
-    OperatingMode, OwnershipMode,
+    ActuationPlan, ControllerState, CpuTopologyInfo, GpuTelemetry, OperatingMode,
+    ResourceOwnershipEntry,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -60,7 +60,10 @@ pub trait HardwareBackend {
     ) -> TaskUclampOutcome {
         self.apply_task_uclamp_v2(pid, now_ms, threads, rules, min, max)
     }
-    fn restore_task_uclamp(&mut self) {}
+    #[must_use]
+    fn restore_task_uclamp(&mut self) -> Vec<String> {
+        Vec::new()
+    }
     fn apply_cgroup_uclamp(&mut self, min: u32, latency_sensitive: bool) -> Result<(), String>;
     fn apply_big_core_floor(&mut self, min_cpus: u32) -> Result<(), String>;
     fn apply_big_core_floor_with_topology(
@@ -85,6 +88,7 @@ pub trait HardwareBackend {
     ) -> (Option<f32>, Option<u32>) {
         self.readback_controls()
     }
+    #[must_use]
     fn restore_all(&mut self) -> Vec<String>;
     fn has_active_overrides(&self) -> bool;
 
@@ -116,6 +120,7 @@ pub trait HardwareBackend {
         self.apply_gpu_min_freq(min_hz, thermal_pwrlevel, max_hz)
     }
 
+    #[must_use]
     fn restore_all_journaled(&mut self, _journal: &mut JournalManager) -> Vec<String> {
         self.restore_all()
     }
@@ -203,7 +208,10 @@ impl SysfsHardwareBackend {
 
     fn clear_backup(&self) {
         if let Some(ref bp) = self.backup_path {
-            let _ = fs::remove_file(bp);
+            let p = Path::new(bp);
+            if p.exists() {
+                let _ = fs::remove_file(p);
+            }
         }
     }
 
@@ -315,15 +323,17 @@ impl HardwareBackend for SysfsHardwareBackend {
         outcome
     }
 
-    fn restore_task_uclamp(&mut self) {
-        if !self.tracked_tids.is_empty() {
-            let _ = restore_task_uclamp_tracked(&mut self.tracked_tids);
-            if self.guard.has_active_overrides() {
-                self.persist_backup();
-            } else {
-                self.clear_backup();
-            }
+    fn restore_task_uclamp(&mut self) -> Vec<String> {
+        if self.tracked_tids.is_empty() {
+            return Vec::new();
         }
+        let summary = restore_task_uclamp_tracked(&mut self.tracked_tids);
+        if summary.errors.is_empty() && !self.has_active_overrides() {
+            self.clear_backup();
+        } else if self.guard.has_active_overrides() || !self.tracked_tids.is_empty() {
+            self.persist_backup();
+        }
+        summary.errors
     }
 
     fn apply_cgroup_uclamp(&mut self, min: u32, latency_sensitive: bool) -> Result<(), String> {
@@ -391,10 +401,12 @@ impl HardwareBackend for SysfsHardwareBackend {
     }
 
     fn restore_all(&mut self) -> Vec<String> {
-        let _ = restore_task_uclamp_tracked(&mut self.tracked_tids);
-        self.tid_cache = CachedGameTids::default();
-        let errs = self.guard.restore_all();
-        if errs.is_empty() {
+        let mut errs = restore_task_uclamp_tracked(&mut self.tracked_tids).errors;
+        if self.tracked_tids.is_empty() {
+            self.tid_cache = CachedGameTids::default();
+        }
+        errs.extend(self.guard.restore_all());
+        if errs.is_empty() && !self.has_active_overrides() {
             self.clear_backup();
         }
         errs
@@ -457,32 +469,143 @@ impl HardwareBackend for SysfsHardwareBackend {
     }
 
     fn restore_all_journaled(&mut self, journal: &mut JournalManager) -> Vec<String> {
-        let _ = restore_task_uclamp_tracked(&mut self.tracked_tids);
-        self.tid_cache = CachedGameTids::default();
-        let mut errs = self.guard.restore_all();
-        let paths: Vec<String> = self.journaled_paths.drain().collect();
-        self.last_written_journaled.clear();
-        for p in paths {
-            if let Err(e) = journal.restore_entry_with_ops(
-                &p,
-                |entry, target| read_real_target(entry.kind, target),
-                |entry, target, val| write_real_target(entry.kind, target, val),
-            ) {
-                errs.push(e);
-            }
+        let mut errs = restore_task_uclamp_tracked(&mut self.tracked_tids).errors;
+        if self.tracked_tids.is_empty() {
+            self.tid_cache = CachedGameTids::default();
         }
-        if errs.is_empty() {
+        errs.extend(self.guard.restore_all());
+        let j_errs = restore_journaled_paths_with_ops(
+            &mut self.journaled_paths,
+            &mut self.last_written_journaled,
+            journal,
+            |entry, target| read_real_target(entry.kind, target),
+            |entry, target, val| write_real_target(entry.kind, target, val),
+        );
+        errs.extend(j_errs);
+        if errs.is_empty() && !self.has_active_overrides() {
             self.clear_backup();
         }
         errs
     }
 }
 
-/// Validates every resource decision against operating mode, AZenith ownership,
-/// observer health, and thermal state before touching hardware.
-pub struct HardwareArbiter {
-    last_az_profile: Option<AzProfile>,
+/// Compare-before-restore helper for journaled sysfs overrides:
+/// - `Restored` / `Exited` (absent entry) -> retire from `journaled_paths`.
+/// - `ExternalOverride` -> relinquish cleanly from `journaled_paths` without overwriting.
+/// - `TransientIoError` / `UnverifiedIdentity` -> retain in `journaled_paths` for retry.
+#[must_use]
+pub fn restore_journaled_paths_with_ops<FRead, FWrite>(
+    journaled_paths: &mut HashSet<String>,
+    last_written_journaled: &mut HashMap<String, String>,
+    journal: &mut JournalManager,
+    mut read_fn: FRead,
+    mut write_fn: FWrite,
+) -> Vec<String>
+where
+    FRead: FnMut(&crate::journal::JournalEntry, &str) -> Result<String, String>,
+    FWrite: FnMut(&crate::journal::JournalEntry, &str, &str) -> Result<(), String>,
+{
+    let mut errs = Vec::new();
+    let paths: Vec<String> = journaled_paths.iter().cloned().collect();
+    for p in paths {
+        match journal.entry_ownership_state(&p) {
+            None | Some(OwnershipState::Restored) => {
+                journaled_paths.remove(&p);
+                last_written_journaled.remove(&p);
+                continue;
+            }
+            Some(OwnershipState::ExternalOverride) => {
+                journaled_paths.remove(&p);
+                last_written_journaled.remove(&p);
+                continue;
+            }
+            _ => {}
+        }
+        match journal.restore_entry_with_ops(&p, &mut read_fn, &mut write_fn) {
+            Ok(_) => {
+                match journal.entry_ownership_state(&p) {
+                    None
+                    | Some(OwnershipState::Restored)
+                    | Some(OwnershipState::ExternalOverride) => {
+                        journaled_paths.remove(&p);
+                        last_written_journaled.remove(&p);
+                    }
+                    _ => {
+                        // Still owned / unresolved — retain for retry.
+                    }
+                }
+            }
+            Err(e) => {
+                match journal.entry_ownership_state(&p) {
+                    Some(OwnershipState::ExternalOverride) => {
+                        journaled_paths.remove(&p);
+                        last_written_journaled.remove(&p);
+                    }
+                    _ => {
+                        // Retain failed path in `journaled_paths` so retry & `has_active_overrides()`
+                        // reflect unresolved owned state accurately.
+                        errs.push(e);
+                    }
+                }
+            }
+        }
+    }
+    errs
 }
+
+/// Standalone resource-ownership table reported via IPC snapshots.
+pub fn build_resource_ownership(gpu_floor_enabled: bool) -> Vec<ResourceOwnershipEntry> {
+    vec![
+        ResourceOwnershipEntry {
+            resource: "CPUFreq Governors & Max/Min Caps (policy0/policy4)".to_string(),
+            owner: "System/PowerHAL".to_string(),
+            fas_access: "Read-only telemetry".to_string(),
+            notes: "Never overwritten by Garnet FAS to prevent dual-writer conflicts".to_string(),
+        },
+        ResourceOwnershipEntry {
+            resource: "Per-Task Uclamp (sched_setattr on Game Threads)".to_string(),
+            owner: "Garnet FAS".to_string(),
+            fas_access: "Exclusive active writer".to_string(),
+            notes: "Direct WALT/EAS capacity hinting on UnityMain/RenderThread".to_string(),
+        },
+        ResourceOwnershipEntry {
+            resource: "Top-App Cgroup Uclamp (/dev/cpuctl/top-app)".to_string(),
+            owner: "Garnet FAS".to_string(),
+            fas_access: "Active writer (restored on exit)".to_string(),
+            notes: "Disabled by default in Condition C".to_string(),
+        },
+        ResourceOwnershipEntry {
+            resource: "Big Cluster core_ctl min_cpus (cpu4)".to_string(),
+            owner: "System/PowerHAL (optional D+ override)".to_string(),
+            fas_access: "Optional (off by default in Condition C)".to_string(),
+            notes: "Adjusts active Cortex-A78 floor 2..4 when explicitly enabled".to_string(),
+        },
+        ResourceOwnershipEntry {
+            resource: "Adreno 710 KGSL devfreq/min_freq".to_string(),
+            owner: if gpu_floor_enabled {
+                "Coordinated (Garnet FAS floor / Thermal cap)".to_string()
+            } else {
+                "System/PowerHAL".to_string()
+            },
+            fas_access: if gpu_floor_enabled {
+                "Conditional floor only (thermal_pwrlevel==0)".to_string()
+            } else {
+                "Read-only telemetry".to_string()
+            },
+            notes: "Never touches max_freq or thermal_pwrlevel".to_string(),
+        },
+        ResourceOwnershipEntry {
+            resource: "Thermal Zones & Cooling Devices".to_string(),
+            owner: "QTI Thermal / mi_thermald".to_string(),
+            fas_access: "Read-only".to_string(),
+            notes: "Thermal enforcement always overrides FAS FPS targets".to_string(),
+        },
+    ]
+}
+
+/// Validates every resource decision against operating mode, observer health,
+/// and thermal state before touching hardware (100% standalone).
+pub struct HardwareArbiter;
 
 impl Default for HardwareArbiter {
     fn default() -> Self {
@@ -492,9 +615,7 @@ impl Default for HardwareArbiter {
 
 impl HardwareArbiter {
     pub fn new() -> Self {
-        Self {
-            last_az_profile: None,
-        }
+        Self
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -507,7 +628,6 @@ impl HardwareArbiter {
         state: ControllerState,
         plan: &ActuationPlan,
         hw_cfg: &HardwareConfig,
-        az_state: &AzState,
         gpu_tel: &GpuTelemetry,
         game_pid: Option<u32>,
         critical_threads: &[String],
@@ -521,7 +641,6 @@ impl HardwareArbiter {
             state,
             &mut plan_copy,
             hw_cfg,
-            az_state,
             gpu_tel,
             game_pid,
             critical_threads,
@@ -538,7 +657,6 @@ impl HardwareArbiter {
         state: ControllerState,
         plan: &mut ActuationPlan,
         hw_cfg: &HardwareConfig,
-        az_state: &AzState,
         gpu_tel: &GpuTelemetry,
         game_pid: Option<u32>,
         critical_threads: &[String],
@@ -554,7 +672,6 @@ impl HardwareArbiter {
             hw_cfg,
             &ThreadClassificationConfig::default(),
             &CpuTopologyInfo::default(),
-            az_state,
             gpu_tel,
             game_pid,
             critical_threads,
@@ -574,29 +691,21 @@ impl HardwareArbiter {
         hw_cfg: &HardwareConfig,
         thread_rules: &ThreadClassificationConfig,
         topology: &CpuTopologyInfo,
-        az_state: &AzState,
         gpu_tel: &GpuTelemetry,
         game_pid: Option<u32>,
         critical_threads: &[String],
     ) -> Vec<String> {
-        let inferred_ownership = if az_state.running {
-            OwnershipMode::Coexistence
-        } else {
-            OwnershipMode::Standalone
-        };
         self.apply_v3(
             backend,
             now_ms,
             mode,
             game_monitoring_only,
             observer_healthy,
-            inferred_ownership,
             state,
             plan,
             hw_cfg,
             thread_rules,
             topology,
-            az_state,
             gpu_tel,
             game_pid,
             critical_threads,
@@ -611,13 +720,11 @@ impl HardwareArbiter {
         mode: OperatingMode,
         game_monitoring_only: bool,
         observer_healthy: bool,
-        ownership_mode: OwnershipMode,
         state: ControllerState,
         plan: &mut ActuationPlan,
         hw_cfg: &HardwareConfig,
         thread_rules: &ThreadClassificationConfig,
         topology: &CpuTopologyInfo,
-        az_state: &AzState,
         gpu_tel: &GpuTelemetry,
         game_pid: Option<u32>,
         critical_threads: &[String],
@@ -629,13 +736,11 @@ impl HardwareArbiter {
             mode,
             game_monitoring_only,
             observer_healthy,
-            ownership_mode,
             state,
             plan,
             hw_cfg,
             thread_rules,
             topology,
-            az_state,
             gpu_tel,
             game_pid,
             critical_threads,
@@ -651,13 +756,11 @@ impl HardwareArbiter {
         mode: OperatingMode,
         game_monitoring_only: bool,
         observer_healthy: bool,
-        ownership_mode: OwnershipMode,
         state: ControllerState,
         plan: &mut ActuationPlan,
         hw_cfg: &HardwareConfig,
         thread_rules: &ThreadClassificationConfig,
         topology: &CpuTopologyInfo,
-        az_state: &AzState,
         gpu_tel: &GpuTelemetry,
         game_pid: Option<u32>,
         critical_threads: &[String],
@@ -669,13 +772,11 @@ impl HardwareArbiter {
             mode,
             game_monitoring_only,
             observer_healthy,
-            ownership_mode,
             state,
             plan,
             hw_cfg,
             thread_rules,
             topology,
-            az_state,
             gpu_tel,
             game_pid,
             critical_threads,
@@ -691,13 +792,11 @@ impl HardwareArbiter {
         mode: OperatingMode,
         game_monitoring_only: bool,
         observer_healthy: bool,
-        ownership_mode: OwnershipMode,
         state: ControllerState,
         plan: &mut ActuationPlan,
         hw_cfg: &HardwareConfig,
         thread_rules: &ThreadClassificationConfig,
         topology: &CpuTopologyInfo,
-        az_state: &AzState,
         gpu_tel: &GpuTelemetry,
         game_pid: Option<u32>,
         critical_threads: &[String],
@@ -706,18 +805,6 @@ impl HardwareArbiter {
         // Reset per-tick post-arbitration telemetry signals before every decision path.
         plan.final_target_uclamp_min = 0;
         plan.last_write_succeeded = false;
-
-        // If AZenith changed profile mid-session, release any prior overrides so snapshots never go stale.
-        if let Some(prev) = self.last_az_profile {
-            if prev != az_state.profile && backend.has_active_overrides() {
-                if let Some(ref mut j) = journal {
-                    errors.extend(backend.restore_all_journaled(j));
-                } else {
-                    errors.extend(backend.restore_all());
-                }
-            }
-        }
-        self.last_az_profile = Some(az_state.profile);
 
         let allow_state = matches!(
             state,
@@ -782,7 +869,10 @@ impl HardwareArbiter {
                 plan.critical_thread_stats = outcome.thread_stats;
                 errors.extend(outcome.warnings);
             } else {
-                backend.restore_task_uclamp();
+                let restore_errs = backend.restore_task_uclamp();
+                if !restore_errs.is_empty() {
+                    errors.extend(restore_errs);
+                }
                 plan.critical_thread_stats.clear();
             }
         }
@@ -850,12 +940,7 @@ impl HardwareArbiter {
             }
         }
 
-        // Strict single-writer rule: never write KGSL devfreq/min_freq unless Standalone
-        // (both Coexistence and UnknownOwnership fail closed identically).
-        if hw_cfg.allow_gpu_min_freq
-            && ownership_mode == OwnershipMode::Standalone
-            && !az_state.running
-        {
+        if hw_cfg.allow_gpu_min_freq {
             if let Some(gpu_floor) = plan.gpu_min_freq_hz {
                 let res = if let Some(ref mut j) = journal {
                     backend.apply_gpu_min_freq_journaled(

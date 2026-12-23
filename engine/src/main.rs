@@ -1,5 +1,6 @@
-use garnet_fas::arbiter::{HardwareArbiter, HardwareBackend, SysfsHardwareBackend};
-use garnet_fas::az_enith::adapter::{build_resource_ownership, AzenithAdapter};
+use garnet_fas::arbiter::{
+    build_resource_ownership, HardwareArbiter, HardwareBackend, SysfsHardwareBackend,
+};
 use garnet_fas::config::{load_config, load_games, merge_config_file, merge_games_file, FasConfig};
 use garnet_fas::controller::profile_fsm::AutoProfileFsm;
 use garnet_fas::controller::state_machine::{ControllerLogDeduplicator, FasController};
@@ -11,7 +12,7 @@ use garnet_fas::diagnostics::hardware_audit::{
 use garnet_fas::diagnostics::logger::RingLogger;
 use garnet_fas::diagnostics::recorder::SessionRecorder;
 use garnet_fas::game_detection::detector::{
-    detect_active_game_with_az_dir, BatterySaverMonitor, DisplayStateMonitor,
+    detect_active_game, BatterySaverMonitor, DisplayStateMonitor,
 };
 use garnet_fas::gpu::kgsl::GpuMonitor;
 use garnet_fas::ipc::protocol::PROTOCOL_VERSION;
@@ -38,8 +39,7 @@ use garnet_fas::observer::surfaceflinger::{SurfaceFlingerObserver, TimeStatsFall
 use garnet_fas::thermal::monitor::ThermalMonitor;
 use garnet_fas::types::{
     ActivationTier, ActiveGameInfo, BottleneckClass, BottleneckSignals, ControllerState,
-    DaemonSnapshot, FrameMetrics, FrameSourceKind, OperatingMode, OwnershipMode, ScreenState,
-    SystemProfileMode,
+    DaemonSnapshot, FrameMetrics, FrameSourceKind, OperatingMode, ScreenState, SystemProfileMode,
 };
 use std::collections::{HashSet, VecDeque};
 use std::env;
@@ -132,13 +132,28 @@ fn main() {
         return;
     }
 
-    let cfg = load_config(&config_path).unwrap_or_else(|_| FasConfig::default());
+    let cfg_load_warn = match load_config(&config_path) {
+        Ok(c) => (c, None),
+        Err(err) => {
+            let msg = format!(
+                "[WARN][config] Failed to load {}: {}; falling back to defaults",
+                config_path.display(),
+                err
+            );
+            eprintln!("{}", msg);
+            (FasConfig::default(), Some(msg))
+        }
+    };
+    let (cfg, cfg_warn_msg) = cfg_load_warn;
     let games = load_games(&games_path).unwrap_or_default();
 
     let logger = RingLogger::new(
         Some(PathBuf::from(&cfg.general.diagnostics_dir).join("garnet-fasd.log")),
         400,
     );
+    if let Some(ref w) = cfg_warn_msg {
+        logger.log("WARN", "config", w);
+    }
     logger.log(
         "INFO",
         "daemon",
@@ -168,8 +183,6 @@ fn main() {
     }
     let initial_journal_summary = journal_mgr.summary();
     let mut macro_caps = probe_macro_capabilities();
-    let azenith_adapter_init = AzenithAdapter::new(cfg.azenith.config_dir.clone());
-    let initial_ownership = azenith_adapter_init.ownership_mode();
 
     let hardware = probe_hardware_capabilities();
     let ebpf_cap = EbpfCapability::probe(Path::new(EBPF_OBJECT_PATH));
@@ -254,9 +267,8 @@ fn main() {
         cpu: Default::default(),
         gpu: Default::default(),
         thermal: Default::default(),
-        azenith: Default::default(),
         actuation: Default::default(),
-        resource_ownership: build_resource_ownership(false, cfg.hardware.allow_gpu_min_freq),
+        resource_ownership: build_resource_ownership(cfg.hardware.allow_gpu_min_freq),
         observer_status: "initializing".to_string(),
         ebpf_status: ebpf_cap.status_summary.clone(),
         daemon_rss_kb: read_self_rss_kb(),
@@ -270,7 +282,6 @@ fn main() {
         system_profile_mode: cfg.general.system_profile_mode,
         active_system_profile: cfg.general.system_profile_mode,
         disable_all_tweaks: cfg.general.disable_all_tweaks,
-        ownership_mode: initial_ownership,
         screen_state: ScreenState::Unknown,
         journal_summary: initial_journal_summary,
         macro_caps: macro_caps.clone(),
@@ -337,7 +348,6 @@ fn main() {
     let mut ebpf_enabled_cfg = cfg.observer.use_ebpf_uprobe;
     let mut gpu_mon = GpuMonitor;
     let thermal_mon = ThermalMonitor::new();
-    let azenith_adapter = AzenithAdapter::new(cfg.azenith.config_dir.clone());
     let mut controller = FasController::default();
     controller.set_opp_calibration(opp_calibration);
     controller.set_error_safe_mode(journal_mgr.journal.error_safe_mode);
@@ -360,7 +370,6 @@ fn main() {
     let mut recorder =
         SessionRecorder::new(PathBuf::from(&cfg.general.diagnostics_dir).join("sessions"));
     let mut self_cpu = SelfCpuSampler::default();
-    let az_watcher = AzInotifyWaiter::new(&cfg.azenith.config_dir);
     let mut prev_game_pkg: Option<String> = None;
     let mut prev_game_pid: Option<u32> = None;
     let mut ebpf_window: VecDeque<i64> =
@@ -487,11 +496,6 @@ fn main() {
             }
         }
 
-        let az_state = if cur_cfg.azenith.enabled {
-            azenith_adapter.read_state()
-        } else {
-            Default::default()
-        };
         let cpu_tel = cpu_mon.read_with_threshold(cur_cfg.hardware.single_core_saturation_pct);
         let gpu_tel = gpu_mon.read();
         let thermal_tel = thermal_mon.read_with_config_at_ms(
@@ -503,12 +507,7 @@ fn main() {
         let detected = if cur_cfg.general.operating_mode == OperatingMode::Disabled {
             None
         } else {
-            detect_active_game_with_az_dir(
-                &cur_games,
-                &az_state,
-                cur_cfg.azenith.fallback_foreground_poll,
-                &cur_cfg.azenith.config_dir,
-            )
+            detect_active_game(&cur_games)
         };
 
         let mut last_error: Option<String> = None;
@@ -1059,11 +1058,6 @@ fn main() {
             tuning.target_fps = g.target_fps;
         }
 
-        let ownership_mode = if cur_cfg.azenith.enabled {
-            azenith_adapter.ownership_mode()
-        } else {
-            OwnershipMode::Standalone
-        };
         let screen_state = display_mon.query(loop_start);
         let battery_saver = battery_saver_mon.query(mono_now);
         let is_charging = thermal_tel.usb_online.unwrap_or(false)
@@ -1091,7 +1085,6 @@ fn main() {
         };
         let active_lite_mode = detected.as_ref().is_some_and(|g| g.profile_entry.lite_mode);
 
-        controller.set_respect_azenith_profile(cur_cfg.azenith.respect_azenith_profile);
         controller.set_single_core_sat_pct(cur_cfg.hardware.single_core_saturation_pct);
         controller.set_anti_bounce_hold(cur_cfg.hardware.enable_anti_bounce_hold);
         controller.set_placement_hold_ms(cur_cfg.hardware.placement_hold_ms);
@@ -1099,7 +1092,6 @@ fn main() {
         controller.set_lite_mode(active_lite_mode);
         controller.set_coupled_gpu_context(
             resolved_prof.coupled_gpu_eligible,
-            ownership_mode,
             macro_caps.kgsl.kgsl_floor_available,
             macro_caps.kgsl.available_frequencies_hz.clone(),
         );
@@ -1120,7 +1112,6 @@ fn main() {
             &cpu_tel,
             &gpu_tel,
             &thermal_tel,
-            &az_state,
         );
 
         let observer_healthy = observer_error_streak < 2;
@@ -1134,13 +1125,11 @@ fn main() {
                 .map(|g| g.monitoring_only)
                 .unwrap_or(false),
             observer_healthy,
-            ownership_mode,
             decision.state,
             &mut decision.actuation,
             &cur_cfg.hardware,
             &cur_cfg.threads,
             &cpu_tel.topology,
-            &az_state,
             &gpu_tel,
             detected.as_ref().map(|g| g.pid),
             detected
@@ -1170,7 +1159,6 @@ fn main() {
             Vec::new()
         };
         let mut macro_ctx = MacroReconcileContext {
-            ownership: ownership_mode,
             disable_all_tweaks: cur_cfg.general.disable_all_tweaks,
             tier: cur_cfg.general.activation_tier,
             error_safe_mode: journal_mgr.journal.error_safe_mode,
@@ -1240,12 +1228,8 @@ fn main() {
             cpu: cpu_tel,
             gpu: gpu_tel,
             thermal: thermal_tel,
-            azenith: az_state.clone(),
             actuation: decision.actuation,
-            resource_ownership: build_resource_ownership(
-                az_state.running,
-                cur_cfg.hardware.allow_gpu_min_freq && !az_state.running,
-            ),
+            resource_ownership: build_resource_ownership(cur_cfg.hardware.allow_gpu_min_freq),
             observer_status,
             ebpf_status: if ebpf_obs.active {
                 format!(
@@ -1270,7 +1254,6 @@ fn main() {
             system_profile_mode: cur_cfg.general.system_profile_mode,
             active_system_profile: resolved_prof.active_profile,
             disable_all_tweaks: cur_cfg.general.disable_all_tweaks,
-            ownership_mode,
             screen_state,
             journal_summary: journal_mgr.summary(),
             macro_caps: macro_caps.clone(),
@@ -1311,7 +1294,7 @@ fn main() {
         }
 
         if state_for_wait == ControllerState::Idle {
-            az_watcher.wait_or_sleep(sleep_ms, &shutdown, &SIGNAL_SHUTDOWN);
+            sleep_interruptible(sleep_ms, &shutdown, &SIGNAL_SHUTDOWN);
         } else {
             thread::sleep(Duration::from_millis(sleep_ms));
         }
@@ -1443,126 +1426,11 @@ fn apply_daemon_nice_10(logger: &RingLogger) {
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn apply_daemon_nice_10(_logger: &RingLogger) {}
 
-/// Event-driven inotify waiter on AZenith API/state files with clean fallback timeout.
-struct AzInotifyWaiter {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    fd: i32,
-}
-
-impl AzInotifyWaiter {
-    fn new(az_config_dir: &str) -> Self {
-        #[cfg(all(
-            any(target_os = "linux", target_os = "android"),
-            target_arch = "aarch64"
-        ))]
-        {
-            const SYS_INOTIFY_INIT1: i64 = 26;
-            const SYS_INOTIFY_ADD_WATCH: i64 = 27;
-            const IN_NONBLOCK: i64 = 0o4000;
-            const IN_CLOEXEC: i64 = 0o2000000;
-            const IN_WATCH_MASK: u32 = 0x0000_0008 | 0x0000_0080 | 0x0000_0100;
-
-            extern "C" {
-                fn syscall(num: i64, ...) -> i64;
-            }
-
-            let fd = unsafe { syscall(SYS_INOTIFY_INIT1, IN_NONBLOCK | IN_CLOEXEC) } as i32;
-            if fd >= 0 {
-                for sub in [az_config_dir, &format!("{}/API", az_config_dir)] {
-                    if Path::new(sub).exists() {
-                        if let Ok(c_path) = std::ffi::CString::new(sub) {
-                            unsafe {
-                                syscall(
-                                    SYS_INOTIFY_ADD_WATCH,
-                                    fd as i64,
-                                    c_path.as_ptr(),
-                                    IN_WATCH_MASK as i64,
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-            Self { fd }
-        }
-        #[cfg(all(
-            any(target_os = "linux", target_os = "android"),
-            not(target_arch = "aarch64")
-        ))]
-        {
-            let _ = az_config_dir;
-            Self { fd: -1 }
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        {
-            let _ = az_config_dir;
-            Self {}
-        }
-    }
-
-    fn wait_or_sleep(&self, timeout_ms: u64, shutdown: &AtomicBool, sig_shutdown: &AtomicBool) {
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        if self.fd >= 0 {
-            #[repr(C)]
-            struct PollFd {
-                fd: i32,
-                events: i16,
-                revents: i16,
-            }
-            extern "C" {
-                fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
-                fn read(fd: i32, buf: *mut std::ffi::c_void, count: usize) -> isize;
-            }
-            let step_ms = 500i32;
-            let mut remaining = timeout_ms.min(5000) as i32;
-            let mut buf = [0u8; 512];
-            while remaining > 0
-                && !shutdown.load(Ordering::Relaxed)
-                && !sig_shutdown.load(Ordering::Relaxed)
-            {
-                let mut pfd = PollFd {
-                    fd: self.fd,
-                    events: 0x0001,
-                    revents: 0,
-                };
-                let wait = remaining.min(step_ms);
-                let rc = unsafe { poll(&mut pfd as *mut PollFd, 1, wait) };
-                if rc > 0 && (pfd.revents & 0x0001) != 0 {
-                    while unsafe {
-                        read(
-                            self.fd,
-                            buf.as_mut_ptr() as *mut std::ffi::c_void,
-                            buf.len(),
-                        )
-                    } > 0
-                    {}
-                    break;
-                }
-                remaining -= wait;
-            }
-            return;
-        }
-        let mut rem = timeout_ms.min(5000);
-        while rem > 0 && !shutdown.load(Ordering::Relaxed) && !sig_shutdown.load(Ordering::Relaxed)
-        {
-            let slice = rem.min(500);
-            thread::sleep(Duration::from_millis(slice));
-            rem -= slice;
-        }
-        let _ = Path::new(".");
-    }
-}
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-impl Drop for AzInotifyWaiter {
-    fn drop(&mut self) {
-        if self.fd >= 0 {
-            extern "C" {
-                fn close(fd: i32) -> i32;
-            }
-            unsafe {
-                close(self.fd);
-            }
-        }
+fn sleep_interruptible(timeout_ms: u64, shutdown: &AtomicBool, sig_shutdown: &AtomicBool) {
+    let mut rem = timeout_ms.min(5000);
+    while rem > 0 && !shutdown.load(Ordering::Relaxed) && !sig_shutdown.load(Ordering::Relaxed) {
+        let slice = rem.min(500);
+        thread::sleep(Duration::from_millis(slice));
+        rem -= slice;
     }
 }
