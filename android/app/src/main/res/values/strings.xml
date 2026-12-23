@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name">Garnet FAS</string>
+    <string name="downscale_restart_notice">Restart the game to apply resolution scale changes (including resetting to 100% native).</string>
 </resources>

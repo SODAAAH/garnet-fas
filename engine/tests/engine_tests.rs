@@ -587,6 +587,7 @@ fn test_ipc_dispatch_protocol_and_safe_disable() {
         sessions: Vec::new(),
         scorecards: Vec::new(),
         config_dirty: false,
+        pending_downscale_resets: Vec::new(),
         force_restore_overrides: false,
     }));
 
@@ -7963,4 +7964,338 @@ fn test_stage1a_containment_errno_cleared_getpriority_and_esrch() {
     );
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_stage1b_startup_and_explicit_100pct_revert_clears_external_override() {
+    use garnet_fas::journal::{JournalKind, JournalManager, OwnershipState};
+    use garnet_fas::macro_orch::{MacroOps, MacroOrchestrator, MacroReconcileContext};
+    use garnet_fas::types::{ActivationTier, GlDriverMode, MacroCapabilities, SystemProfileMode};
+    use garnet_fas::macro_orch::per_app::GameModeConfigSnapshot;
+
+    #[derive(Default)]
+    struct MockGmOps {
+        dump_outputs: std::collections::VecDeque<Result<String, String>>,
+        dump_calls: usize,
+        exec_calls: Vec<Vec<String>>,
+        fail_narrow_disable: bool,
+    }
+
+    impl MacroOps for MockGmOps {
+        fn read_sysfs(&mut self, _: &str) -> Result<String, String> { Err("unused".into()) }
+        fn write_sysfs(&mut self, _: &str, _: &str) -> Result<(), String> { Err("unused".into()) }
+        fn read_setting(&mut self, _: &str) -> Result<String, String> { Err("unused".into()) }
+        fn write_setting(&mut self, _: &str, _: &str) -> Result<(), String> { Err("unused".into()) }
+        fn read_prop(&mut self, _: &str) -> Result<Option<String>, String> { Ok(None) }
+        fn write_prop(&mut self, _: &str, _: Option<&str>) -> Result<(), String> { Ok(()) }
+        fn gm_list(&mut self, _: &str) -> Result<(String, String), String> {
+            Ok((
+                "Current mode: custom\n".to_string(),
+                "[Name:com.mobile.legends Modes: {4=[Game Mode:4,Scaling:0.9,Use Angle:false,Fps:60,Loading Boost Duration:-1]}]".to_string(),
+            ))
+        }
+        fn gm_dump(&mut self, _: &str) -> Result<String, String> {
+            self.dump_calls += 1;
+            self.dump_outputs.pop_front().unwrap_or_else(|| {
+                Ok("[Name:com.mobile.legends Modes: {}]".to_string())
+            })
+        }
+        fn gm_exec(&mut self, args: &[String]) -> Result<(), String> {
+            self.exec_calls.push(args.to_vec());
+            if self.fail_narrow_disable && args.iter().any(|a| a == "disable") {
+                return Err("narrow disable unsupported".to_string());
+            }
+            Ok(())
+        }
+        fn gm_restore(&mut self, _: &str, _: &GameModeConfigSnapshot) -> Result<(), String> { Ok(()) }
+        fn get_nice_ioprio(&mut self, _: i32) -> Result<(i32, i32), String> { Ok((0, 0)) }
+        fn set_nice_ioprio(&mut self, _: i32, _: i32, _: i32) -> Result<(), String> { Ok(()) }
+        fn verify_thread_ticks(&mut self, _: u32, _: i32, _: u64, _: u64) -> bool { true }
+    }
+
+    let tmp_dir = std::env::temp_dir().join(format!("garnet_s1b_start_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let mut jm = JournalManager::open_or_safe_mode(&tmp_dir.join("journal.json"));
+
+    // Seed a stale ExternalOverride journal entry for gamemanager:com.mobile.legends
+    let gm_live = std::cell::RefCell::new("original".to_string());
+    jm.write_controlled_with_ops(
+        "gamemanager:com.mobile.legends",
+        JournalKind::PersistentAndroidSetting,
+        "downscale:0.90",
+        None,
+        || Ok(gm_live.borrow().clone()),
+        |v| {
+            *gm_live.borrow_mut() = v.to_string();
+            Ok(())
+        },
+    )
+    .unwrap();
+    jm.mark_external_override("gamemanager:com.mobile.legends");
+    assert_eq!(
+        jm.entry_ownership_state("gamemanager:com.mobile.legends"),
+        Some(OwnershipState::ExternalOverride)
+    );
+
+    let game = GameProfileEntry {
+        package: "com.mobile.legends".to_string(),
+        display_name: "MLBB".to_string(),
+        enabled: true,
+        target_fps: 120,
+        profile: FasProfile::Gaming,
+        monitoring_only: false,
+        renderer_hint: "unity".to_string(),
+        critical_threads: vec![],
+        last_benchmark_avg_fps: 0.0,
+        last_benchmark_1pct_low: 0.0,
+        gl_driver: GlDriverMode::Default,
+        lite_mode: false,
+        dnd_during_game: false,
+        display_refresh_override_hz: None,
+        gamemanager_downscale: None, // Desired 100% native
+    };
+
+    // Simulated restart: fresh MacroOrchestrator (empty active_downscale!)
+    let mut orch = MacroOrchestrator::new();
+    let mut ops = MockGmOps::default();
+    ops.dump_outputs.push_back(Ok(
+        "[Name:com.mobile.legends Modes: {4=[Game Mode:4,Scaling:0.9,Use Angle:false,Fps:-1,Loading Boost Duration:-1]}]".to_string(),
+    ));
+    ops.dump_outputs.push_back(Ok(
+        "[Name:com.mobile.legends Modes: {}]".to_string(),
+    ));
+    let errs = orch.reconcile_persistent_on_startup_with_games(&mut jm, &[game.clone()], &mut ops);
+    assert!(errs.is_empty(), "expected clean startup revert, got {:?}", errs);
+    assert!(orch.is_downscale_clean_cached("com.mobile.legends"));
+    assert_eq!(ops.exec_calls.len(), 1);
+    assert_eq!(
+        ops.exec_calls[0],
+        vec!["game", "set", "--downscale", "disable", "com.mobile.legends"]
+    );
+
+    // Ordinary reconcile ticks after KnownClean cache MUST NOT re-invoke dumpsys game
+    let dumps_after_clean = ops.dump_calls;
+    let mut caps = MacroCapabilities {
+        gamemanager_downscale_available: true,
+        ..Default::default()
+    };
+    let mcfg = garnet_fas::config::MacroConfig::default();
+    for _ in 0..3 {
+        let mut ctx = MacroReconcileContext {
+            disable_all_tweaks: false,
+            tier: ActivationTier::Autonomous,
+            error_safe_mode: false,
+            active_system_profile: SystemProfileMode::Gaming,
+            thermal_limited: false,
+            active_game: Some((&game, 1000)),
+            tier1_tids: vec![],
+            macro_cfg: &mcfg,
+            macro_caps: &mut caps,
+        };
+        let _ = orch.reconcile(&mut jm, &mut ops, &mut ctx);
+    }
+    assert_eq!(ops.dump_calls, dumps_after_clean, "clean cache must suppress dumpsys game");
+
+    // Explicit 100% profile update invalidates clean cache & clears stale ExternalOverride suppression
+    orch.invalidate_downscale_clean_cache("com.mobile.legends");
+    assert!(!orch.is_downscale_clean_cached("com.mobile.legends"));
+    ops.dump_outputs.push_back(Ok(
+        "[Name:com.mobile.legends Modes: {}]".to_string(),
+    ));
+    let errs2 = orch.reconcile_native_downscale_games(&[game], &mut ops);
+    assert!(errs2.is_empty());
+    assert_eq!(ops.dump_calls, dumps_after_clean + 1);
+    assert!(orch.is_downscale_clean_cached("com.mobile.legends"));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_stage1b_preserves_unrelated_settings_on_narrow_and_fallback_reset() {
+    use garnet_fas::macro_orch::per_app::{
+        revert_gamemanager_downscale_to_native_with_ops, DownscaleRevertOutcome,
+    };
+    use std::cell::RefCell;
+
+    // 1. Narrow reset preserves fps=60 and verifies readback
+    let dumps = RefCell::new(std::collections::VecDeque::from([
+        Ok("[Name:com.mobile.legends Current mode: custom Modes: {4=[Game Mode:4,Scaling:0.9,Use Angle:false,Fps:60,Loading Boost Duration:-1]}]".to_string()),
+        Ok("[Name:com.mobile.legends Current mode: custom Modes: {4=[Game Mode:4,Scaling:1.0,Use Angle:false,Fps:60,Loading Boost Duration:-1]}]".to_string()),
+    ]));
+    let cmds = RefCell::new(Vec::<Vec<String>>::new());
+    let out = revert_gamemanager_downscale_to_native_with_ops(
+        "com.mobile.legends",
+        |_| dumps.borrow_mut().pop_front().unwrap(),
+        |args| {
+            cmds.borrow_mut().push(args.to_vec());
+            Ok(())
+        },
+    );
+    assert_eq!(out, DownscaleRevertOutcome::CleanVerified);
+    assert_eq!(
+        *cmds.borrow(),
+        vec![vec!["game", "set", "--downscale", "disable", "--fps", "60", "com.mobile.legends"]]
+    );
+
+    // 2. Narrow reset fails -> safe fallback preconditions pass -> reset + reapply fps + full readback
+    let dumps = RefCell::new(std::collections::VecDeque::from([
+        Ok("[Name:com.mobile.legends Current mode: custom Modes: {4=[Game Mode:4,Scaling:0.9,Use Angle:false,Fps:60,Loading Boost Duration:-1]}]".to_string()),
+        Ok("[Name:com.mobile.legends Current mode: custom Modes: {4=[Game Mode:4,Scaling:1.0,Use Angle:false,Fps:60,Loading Boost Duration:-1]}]".to_string()),
+    ]));
+    let cmds = RefCell::new(Vec::<Vec<String>>::new());
+    let out = revert_gamemanager_downscale_to_native_with_ops(
+        "com.mobile.legends",
+        |_| dumps.borrow_mut().pop_front().unwrap(),
+        |args| {
+            cmds.borrow_mut().push(args.to_vec());
+            if cmds.borrow().len() == 1 {
+                Err("narrow disable unsupported".to_string())
+            } else {
+                Ok(())
+            }
+        },
+    );
+    assert_eq!(out, DownscaleRevertOutcome::CleanVerified);
+    assert_eq!(
+        *cmds.borrow(),
+        vec![
+            vec!["game", "set", "--downscale", "disable", "--fps", "60", "com.mobile.legends"],
+            vec!["game", "reset", "com.mobile.legends"],
+            vec!["game", "set", "--downscale", "disable", "--fps", "60", "com.mobile.legends"],
+        ]
+    );
+}
+
+#[test]
+fn test_stage1b_blocks_broad_reset_when_unrelated_setting_unpreservable() {
+    use garnet_fas::macro_orch::per_app::{
+        revert_gamemanager_downscale_to_native_with_ops, DownscaleRevertOutcome,
+    };
+    use std::cell::RefCell;
+
+    let cmds = RefCell::new(Vec::<Vec<String>>::new());
+    let out = revert_gamemanager_downscale_to_native_with_ops(
+        "com.mobile.legends",
+        |_| {
+            Ok("[Name:com.mobile.legends Modes: {4=[Game Mode:4,Scaling:0.9,Use Angle:true,Fps:60,Loading Boost Duration:5000,CustomVendorFlag:xyz]}]".to_string())
+        },
+        |args| {
+            cmds.borrow_mut().push(args.to_vec());
+            Err("narrow disable failed".to_string())
+        },
+    );
+    match out {
+        DownscaleRevertOutcome::BlockedUnpreservable { fields, .. } => {
+            assert!(fields.iter().any(|f| f.contains("useAngle=true")));
+            assert!(fields.iter().any(|f| f.contains("loadingBoostDuration=5000")));
+            assert!(fields.iter().any(|f| f.contains("CustomVendorFlag=xyz")));
+        }
+        other => panic!("expected BlockedUnpreservable, got {:?}", other),
+    }
+    assert!(
+        cmds.borrow().iter().all(|c| !c.iter().any(|a| a == "reset")),
+        "broad `cmd game reset` MUST NOT execute when unpreservable settings exist"
+    );
+}
+
+#[test]
+fn test_stage1b_readback_classification_unknown_never_cached_and_backoff() {
+    use garnet_fas::macro_orch::per_app::{parse_dumpsys_game_readback, GameManagerReadback};
+    use garnet_fas::macro_orch::{MacroOps, MacroOrchestrator};
+    use garnet_fas::macro_orch::per_app::GameModeConfigSnapshot;
+    use garnet_fas::types::GlDriverMode;
+
+    // Classification checks
+    assert_eq!(
+        parse_dumpsys_game_readback("com.mobile.legends", "[Name:com.mobile.legends Modes: {}]"),
+        GameManagerReadback::KnownClean
+    );
+    assert!(matches!(
+        parse_dumpsys_game_readback(
+            "com.mobile.legends",
+            "[Name:com.mobile.legends Modes: {4=[Game Mode:4,Scaling:0.9,Fps:60]}]"
+        ),
+        GameManagerReadback::KnownOverride(_)
+    ));
+    assert!(matches!(
+        parse_dumpsys_game_readback("com.mobile.legends", ""),
+        GameManagerReadback::Unknown(_)
+    ));
+    assert!(matches!(
+        parse_dumpsys_game_readback("com.mobile.legends", "[Name:com.other.game Modes: {}]"),
+        GameManagerReadback::Unknown(_)
+    ));
+    assert!(matches!(
+        parse_dumpsys_game_readback(
+            "com.mobile.legends",
+            "[Name:com.mobile.legends Modes: {4=[Game Mode:4,Scaling:notanumber]}]"
+        ),
+        GameManagerReadback::Unknown(_)
+    ));
+
+    // Bounded backoff & never caching Unknown as clean
+    struct SeqDumpOps {
+        seq: std::collections::VecDeque<Result<String, String>>,
+        calls: usize,
+    }
+    impl MacroOps for SeqDumpOps {
+        fn read_sysfs(&mut self, _: &str) -> Result<String, String> { Err("unused".into()) }
+        fn write_sysfs(&mut self, _: &str, _: &str) -> Result<(), String> { Err("unused".into()) }
+        fn read_setting(&mut self, _: &str) -> Result<String, String> { Err("unused".into()) }
+        fn write_setting(&mut self, _: &str, _: &str) -> Result<(), String> { Err("unused".into()) }
+        fn read_prop(&mut self, _: &str) -> Result<Option<String>, String> { Ok(None) }
+        fn write_prop(&mut self, _: &str, _: Option<&str>) -> Result<(), String> { Ok(()) }
+        fn gm_list(&mut self, _: &str) -> Result<(String, String), String> { Err("unused".into()) }
+        fn gm_dump(&mut self, _: &str) -> Result<String, String> {
+            self.calls += 1;
+            self.seq.pop_front().unwrap_or_else(|| Err("dumpsys failed".into()))
+        }
+        fn gm_exec(&mut self, _: &[String]) -> Result<(), String> { Ok(()) }
+        fn gm_restore(&mut self, _: &str, _: &GameModeConfigSnapshot) -> Result<(), String> { Ok(()) }
+        fn get_nice_ioprio(&mut self, _: i32) -> Result<(i32, i32), String> { Ok((0, 0)) }
+        fn set_nice_ioprio(&mut self, _: i32, _: i32, _: i32) -> Result<(), String> { Ok(()) }
+        fn verify_thread_ticks(&mut self, _: u32, _: i32, _: u64, _: u64) -> bool { true }
+    }
+
+    let game = GameProfileEntry {
+        package: "com.mobile.legends".to_string(),
+        display_name: "MLBB".to_string(),
+        enabled: true,
+        target_fps: 120,
+        profile: FasProfile::Gaming,
+        monitoring_only: false,
+        renderer_hint: "unity".to_string(),
+        critical_threads: vec![],
+        last_benchmark_avg_fps: 0.0,
+        last_benchmark_1pct_low: 0.0,
+        gl_driver: GlDriverMode::Default,
+        lite_mode: false,
+        dnd_during_game: false,
+        display_refresh_override_hz: None,
+        gamemanager_downscale: None,
+    };
+
+    let mut orch = MacroOrchestrator::new();
+    let mut ops = SeqDumpOps {
+        seq: std::collections::VecDeque::from([
+            Err("dumpsys error".to_string()),
+            Ok("[Name:com.mobile.legends Modes: {}]".to_string()),
+        ]),
+        calls: 0,
+    };
+    let _ = orch.reconcile_native_downscale_games(&[game.clone()], &mut ops);
+    assert_eq!(ops.calls, 1);
+    assert!(!orch.is_downscale_clean_cached("com.mobile.legends"));
+    assert!(orch.is_downscale_reset_pending("com.mobile.legends"));
+
+    // Next immediate tick is cooled down by bounded backoff (no subprocess call)
+    let _ = orch.reconcile_native_downscale_games(&[game.clone()], &mut ops);
+    assert_eq!(ops.calls, 1, "backoff must suppress immediate retry");
+
+    // Following tick succeeds with KnownClean and caches clean state
+    let _ = orch.reconcile_native_downscale_games(&[game], &mut ops);
+    assert_eq!(ops.calls, 2);
+    assert!(orch.is_downscale_clean_cached("com.mobile.legends"));
+    assert!(!orch.is_downscale_reset_pending("com.mobile.legends"));
 }

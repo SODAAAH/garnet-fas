@@ -238,6 +238,7 @@ class GarnetManagerUiTest {
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("next_launch_notice_angle").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("next_launch_notice_downscale").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Restart the game to apply resolution scale changes (including resetting to 100% native).").assertIsDisplayed()
 
         composeRule.onNodeWithText("Close").performScrollTo().performClick()
         composeRule.onNodeWithText("Discard changes?").assertIsDisplayed()

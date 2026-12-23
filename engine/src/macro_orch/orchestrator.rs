@@ -10,7 +10,8 @@ use crate::macro_orch::graphics_api::{
 };
 use crate::macro_orch::per_app::{
     apply_display_refresh_override_with_ops, apply_dnd_during_game_with_ops,
-    apply_gamemanager_downscale_with_ops, restore_gamemanager_snapshot_real,
+    apply_gamemanager_downscale_with_ops, gm_dump_real, restore_gamemanager_snapshot_real,
+    revert_gamemanager_downscale_to_native_with_ops, DownscaleRevertOutcome,
     GameModeConfigSnapshot, REFRESH_PAIR_GROUP_KEY,
 };
 use crate::macro_orch::preload::PreloadHandle;
@@ -64,6 +65,9 @@ pub trait MacroOps {
     fn read_prop(&mut self, key: &str) -> Result<Option<String>, String>;
     fn write_prop(&mut self, key: &str, value: Option<&str>) -> Result<(), String>;
     fn gm_list(&mut self, pkg: &str) -> Result<(String, String), String>;
+    fn gm_dump(&mut self, _pkg: &str) -> Result<String, String> {
+        Err("gm_dump not implemented".to_string())
+    }
     fn gm_exec(&mut self, args: &[String]) -> Result<(), String>;
     fn gm_restore(&mut self, pkg: &str, snap: &GameModeConfigSnapshot) -> Result<(), String>;
     fn get_nice_ioprio(&mut self, tid: i32) -> Result<(i32, i32), String>;
@@ -125,6 +129,10 @@ impl MacroOps for SystemMacroOps {
 
     fn gm_list(&mut self, pkg: &str) -> Result<(String, String), String> {
         crate::macro_orch::per_app::gm_list_real(pkg)
+    }
+
+    fn gm_dump(&mut self, pkg: &str) -> Result<String, String> {
+        gm_dump_real(pkg)
     }
 
     fn gm_exec(&mut self, args: &[String]) -> Result<(), String> {
@@ -193,6 +201,10 @@ pub struct MacroOrchestrator {
     active_hwui_mode: Option<HwuiRendererMode>,
     active_angle_pkg: Option<String>,
     active_downscale: HashMap<String, GameModeConfigSnapshot>,
+    /// Verified `KnownClean` packages (no active `downscaleFactor`); avoids per-tick `dumpsys game`.
+    downscale_clean_cache: HashSet<String>,
+    /// Packages awaiting verified `100%` native downscale reconciliation.
+    downscale_pending_resets: HashSet<String>,
     /// Cached relinquished `ExternalOverride` targets: suppresses per-tick subprocess retries.
     relinquished_targets: HashSet<String>,
     /// Bounded retry/backoff per `Unresolved` target: `(attempts, cooldown_ticks_remaining)`.
@@ -250,6 +262,110 @@ impl MacroOrchestrator {
         entry.0 = entry.0.saturating_add(1);
         // Exponential backoff in ticks: 1, 2, 4, 8
         entry.1 = 1u32 << entry.0.saturating_sub(1).min(3);
+    }
+
+    /// Invalidates the clean-state cache for `package` and clears any stale `ExternalOverride`
+    /// suppression on `gamemanager:<pkg>` so an explicit user revert to `100%` is always honored.
+    pub fn invalidate_downscale_clean_cache(&mut self, package: &str) {
+        let gm_key = format!("gamemanager:{}", package);
+        self.downscale_clean_cache.remove(package);
+        self.relinquished_targets.remove(&gm_key);
+        self.unresolved_backoff.remove(&gm_key);
+        self.logged_ownership_states.remove(&gm_key);
+        self.downscale_pending_resets.insert(package.to_string());
+    }
+
+    pub fn is_downscale_clean_cached(&self, package: &str) -> bool {
+        self.downscale_clean_cache.contains(package)
+    }
+
+    pub fn is_downscale_reset_pending(&self, package: &str) -> bool {
+        self.downscale_pending_resets.contains(package)
+    }
+
+    /// Reconciles configured games whose desired downscale is `None` (`100%` native) via live
+    /// `dumpsys game` inspection, narrow reset, and readback-verified clean-state caching.
+    pub fn reconcile_native_downscale_games(
+        &mut self,
+        games: &[GameProfileEntry],
+        ops: &mut dyn MacroOps,
+    ) -> Vec<String> {
+        let mut errs = Vec::new();
+        let ops_cell = std::cell::RefCell::new(ops);
+        for game in games {
+            if game.gamemanager_downscale.is_some() {
+                continue;
+            }
+            if self.downscale_clean_cache.contains(&game.package) {
+                continue;
+            }
+            let gm_key = format!("gamemanager:{}", game.package);
+            if !self.unresolved_allows_attempt(&gm_key) {
+                continue;
+            }
+            match revert_gamemanager_downscale_to_native_with_ops(
+                &game.package,
+                |p| ops_cell.borrow_mut().gm_dump(p),
+                |args| ops_cell.borrow_mut().gm_exec(args),
+            ) {
+                DownscaleRevertOutcome::CleanVerified => {
+                    self.active_downscale.remove(&game.package);
+                    self.downscale_pending_resets.remove(&game.package);
+                    self.downscale_clean_cache.insert(game.package.clone());
+                    self.clear_ownership_tracking(&gm_key);
+                }
+                DownscaleRevertOutcome::BlockedUnpreservable { reason, fields } => {
+                    self.downscale_pending_resets.insert(game.package.clone());
+                    self.record_unresolved_attempt(&gm_key);
+                    let msg = format!(
+                        "GameManager 100% revert blocked on {} (fields={:?}): {}",
+                        game.package, fields, reason
+                    );
+                    if let Some(m) = self.record_ownership_transition(
+                        &gm_key,
+                        crate::journal::OwnershipState::Unresolved,
+                        msg,
+                    ) {
+                        errs.push(m);
+                    }
+                }
+                DownscaleRevertOutcome::PendingRetry { reason } => {
+                    self.downscale_pending_resets.insert(game.package.clone());
+                    self.record_unresolved_attempt(&gm_key);
+                    if let Some(m) = self.record_ownership_transition(
+                        &gm_key,
+                        crate::journal::OwnershipState::Unresolved,
+                        format!("GameManager 100% revert pending on {}: {}", game.package, reason),
+                    ) {
+                        errs.push(m);
+                    }
+                }
+            }
+        }
+        errs
+    }
+
+    /// Reconciles persisted `gamemanager:*` entries on startup plus all configured native-`100%` games.
+    pub fn reconcile_persistent_on_startup_with_games(
+        &mut self,
+        journal: &mut JournalManager,
+        games: &[GameProfileEntry],
+        ops: &mut dyn MacroOps,
+    ) -> Vec<String> {
+        let mut errs = self.reconcile_persistent_on_startup(journal, ops);
+        let native_errs = self.reconcile_native_downscale_games(games, ops);
+        // If a native-100% game was verified KnownClean (clearing any stale ExternalOverride
+        // suppression from an earlier session), drop its stale "already relinquished" notice.
+        errs.retain(|msg| {
+            !games.iter().any(|g| {
+                g.gamemanager_downscale.is_none()
+                    && self.downscale_clean_cache.contains(&g.package)
+                    && msg.contains(&format!("gamemanager:{}", g.package))
+                    && msg.contains("already relinquished due to ExternalOverride")
+            })
+        });
+        errs.extend(native_errs);
+        errs
     }
 
     /// Reconciles persisted `gamemanager:*` entries on startup before the first foreground tick.
@@ -768,6 +884,8 @@ impl MacroOrchestrator {
                             ) {
                                 Ok(snap) => {
                                     self.active_downscale.insert(game.package.clone(), snap);
+                                    self.downscale_clean_cache.remove(&game.package);
+                                    self.downscale_pending_resets.remove(&game.package);
                                     self.unresolved_backoff.remove(&gm_key);
                                     self.logged_ownership_states
                                         .insert(gm_key, crate::journal::OwnershipState::Owned);
@@ -790,10 +908,12 @@ impl MacroOrchestrator {
                             }
                         }
                     }
-                } else if self.active_downscale.contains_key(&game.package) {
-                    errs.extend(self.restore_gamemanager_key(
-                        &gm_key,
-                        journal,
+                } else if !self.downscale_clean_cache.contains(&game.package)
+                    && (self.active_downscale.contains_key(&game.package)
+                        || self.downscale_pending_resets.contains(&game.package))
+                {
+                    errs.extend(self.reconcile_native_downscale_games(
+                        std::slice::from_ref(game),
                         *ops_cell.borrow_mut(),
                     ));
                 }

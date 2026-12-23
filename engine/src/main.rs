@@ -301,6 +301,7 @@ fn main() {
         sessions: Vec::new(),
         scorecards: Vec::new(),
         config_dirty: false,
+        pending_downscale_resets: Vec::new(),
         force_restore_overrides: false,
     }));
 
@@ -357,8 +358,15 @@ fn main() {
     let mut macro_orch = MacroOrchestrator::new();
     {
         let mut startup_macro_ops = garnet_fas::macro_orch::SystemMacroOps;
-        let startup_errs =
-            macro_orch.reconcile_persistent_on_startup(&mut journal_mgr, &mut startup_macro_ops);
+        let startup_games = shared
+            .lock()
+            .map(|st| st.games.games.clone())
+            .unwrap_or_default();
+        let startup_errs = macro_orch.reconcile_persistent_on_startup_with_games(
+            &mut journal_mgr,
+            &startup_games,
+            &mut startup_macro_ops,
+        );
         if !startup_errs.is_empty() {
             logger.log("WARN", "recovery", &startup_errs.join("; "));
         }
@@ -433,13 +441,31 @@ fn main() {
             }
         }
 
-        let (cur_cfg, cur_games, force_restore) = {
+        let (cur_cfg, cur_games, force_restore, pending_ds_resets) = {
             let mut st = shared.lock().expect("state lock");
             let fr = st.force_restore_overrides;
             st.force_restore_overrides = false;
             st.config_dirty = false;
-            (st.config.clone(), st.games.clone(), fr)
+            let resets = std::mem::take(&mut st.pending_downscale_resets);
+            (st.config.clone(), st.games.clone(), fr, resets)
         };
+        if !pending_ds_resets.is_empty() {
+            for pkg in &pending_ds_resets {
+                macro_orch.invalidate_downscale_clean_cache(pkg);
+            }
+            let reset_games: Vec<_> = cur_games
+                .games
+                .iter()
+                .filter(|g| g.gamemanager_downscale.is_none() && pending_ds_resets.contains(&g.package))
+                .cloned()
+                .collect();
+            if !reset_games.is_empty() {
+                let r_errs = macro_orch.reconcile_native_downscale_games(&reset_games, &mut macro_ops);
+                if !r_errs.is_empty() {
+                    logger.log("WARN", "macro", &r_errs.join("; "));
+                }
+            }
+        }
 
         if force_restore {
             if backend.has_active_overrides() {

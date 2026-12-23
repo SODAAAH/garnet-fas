@@ -48,6 +48,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.res.stringResource
+import com.garnet.fas.manager.R
 import com.garnet.fas.manager.data.ActivationTier
 import com.garnet.fas.manager.data.ConnectionState
 import com.garnet.fas.manager.data.FasProfile
@@ -503,7 +505,7 @@ fun GamesScreen(
                                 )
                             }
                             Text(
-                                text = "Applies on next game launch",
+                                text = stringResource(R.string.downscale_restart_notice),
                                 fontSize = 11.sp,
                                 color = c.statusWarnText,
                                 modifier = Modifier.testTag("next_launch_notice_downscale")

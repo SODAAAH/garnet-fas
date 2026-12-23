@@ -407,6 +407,569 @@ where
     )
 }
 
+/// Complete parsed custom GameManager state from `dumpsys game` for a single package.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DumpsysCustomGameState {
+    pub active_mode: Option<String>,
+    pub downscale: Option<String>,
+    pub fps: Option<String>,
+    pub use_angle: Option<bool>,
+    pub loading_boost_duration: Option<i64>,
+    /// Any unrelated custom fields that are unknown, malformed, or lack a verified reapply flag.
+    pub unpreservable_fields: Vec<String>,
+}
+
+impl DumpsysCustomGameState {
+    pub fn has_active_downscale(&self) -> bool {
+        self.downscale.is_some()
+    }
+
+    pub fn has_unpreservable_settings(&self) -> bool {
+        !self.unpreservable_fields.is_empty()
+            || self.use_angle == Some(true)
+            || self.loading_boost_duration.is_some()
+            || matches!(
+                self.active_mode.as_deref(),
+                Some(m) if !matches!(m, "standard" | "performance" | "battery" | "custom")
+            )
+    }
+
+    pub fn unpreservable_summary(&self) -> Vec<String> {
+        let mut out = self.unpreservable_fields.clone();
+        if self.use_angle == Some(true) {
+            out.push("useAngle=true".to_string());
+        }
+        if let Some(d) = self.loading_boost_duration {
+            out.push(format!("loadingBoostDuration={}", d));
+        }
+        if let Some(ref m) = self.active_mode {
+            if !matches!(m.as_str(), "standard" | "performance" | "battery" | "custom") {
+                out.push(format!("active_mode={}", m));
+            }
+        }
+        out
+    }
+}
+
+/// 3-way readback classification for live `dumpsys game` inspection.
+/// Only `KnownClean` permits clean-state caching; `Unknown` must never be treated as clean.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GameManagerReadback {
+    KnownClean,
+    KnownOverride(DumpsysCustomGameState),
+    Unknown(String),
+}
+
+/// Outcome of reverting a package's GameManager downscale back to `100%` (native).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DownscaleRevertOutcome {
+    CleanVerified,
+    BlockedUnpreservable {
+        reason: String,
+        fields: Vec<String>,
+    },
+    PendingRetry {
+        reason: String,
+    },
+}
+
+/// Read-only live `dumpsys game` query. Never calls `wm size`, `wm density`, or `am force-stop`.
+pub fn gm_dump_real(package: &str) -> Result<String, String> {
+    let _ = sanitize_package_name(package)?;
+    let out = Command::new("dumpsys")
+        .arg("game")
+        .output()
+        .map_err(|e| format!("dumpsys game failed: {}", e))?;
+    if !out.status.success() {
+        return Err(format!("dumpsys game exited {}", out.status));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+fn is_exact_pkg_match(candidate: &str, target_pkg: &str) -> bool {
+    candidate.trim().trim_matches(|c| c == '[' || c == ']' || c == ',' || c == ':') == target_pkg
+}
+
+fn parse_normalized_downscale_field(val: &str) -> Result<Option<String>, String> {
+    let raw = val.trim();
+    if raw.is_empty()
+        || raw.eq_ignore_ascii_case("none")
+        || raw.eq_ignore_ascii_case("disable")
+        || raw == "-1"
+    {
+        return Ok(None);
+    }
+    let f = raw
+        .parse::<f32>()
+        .map_err(|_| format!("malformed downscaleFactor '{}'", raw))?;
+    if !f.is_finite() || f <= 0.0 || f > 1.0 {
+        return Err(format!("out-of-range downscaleFactor '{}'", raw));
+    }
+    if (f - 1.0).abs() < 0.005 {
+        Ok(None)
+    } else {
+        Ok(Some(format!("{:.2}", f)))
+    }
+}
+
+fn parse_dumpsys_kv_entry(
+    state: &mut DumpsysCustomGameState,
+    raw_key: &str,
+    raw_val: &str,
+) -> Result<(), String> {
+    let k = raw_key.trim().to_ascii_lowercase();
+    let v = raw_val.trim();
+    match k.as_str() {
+        "game mode" | "mode" => {
+            let norm = normalize_gamemanager_mode(v);
+            if norm.is_empty() {
+                return Err("malformed empty mode field".to_string());
+            }
+            if state.active_mode.is_none() || norm == "custom" {
+                state.active_mode = Some(norm);
+            }
+        }
+        "scaling" | "downscale" | "downscalefactor" => {
+            state.downscale = parse_normalized_downscale_field(v)?;
+        }
+        "fps" => {
+            if v.is_empty() || v == "0" || v == "-1" || v.eq_ignore_ascii_case("none") {
+                state.fps = None;
+            } else {
+                let n = v
+                    .parse::<u32>()
+                    .map_err(|_| format!("malformed fps field '{}'", v))?;
+                if n == 0 || n > 240 {
+                    return Err(format!("out-of-range fps field '{}'", v));
+                }
+                state.fps = Some(n.to_string());
+            }
+        }
+        "use angle" | "useangle" => {
+            if v.eq_ignore_ascii_case("true") {
+                state.use_angle = Some(true);
+            } else if v.eq_ignore_ascii_case("false") {
+                state.use_angle = Some(false);
+            } else {
+                return Err(format!("malformed useAngle field '{}'", v));
+            }
+        }
+        "loading boost duration" | "loadingboostduration" => {
+            let n = v
+                .parse::<i64>()
+                .map_err(|_| format!("malformed loadingBoostDuration '{}'", v))?;
+            if n > 0 {
+                state.loading_boost_duration = Some(n);
+            }
+        }
+        other => {
+            if !other.is_empty() {
+                state
+                    .unpreservable_fields
+                    .push(format!("{}={}", raw_key.trim(), v));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Parses live `dumpsys game` output strictly for `package` into `KnownClean` / `KnownOverride` / `Unknown`.
+/// Supports Android 14–16 AOSP `[Name:<pkg> ... Modes: {4=[Game Mode:4,Scaling:0.9,Use Angle:false,Fps:60,Loading Boost Duration:-1]}]`
+/// and structured `pkg` sections with `key: value` / `key=value` fields.
+pub fn parse_dumpsys_game_readback(package: &str, raw_output: &str) -> GameManagerReadback {
+    let trimmed = raw_output.trim();
+    if trimmed.is_empty() {
+        return GameManagerReadback::Unknown("empty dumpsys game output".to_string());
+    }
+    let lower_all = trimmed.to_ascii_lowercase();
+    if lower_all.contains("unknown command")
+        || lower_all.contains("permission denial")
+        || lower_all.contains("can't find service")
+    {
+        return GameManagerReadback::Unknown(format!(
+            "unsupported or failed dumpsys game output: {}",
+            trimmed.lines().next().unwrap_or("")
+        ));
+    }
+
+    // Collect exact package sections.
+    let mut matched_lines: Vec<&str> = Vec::new();
+    let lines: Vec<&str> = raw_output.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i].trim();
+        let ll = line.to_ascii_lowercase();
+        let is_aosp_name = if let Some(idx) = ll.find("name:") {
+            let rest = &line[idx + 5..];
+            let pkg_tok = rest
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim_matches(|c| c == '[' || c == ']' || c == ',');
+            is_exact_pkg_match(pkg_tok, package)
+        } else {
+            false
+        };
+        let is_header = is_aosp_name
+            || (line.starts_with(package)
+                && line[package.len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c == ':' || c == ' ' || c == ']' || c == '\t'));
+        if is_header {
+            matched_lines.push(line);
+        }
+        i += 1;
+    }
+
+    if matched_lines.is_empty() {
+        return GameManagerReadback::Unknown(format!(
+            "missing package section for '{}' in dumpsys game output",
+            package
+        ));
+    }
+    if matched_lines.len() > 1 {
+        return GameManagerReadback::Unknown(format!(
+            "ambiguous duplicate sections ({}) for '{}' in dumpsys game output",
+            matched_lines.len(),
+            package
+        ));
+    }
+
+    let section = matched_lines[0];
+    let mut state = DumpsysCustomGameState::default();
+
+    // Parse active mode if present before Modes: {...}
+    let sl = section.to_ascii_lowercase();
+    if let Some(cm_idx) = sl.find("current mode:") {
+        let rest = &section[cm_idx + "current mode:".len()..];
+        let tok = rest
+            .split([',', ' ', ']'])
+            .find(|s| !s.is_empty())
+            .unwrap_or("");
+        if !tok.is_empty() {
+            state.active_mode = Some(normalize_gamemanager_mode(tok));
+        }
+    }
+
+    // Extract inner mode config block if `Modes:` is present
+    let config_slice = if let Some(m_idx) = sl.find("modes:") {
+        let after = &section[m_idx + 6..].trim();
+        if let Some(b_start) = after.find('{') {
+            let b_end = after.rfind('}').unwrap_or(after.len());
+            after[b_start + 1..b_end].trim()
+        } else {
+            after
+        }
+    } else {
+        section
+    };
+
+    // If `Modes: {}` (empty) or explicit `no override` / `none`, it is KnownClean.
+    let cl = config_slice.to_ascii_lowercase();
+    if config_slice.is_empty() || cl == "none" || cl == "no overrides" || cl == "default" {
+        return GameManagerReadback::KnownClean;
+    }
+
+    // Parse any `[...]` mode entry blocks (AOSP format) or flat comma-separated key:val / key=val.
+    let mut parsed_any_field = false;
+    let mut rest = config_slice;
+    let mut saw_bracket_blocks = false;
+    while let Some(open) = rest.find('[') {
+        let Some(close) = rest[open..].find(']') else {
+            return GameManagerReadback::Unknown(format!(
+                "malformed unclosed '[' in dumpsys game output for '{}'",
+                package
+            ));
+        };
+        saw_bracket_blocks = true;
+        let inner = &rest[open + 1..open + close];
+        for part in inner.split(',') {
+            let p = part.trim();
+            if p.is_empty() {
+                continue;
+            }
+            let kv = p.split_once(':').or_else(|| p.split_once('='));
+            let Some((k, v)) = kv else {
+                return GameManagerReadback::Unknown(format!(
+                    "malformed field '{}' in dumpsys game output for '{}'",
+                    p, package
+                ));
+            };
+            if let Err(e) = parse_dumpsys_kv_entry(&mut state, k, v) {
+                return GameManagerReadback::Unknown(e);
+            }
+            parsed_any_field = true;
+        }
+        rest = &rest[open + close + 1..];
+    }
+
+    if !saw_bracket_blocks {
+        // Strip leading `[Name:<pkg>` / `<pkg>:` prefix when parsing flat format
+        let flat = if let Some(after_colon) = config_slice
+            .strip_prefix(package)
+            .and_then(|s| s.strip_prefix(':'))
+        {
+            after_colon.trim()
+        } else {
+            config_slice.trim()
+        };
+        let fl = flat.to_ascii_lowercase();
+        if flat.is_empty() || fl == "none" || fl == "clean" || fl == "default" {
+            return GameManagerReadback::KnownClean;
+        }
+        for part in flat.split(',') {
+            let p = part.trim().trim_matches(|c| c == '[' || c == ']');
+            if p.is_empty() {
+                continue;
+            }
+            let pl = p.to_ascii_lowercase();
+            if pl.starts_with("name:") || pl.starts_with("current mode:") {
+                continue;
+            }
+            let kv = p.split_once('=').or_else(|| p.split_once(':'));
+            let Some((k, v)) = kv else {
+                return GameManagerReadback::Unknown(format!(
+                    "unsupported or malformed field '{}' in dumpsys game output for '{}'",
+                    p, package
+                ));
+            };
+            if let Err(e) = parse_dumpsys_kv_entry(&mut state, k, v) {
+                return GameManagerReadback::Unknown(e);
+            }
+            parsed_any_field = true;
+        }
+    }
+
+    if !parsed_any_field && state.active_mode.is_none() {
+        return GameManagerReadback::Unknown(format!(
+            "unrecognized dumpsys game format for '{}'",
+            package
+        ));
+    }
+
+    if state.downscale.is_none()
+        && state.fps.is_none()
+        && state.use_angle != Some(true)
+        && state.loading_boost_duration.is_none()
+        && state.unpreservable_fields.is_empty()
+        && matches!(state.active_mode.as_deref(), None | Some("standard"))
+    {
+        GameManagerReadback::KnownClean
+    } else {
+        GameManagerReadback::KnownOverride(state)
+    }
+}
+
+/// Builds narrow `cmd game set --downscale disable [--fps <fps>] <pkg>` args.
+pub fn build_gamemanager_disable_downscale_args(
+    package: &str,
+    preserved_fps: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let pkg = sanitize_package_name(package)?;
+    let mut args = vec![
+        "game".to_string(),
+        "set".to_string(),
+        "--downscale".to_string(),
+        "disable".to_string(),
+    ];
+    if let Some(fps) = preserved_fps {
+        if !fps.is_empty() {
+            args.push("--fps".to_string());
+            args.push(fps.to_string());
+        }
+    }
+    args.push(pkg.to_string());
+    Ok(args)
+}
+
+fn verify_preserved_after_disable(
+    orig: &DumpsysCustomGameState,
+    post: &GameManagerReadback,
+) -> Result<(), String> {
+    match post {
+        GameManagerReadback::KnownClean => {
+            if orig.fps.is_some()
+                || orig.use_angle == Some(true)
+                || orig.loading_boost_duration.is_some()
+                || !orig.unpreservable_fields.is_empty()
+            {
+                Err("preserved unrelated GameManager setting vanished after reset".to_string())
+            } else {
+                Ok(())
+            }
+        }
+        GameManagerReadback::KnownOverride(p) => {
+            if p.has_active_downscale() {
+                return Err(format!(
+                    "downscaleFactor still active after reset ({:?})",
+                    p.downscale
+                ));
+            }
+            if p.fps != orig.fps {
+                return Err(format!(
+                    "preserved fps mismatch (expected {:?}, live {:?})",
+                    orig.fps, p.fps
+                ));
+            }
+            if orig.use_angle == Some(true) && p.use_angle != Some(true) {
+                return Err("preserved useAngle=true missing after reset".to_string());
+            }
+            if orig.loading_boost_duration.is_some()
+                && p.loading_boost_duration != orig.loading_boost_duration
+            {
+                return Err("preserved loadingBoostDuration missing after reset".to_string());
+            }
+            if !orig.unpreservable_fields.is_empty()
+                && p.unpreservable_fields != orig.unpreservable_fields
+            {
+                return Err("preserved custom field mismatch after reset".to_string());
+            }
+            if let Some(ref m) = orig.active_mode {
+                if m != "standard" && m != "custom" && p.active_mode.as_deref() != Some(m.as_str())
+                {
+                    return Err(format!(
+                        "preserved game mode mismatch (expected '{}', live {:?})",
+                        m, p.active_mode
+                    ));
+                }
+            }
+            Ok(())
+        }
+        GameManagerReadback::Unknown(r) => Err(format!("readback Unknown: {}", r)),
+    }
+}
+
+/// Safely reverts `package` downscale back to `100%` native:
+/// - `KnownClean` -> `CleanVerified` (zero writes).
+/// - `Unknown` -> `PendingRetry` (never treated as clean!).
+/// - Narrow `cmd game set --downscale disable [--fps <fps>] <pkg>` tried first with readback verify.
+/// - Fallback `cmd game reset <pkg>` ONLY runs if all unrelated custom settings can be safely
+///   reapplied and verified via readback; otherwise returns `BlockedUnpreservable` without resetting.
+pub fn revert_gamemanager_downscale_to_native_with_ops<FDump, FExec>(
+    package: &str,
+    mut dump_game_fn: FDump,
+    mut exec_cmd_fn: FExec,
+) -> DownscaleRevertOutcome
+where
+    FDump: FnMut(&str) -> Result<String, String>,
+    FExec: FnMut(&[String]) -> Result<(), String>,
+{
+    let pkg = match sanitize_package_name(package) {
+        Ok(p) => p,
+        Err(e) => return DownscaleRevertOutcome::PendingRetry { reason: e },
+    };
+
+    let raw = match dump_game_fn(pkg) {
+        Ok(s) => s,
+        Err(e) => {
+            return DownscaleRevertOutcome::PendingRetry {
+                reason: format!("dumpsys game failed for {}: {}", pkg, e),
+            }
+        }
+    };
+
+    let orig = match parse_dumpsys_game_readback(pkg, &raw) {
+        GameManagerReadback::KnownClean => return DownscaleRevertOutcome::CleanVerified,
+        GameManagerReadback::Unknown(reason) => {
+            return DownscaleRevertOutcome::PendingRetry { reason }
+        }
+        GameManagerReadback::KnownOverride(st) => {
+            if !st.has_active_downscale() {
+                return DownscaleRevertOutcome::CleanVerified;
+            }
+            st
+        }
+    };
+
+    // 1. Narrow reset first (preserves unrelated settings).
+    let narrow_args = match build_gamemanager_disable_downscale_args(pkg, orig.fps.as_deref()) {
+        Ok(a) => a,
+        Err(e) => return DownscaleRevertOutcome::PendingRetry { reason: e },
+    };
+    match exec_cmd_fn(&narrow_args) {
+        Ok(()) => {
+            let post_raw = match dump_game_fn(pkg) {
+                Ok(s) => s,
+                Err(e) => {
+                    return DownscaleRevertOutcome::PendingRetry {
+                        reason: format!("post-disable dumpsys game failed: {}", e),
+                    }
+                }
+            };
+            let post = parse_dumpsys_game_readback(pkg, &post_raw);
+            return match verify_preserved_after_disable(&orig, &post) {
+                Ok(()) => DownscaleRevertOutcome::CleanVerified,
+                Err(reason) => DownscaleRevertOutcome::PendingRetry { reason },
+            };
+        }
+        Err(narrow_err) => {
+            // 2. Safe Fallback Preconditions before broad `cmd game reset <pkg>`.
+            if orig.has_unpreservable_settings() {
+                return DownscaleRevertOutcome::BlockedUnpreservable {
+                    reason: format!(
+                        "narrow disable failed ({}); broad reset blocked to preserve unrelated settings on {}",
+                        narrow_err, pkg
+                    ),
+                    fields: orig.unpreservable_summary(),
+                };
+            }
+        }
+    }
+
+    // 3. Broad fallback reset (only reachable when every unrelated setting is safely reapplyable).
+    let reset_args = vec!["game".to_string(), "reset".to_string(), pkg.to_string()];
+    if let Err(e) = exec_cmd_fn(&reset_args) {
+        return DownscaleRevertOutcome::PendingRetry {
+            reason: format!("cmd game reset {} failed: {}", pkg, e),
+        };
+    }
+
+    // Reapply preserved FPS override if present.
+    if orig.fps.is_some() {
+        let reapply_fps = match build_gamemanager_disable_downscale_args(pkg, orig.fps.as_deref()) {
+            Ok(a) => a,
+            Err(e) => return DownscaleRevertOutcome::PendingRetry { reason: e },
+        };
+        if let Err(e) = exec_cmd_fn(&reapply_fps) {
+            return DownscaleRevertOutcome::PendingRetry {
+                reason: format!("failed reapplying preserved fps on {}: {}", pkg, e),
+            };
+        }
+    }
+    // Reapply preserved non-standard active mode if present.
+    if let Some(ref mode) = orig.active_mode {
+        if mode != "standard" && !(mode == "custom" && orig.fps.is_some()) {
+            let mode_args = vec![
+                "game".to_string(),
+                "mode".to_string(),
+                mode.clone(),
+                pkg.to_string(),
+            ];
+            if let Err(e) = exec_cmd_fn(&mode_args) {
+                return DownscaleRevertOutcome::PendingRetry {
+                    reason: format!("failed reapplying preserved mode '{}' on {}: {}", mode, pkg, e),
+                };
+            }
+        }
+    }
+
+    // 4. Full readback verification of clean downscale AND every preserved setting.
+    let post_raw = match dump_game_fn(pkg) {
+        Ok(s) => s,
+        Err(e) => {
+            return DownscaleRevertOutcome::PendingRetry {
+                reason: format!("post-reset dumpsys game failed: {}", e),
+            }
+        }
+    };
+    let post = parse_dumpsys_game_readback(pkg, &post_raw);
+    match verify_preserved_after_disable(&orig, &post) {
+        Ok(()) => DownscaleRevertOutcome::CleanVerified,
+        Err(reason) => DownscaleRevertOutcome::PendingRetry { reason },
+    }
+}
+
 /// Restores a previously snapshotted GameManager mode/config via `cmd game` calls.
 pub fn restore_gamemanager_snapshot_with_ops<FExec>(
     package: &str,

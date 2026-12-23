@@ -92,6 +92,7 @@ pub struct SharedDaemonState {
     pub sessions: Vec<SessionSummary>,
     pub scorecards: Vec<SessionScorecard>,
     pub config_dirty: bool,
+    pub pending_downscale_resets: Vec<String>,
     pub force_restore_overrides: bool,
 }
 
@@ -814,6 +815,11 @@ pub fn dispatch_request(
                     );
                 }
             }
+            let reset_pkg = if game.gamemanager_downscale.is_none() {
+                Some(game.package.clone())
+            } else {
+                None
+            };
             if let Some(existing) = guard
                 .games
                 .games
@@ -823,6 +829,11 @@ pub fn dispatch_request(
                 *existing = game;
             } else {
                 guard.games.games.push(game);
+            }
+            if let Some(pkg) = reset_pkg {
+                if !guard.pending_downscale_resets.contains(&pkg) {
+                    guard.pending_downscale_resets.push(pkg);
+                }
             }
             guard.config_dirty = true;
             if let Err(e) = save_games_atomic(&guard.games_path, &guard.games) {
