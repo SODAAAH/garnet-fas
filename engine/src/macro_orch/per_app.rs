@@ -459,9 +459,14 @@ impl DumpsysCustomGameState {
 
     pub fn has_unpreservable_settings(&self) -> bool {
         if !self.unpreservable_fields.is_empty()
-            || self.use_angle == Some(true)
+            || self.use_angle.is_some()
             || self.loading_boost_duration.is_some()
         {
+            return true;
+        }
+        // If mode entries or flat overrides exist without an affirmatively identified active mode,
+        // broad reset cannot guarantee preserving whichever mode is active.
+        if self.active_mode.is_none() && self.has_any_non_clean_content() {
             return true;
         }
         if matches!(
@@ -478,7 +483,7 @@ impl DumpsysCustomGameState {
                 return true;
             }
             if !entry.unpreservable_fields.is_empty()
-                || entry.use_angle == Some(true)
+                || entry.use_angle.is_some()
                 || entry.loading_boost_duration.is_some()
             {
                 return true;
@@ -493,13 +498,15 @@ impl DumpsysCustomGameState {
 
     pub fn unpreservable_summary(&self) -> Vec<String> {
         let mut out = self.unpreservable_fields.clone();
-        if self.use_angle == Some(true) {
-            out.push("useAngle=true".to_string());
+        if let Some(ua) = self.use_angle {
+            out.push(format!("useAngle={}", ua));
         }
         if let Some(d) = self.loading_boost_duration {
             out.push(format!("loadingBoostDuration={}", d));
         }
-        if let Some(ref m) = self.active_mode {
+        if self.active_mode.is_none() && self.has_any_non_clean_content() {
+            out.push("active_mode=unknown".to_string());
+        } else if let Some(ref m) = self.active_mode {
             if !matches!(m.as_str(), "standard" | "performance" | "battery" | "custom") {
                 out.push(format!("active_mode={}", m));
             }
@@ -514,8 +521,8 @@ impl DumpsysCustomGameState {
             for f in &entry.unpreservable_fields {
                 out.push(format!("{}:{}", mode_id, f));
             }
-            if entry.use_angle == Some(true) {
-                out.push(format!("{}:useAngle=true", mode_id));
+            if let Some(ua) = entry.use_angle {
+                out.push(format!("{}:useAngle={}", mode_id, ua));
             }
             if let Some(d) = entry.loading_boost_duration {
                 out.push(format!("{}:loadingBoostDuration={}", mode_id, d));
@@ -530,7 +537,7 @@ impl DumpsysCustomGameState {
     fn has_any_non_clean_content(&self) -> bool {
         self.has_active_downscale()
             || self.effective_fps().is_some()
-            || self.use_angle == Some(true)
+            || self.use_angle.is_some()
             || self.loading_boost_duration.is_some()
             || !self.unpreservable_fields.is_empty()
             || !matches!(self.active_mode.as_deref(), None | Some("standard"))
@@ -538,7 +545,7 @@ impl DumpsysCustomGameState {
                 id != "standard"
                     || m.downscale.is_some()
                     || m.fps.is_some()
-                    || m.use_angle == Some(true)
+                    || m.use_angle.is_some()
                     || m.loading_boost_duration.is_some()
                     || !m.unpreservable_fields.is_empty()
             })
@@ -622,7 +629,39 @@ pub fn gm_tx_file_path(dir: &Path, pkg: &str) -> PathBuf {
     dir.join(format!("{}.tx.json", pkg))
 }
 
-/// Production filesystem implementation of `GmTxOps` with write -> file `sync_all()` -> atomic rename -> parent dir sync.
+/// Creates every missing directory component of `dir` top-down, syncing each component's
+/// parent directory on Unix (`#[cfg(unix)]`) so newly created directory entries survive power loss.
+/// On Windows, directory sync is a documented no-op for host `cargo test` compatibility.
+pub fn ensure_dir_durable(dir: &Path) -> Result<(), String> {
+    if dir.as_os_str().is_empty() {
+        return Err("empty transaction directory path".to_string());
+    }
+    let mut missing = Vec::new();
+    let mut cur = dir;
+    while !cur.exists() {
+        missing.push(cur.to_path_buf());
+        match cur.parent() {
+            Some(p) if !p.as_os_str().is_empty() && p != cur => cur = p,
+            _ => break,
+        }
+    }
+    for d in missing.into_iter().rev() {
+        match fs::create_dir(&d) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("mkdir {}: {}", d.display(), e)),
+        }
+        if let Some(parent) = d.parent() {
+            if !parent.as_os_str().is_empty() {
+                sync_parent_dir(parent)?;
+            }
+        }
+    }
+    sync_parent_dir(dir)
+}
+
+/// Production filesystem implementation of `GmTxOps` with:
+/// durable directory establishment -> temp write -> file `sync_all()` -> atomic rename -> tx dir sync.
 #[derive(Debug, Default)]
 pub struct RealGmTxOps;
 
@@ -640,7 +679,7 @@ impl GmTxOps for RealGmTxOps {
                 record.schema_version, record.package
             ));
         }
-        fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {}", dir.display(), e))?;
+        ensure_dir_durable(dir)?;
         let final_path = gm_tx_file_path(dir, safe_pkg);
         let tmp_path = dir.join(format!("{}.tx.tmp.{}", safe_pkg, std::process::id()));
         let bytes = serde_json::to_vec_pretty(record)
@@ -867,64 +906,270 @@ fn parse_dumpsys_kv_into_mode(
     Ok(())
 }
 
-/// Extracts the inner content of a strictly balanced `{...}` block starting at the first `{` in `s`.
-/// Rejects unclosed or unmatched braces.
-fn extract_balanced_brace_inner(s: &str) -> Result<&str, String> {
-    let Some(start) = s.find('{') else {
-        return Err("missing opening '{'".to_string());
-    };
-    let mut depth = 0usize;
-    for (idx, ch) in s[start..].char_indices() {
-        match ch {
-            '{' => depth += 1,
-            '}' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    // Reject stray trailing '}' after the top-level block closes.
-                    if s[start + idx + 1..].contains('}') {
-                        return Err("unmatched extra '}'".to_string());
+/// Strictly parses every byte of the inner AOSP `Modes: { ... }` body:
+/// `<modeId>=[...], <modeId>=[...]`
+/// Rejects unexpected prefixes, suffixes, trailing commas, garbage, or unsupported separators.
+fn parse_modes_body_strict<'a>(inner: &'a str, package: &str) -> Result<Vec<(String, &'a str)>, String> {
+    let mut entries = Vec::new();
+    let mut pos = 0usize;
+    let len = inner.len();
+
+    while pos < len {
+        // Skip leading whitespace.
+        let ws = inner[pos..].len() - inner[pos..].trim_start().len();
+        pos += ws;
+        if pos >= len {
+            break;
+        }
+        let rest = &inner[pos..];
+        // Parse external mode ID up to '=' (must be pure non-empty ASCII alphanumeric token).
+        let Some(eq_rel) = rest.find('=') else {
+            return Err(format!(
+                "unexpected content '{}' in Modes body for '{}' (expected <modeId>=[...])",
+                rest, package
+            ));
+        };
+        let ext_id = rest[..eq_rel].trim();
+        if ext_id.is_empty() || !ext_id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Err(format!(
+                "invalid mode ID prefix '{}' in Modes body for '{}'",
+                ext_id, package
+            ));
+        }
+        pos += eq_rel + 1;
+        let ws2 = inner[pos..].len() - inner[pos..].trim_start().len();
+        pos += ws2;
+        if pos >= len || !inner[pos..].starts_with('[') {
+            return Err(format!(
+                "missing '[' after mode ID '{}' in Modes body for '{}'",
+                ext_id, package
+            ));
+        }
+        let open_abs = pos;
+        let mut depth = 0usize;
+        let mut close_abs: Option<usize> = None;
+        for (rel, ch) in inner[open_abs..].char_indices() {
+            match ch {
+                '[' => depth += 1,
+                ']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close_abs = Some(open_abs + rel);
+                        break;
                     }
-                    return Ok(&s[start + 1..start + idx]);
                 }
+                _ => {}
             }
-            _ => {}
+        }
+        let Some(cb) = close_abs else {
+            return Err(format!(
+                "truncated/unclosed '[' for mode ID '{}' in '{}'",
+                ext_id, package
+            ));
+        };
+        let block_inner = &inner[open_abs + 1..cb];
+        if block_inner.contains('[') || block_inner.contains(']') {
+            return Err(format!(
+                "unexpected nested bracket in mode '{}' for '{}'",
+                ext_id, package
+            ));
+        }
+        entries.push((normalize_gamemanager_mode(ext_id), block_inner));
+        pos = cb + 1;
+
+        let ws3 = inner[pos..].len() - inner[pos..].trim_start().len();
+        pos += ws3;
+        if pos < len {
+            if !inner[pos..].starts_with(',') {
+                return Err(format!(
+                    "unexpected trailing content or unsupported separator '{}' in Modes body for '{}'",
+                    &inner[pos..],
+                    package
+                ));
+            }
+            pos += 1;
+            let ws4 = inner[pos..].len() - inner[pos..].trim_start().len();
+            pos += ws4;
+            if pos >= len {
+                return Err(format!(
+                    "trailing comma in Modes body for '{}'",
+                    package
+                ));
+            }
         }
     }
-    Err("truncated/unclosed '{' block".to_string())
+
+    Ok(entries)
 }
 
-/// Extracts top-level balanced `[...]` blocks from `s`, failing on any unclosed/unmatched bracket.
-fn extract_balanced_bracket_blocks(s: &str) -> Result<Vec<&str>, String> {
-    let mut blocks = Vec::new();
-    let mut depth = 0usize;
-    let mut start = 0usize;
+/// Validates the complete outer AOSP `[Name:<pkg> ... Modes: {...}]` package wrapper:
+/// - Must start with `[` and end at the matching outer `]` with zero trailing characters.
+/// - Balanced `[...]` and `{...}` delimiters throughout the entire section.
+/// - Only recognized sibling fields (`Name:<pkg>`, optional `Current mode:<mode>`, required `Modes:{...}`)
+///   are allowed; any trailing garbage or unrecognized sibling field returns `Err`.
+fn validate_and_parse_aosp_wrapper<'a>(
+    section: &'a str,
+    package: &str,
+) -> Result<(Option<String>, &'a str), String> {
+    let s = section.trim();
+    if !s.starts_with('[') {
+        return Err("missing outer '['".to_string());
+    }
+    let mut sq_depth = 0usize;
+    let mut br_depth = 0usize;
+    let mut outer_close_idx: Option<usize> = None;
     for (idx, ch) in s.char_indices() {
         match ch {
-            '[' => {
-                if depth == 0 {
-                    start = idx + 1;
-                }
-                depth += 1;
-            }
+            '[' => sq_depth += 1,
             ']' => {
-                if depth == 0 {
-                    return Err("unmatched closing ']'".to_string());
+                if sq_depth == 0 {
+                    return Err("unmatched extra ']'".to_string());
                 }
-                depth -= 1;
-                if depth == 0 {
-                    blocks.push(&s[start..idx]);
+                sq_depth -= 1;
+                if sq_depth == 0 && outer_close_idx.is_none() {
+                    outer_close_idx = Some(idx);
+                } else if sq_depth == 0 {
+                    return Err("unexpected content after outer ']'".to_string());
                 }
+            }
+            '{' => br_depth += 1,
+            '}' => {
+                if br_depth == 0 {
+                    return Err("unmatched extra '}'".to_string());
+                }
+                br_depth -= 1;
             }
             _ => {}
         }
     }
-    if depth != 0 {
-        return Err("truncated/unclosed '[' block".to_string());
+    if sq_depth != 0 {
+        return Err("truncated/unclosed outer '['".to_string());
     }
-    Ok(blocks)
+    if br_depth != 0 {
+        return Err("truncated/unclosed '{'".to_string());
+    }
+    let Some(close_idx) = outer_close_idx else {
+        return Err("missing outer closing ']'".to_string());
+    };
+    if !s[close_idx + 1..].trim().is_empty() {
+        return Err(format!(
+            "unexpected trailing content '{}' after outer ']'",
+            s[close_idx + 1..].trim()
+        ));
+    }
+
+    let inner = s[1..close_idx].trim();
+    let il = inner.to_ascii_lowercase();
+    if !il.starts_with("name:") {
+        return Err("AOSP wrapper missing leading Name: field".to_string());
+    }
+    let after_name = &inner[5..];
+    let name_end = after_name
+        .find(|c: char| c.is_whitespace())
+        .unwrap_or(after_name.len());
+    let parsed_pkg = &after_name[..name_end];
+    if parsed_pkg != package {
+        return Err(format!(
+            "AOSP wrapper package '{}' does not match '{}'",
+            parsed_pkg, package
+        ));
+    }
+
+    let mut cursor = after_name[name_end..].trim_start();
+    let mut active_mode: Option<String> = None;
+    let mut modes_inner: Option<&'a str> = None;
+
+    // Map cursor back onto original slice lifetime for zero-copy return.
+    let inner_base = &s[1..close_idx];
+    let offset_from_inner = inner_base.len() - inner_base.trim_start().len();
+    let mut abs_pos = 1 + offset_from_inner + 5 + name_end;
+
+    while !cursor.is_empty() {
+        let ws_skip = s[abs_pos..close_idx].len() - s[abs_pos..close_idx].trim_start().len();
+        abs_pos += ws_skip;
+        cursor = s[abs_pos..close_idx].trim_end();
+        if cursor.is_empty() {
+            break;
+        }
+        let cl = cursor.to_ascii_lowercase();
+        if cl.starts_with("current mode:") {
+            if active_mode.is_some() {
+                return Err("duplicate Current mode field".to_string());
+            }
+            let val_start = abs_pos + "current mode:".len();
+            let after_cm = s[val_start..close_idx].trim_start();
+            let lead_ws = s[val_start..close_idx].len() - after_cm.len();
+            let tok_end = after_cm
+                .find(|c: char| c.is_whitespace() || c == ',')
+                .unwrap_or(after_cm.len());
+            let tok = &after_cm[..tok_end];
+            if tok.is_empty() {
+                return Err("malformed empty Current mode".to_string());
+            }
+            active_mode = Some(normalize_gamemanager_mode(tok));
+            abs_pos = val_start + lead_ws + tok_end;
+            // Allow optional trailing comma between sibling fields.
+            let rem = s[abs_pos..close_idx].trim_start();
+            let rem_ws = s[abs_pos..close_idx].len() - rem.len();
+            abs_pos += rem_ws;
+            if s[abs_pos..close_idx].starts_with(',') {
+                abs_pos += 1;
+            }
+            cursor = &s[abs_pos..close_idx];
+        } else if cl.starts_with("modes:") {
+            if modes_inner.is_some() {
+                return Err("duplicate Modes field".to_string());
+            }
+            let after_modes_pos = abs_pos + "modes:".len();
+            let after_modes = s[after_modes_pos..close_idx].trim_start();
+            let lead_ws = s[after_modes_pos..close_idx].len() - after_modes.len();
+            if !after_modes.starts_with('{') {
+                return Err("Modes field must begin with '{'".to_string());
+            }
+            let brace_open_abs = after_modes_pos + lead_ws;
+            let mut depth = 0usize;
+            let mut brace_close_abs: Option<usize> = None;
+            for (rel, ch) in s[brace_open_abs..close_idx].char_indices() {
+                match ch {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            brace_close_abs = Some(brace_open_abs + rel);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let Some(bc) = brace_close_abs else {
+                return Err("truncated/unclosed Modes '{' block".to_string());
+            };
+            modes_inner = Some(s[brace_open_abs + 1..bc].trim());
+            abs_pos = bc + 1;
+            let rem = s[abs_pos..close_idx].trim_start();
+            let rem_ws = s[abs_pos..close_idx].len() - rem.len();
+            abs_pos += rem_ws;
+            if s[abs_pos..close_idx].starts_with(',') {
+                abs_pos += 1;
+            }
+            cursor = &s[abs_pos..close_idx];
+        } else {
+            return Err(format!(
+                "unrecognized sibling field or trailing content '{}'",
+                cursor
+            ));
+        }
+    }
+
+    let Some(mi) = modes_inner else {
+        return Err("AOSP wrapper missing Modes field".to_string());
+    };
+    Ok((active_mode, mi))
 }
 
 /// Parses live `dumpsys game` output strictly for `package` into `KnownClean` / `KnownOverride` / `Unknown`.
+/// - Validates complete outer AOSP `[Name:<pkg> ... Modes: {...}]` wrapper (balanced delimiters, no trailing garbage).
 /// - Captures complete multiline indented package sections (`<pkg>:` followed by indented lines).
 /// - Never treats a bare header-only `<pkg>:` line as `KnownClean`.
 /// - Requires strictly balanced `{...}` and `[...]` delimiters.
@@ -1016,61 +1261,42 @@ pub fn parse_dumpsys_game_readback(package: &str, raw_output: &str) -> GameManag
 
     let section = &sections[0];
     let mut state = DumpsysCustomGameState::default();
-
-    // Check top-level balanced delimiters across the whole section first.
     let sl = section.to_ascii_lowercase();
-    if let Some(cm_idx) = sl.find("current mode:") {
-        let rest = &section[cm_idx + "current mode:".len()..];
-        let tok = rest
-            .split([',', ' ', ']', '\n', '\r'])
-            .find(|s| !s.is_empty())
-            .unwrap_or("");
-        if tok.is_empty() {
-            return GameManagerReadback::Unknown("malformed empty Current mode".to_string());
-        }
-        state.active_mode = Some(normalize_gamemanager_mode(tok));
-    }
 
-    // Parse AOSP `Modes: { ... }` format if present.
-    if let Some(m_idx) = sl.find("modes:") {
-        let after = section[m_idx + 6..].trim();
-        if !after.contains('{') {
-            return GameManagerReadback::Unknown(format!(
-                "malformed Modes section missing '{{' for '{}'",
-                package
-            ));
-        }
-        let inner = match extract_balanced_brace_inner(after) {
-            Ok(s) => s.trim(),
+    // Parse AOSP `[Name:<pkg> ... Modes: { ... }]` format with full outer wrapper validation FIRST.
+    if section.trim_start().starts_with('[') || sl.contains("modes:") {
+        let (active_mode, inner) = match validate_and_parse_aosp_wrapper(section, package) {
+            Ok(v) => v,
             Err(e) => {
                 return GameManagerReadback::Unknown(format!(
-                    "malformed Modes block for '{}': {}",
+                    "malformed AOSP package section for '{}': {}",
                     package, e
                 ))
             }
         };
+        state.active_mode = active_mode;
         if inner.is_empty() {
             if matches!(state.active_mode.as_deref(), None | Some("standard")) {
                 return GameManagerReadback::KnownClean;
             }
             return GameManagerReadback::KnownOverride(state);
         }
-        let blocks = match extract_balanced_bracket_blocks(inner) {
+        let mode_blocks = match parse_modes_body_strict(inner, package) {
             Ok(b) => b,
             Err(e) => {
                 return GameManagerReadback::Unknown(format!(
-                    "malformed mode bracket block for '{}': {}",
+                    "malformed Modes body for '{}': {}",
                     package, e
                 ))
             }
         };
-        if blocks.is_empty() {
+        if mode_blocks.is_empty() {
             return GameManagerReadback::Unknown(format!(
                 "unrecognized non-empty Modes block for '{}'",
                 package
             ));
         }
-        for block in blocks {
+        for (ext_mode_norm, block) in mode_blocks {
             let mut mode_entry = DumpsysModeEntry::default();
             let mut seen = HashSet::new();
             for part in block.split(',') {
@@ -1092,6 +1318,12 @@ pub fn parse_dumpsys_game_readback(package: &str, raw_output: &str) -> GameManag
                 return GameManagerReadback::Unknown(format!(
                     "mode entry missing Game Mode id for '{}'",
                     package
+                ));
+            }
+            if mode_entry.mode != ext_mode_norm {
+                return GameManagerReadback::Unknown(format!(
+                    "mode ID mismatch for '{}': external='{}', internal='{}'",
+                    package, ext_mode_norm, mode_entry.mode
                 ));
             }
             let key = mode_entry.mode.clone();
@@ -1158,7 +1390,7 @@ pub fn parse_dumpsys_game_readback(package: &str, raw_output: &str) -> GameManag
                 continue;
             }
             let pl = p.to_ascii_lowercase();
-            if pl.starts_with("name:") || pl.starts_with("current mode:") {
+            if pl.starts_with("name:") {
                 continue;
             }
             let Some((k, v)) = p.split_once('=').or_else(|| p.split_once(':')) else {
@@ -1167,6 +1399,20 @@ pub fn parse_dumpsys_game_readback(package: &str, raw_output: &str) -> GameManag
                     p, package
                 ));
             };
+            if k.trim().eq_ignore_ascii_case("current mode") {
+                let v_trim = v.trim();
+                if v_trim.is_empty() {
+                    return GameManagerReadback::Unknown(
+                        "malformed empty Current mode in flat section".to_string(),
+                    );
+                }
+                let norm = normalize_gamemanager_mode(v_trim);
+                if let Err(e) = set_checked(&mut state.active_mode, &mut seen, "current_mode", Some(norm)) {
+                    return GameManagerReadback::Unknown(e);
+                }
+                parsed_any = true;
+                continue;
+            }
             if let Err(e) = parse_dumpsys_kv_into_mode(&mut flat_entry, &mut seen, k, v) {
                 return GameManagerReadback::Unknown(e);
             }
@@ -1242,6 +1488,12 @@ pub fn verify_preserved_after_disable(
     orig: &DumpsysCustomGameState,
     post: &GameManagerReadback,
 ) -> Result<(), String> {
+    if orig.active_mode.is_none() && orig.has_any_non_clean_content() {
+        return Err(
+            "cannot verify preservation: original active_mode was unknown".to_string(),
+        );
+    }
+
     let check_mode = |post_mode: Option<&str>| -> Result<(), String> {
         if let Some(ref exp_m) = orig.active_mode {
             match post_mode {
@@ -1263,13 +1515,21 @@ pub fn verify_preserved_after_disable(
 
     match post {
         GameManagerReadback::KnownClean => {
+            // Do NOT silently treat an explicit Use Angle value (including `false`) as absent
+            // in an empty `Modes: {}` / `KnownClean` readback.
+            if orig.use_angle.is_some()
+                || orig.modes.values().any(|m| m.use_angle.is_some())
+            {
+                return Err(
+                    "explicit Use Angle setting missing from clean readback (refusing to assume equivalence)"
+                        .to_string(),
+                );
+            }
             if orig.effective_fps().is_some()
-                || orig.use_angle == Some(true)
                 || orig.loading_boost_duration.is_some()
                 || !orig.unpreservable_fields.is_empty()
                 || orig.modes.values().any(|m| {
                     m.fps.is_some()
-                        || m.use_angle == Some(true)
                         || m.loading_boost_duration.is_some()
                         || !m.unpreservable_fields.is_empty()
                 })
@@ -1295,8 +1555,12 @@ pub fn verify_preserved_after_disable(
                     p.effective_fps()
                 ));
             }
-            if orig.use_angle == Some(true) && p.use_angle != Some(true) {
-                return Err("preserved useAngle=true missing after reset".to_string());
+            // Exact boolean preservation: explicit `Some(false)` or `Some(true)` must match identically.
+            if orig.use_angle.is_some() && p.use_angle != orig.use_angle {
+                return Err(format!(
+                    "preserved useAngle mismatch (expected {:?}, live {:?})",
+                    orig.use_angle, p.use_angle
+                ));
             }
             if orig.loading_boost_duration.is_some()
                 && p.loading_boost_duration != orig.loading_boost_duration
@@ -1308,10 +1572,10 @@ pub fn verify_preserved_after_disable(
             {
                 return Err("preserved custom field mismatch after reset".to_string());
             }
-            // Verify every unrelated mode entry with non-downscale settings survived intact.
+            // Verify every unrelated mode entry with explicit settings (including Use Angle:false) survived intact.
             for (mode_id, exp_entry) in &orig.modes {
                 if exp_entry.fps.is_some()
-                    || exp_entry.use_angle == Some(true)
+                    || exp_entry.use_angle.is_some()
                     || exp_entry.loading_boost_duration.is_some()
                     || !exp_entry.unpreservable_fields.is_empty()
                 {
@@ -1349,10 +1613,13 @@ fn preserved_fields_still_intact(
     if p.effective_fps() != orig.effective_fps() {
         return false;
     }
+    if orig.active_mode.is_none() && orig.has_any_non_clean_content() {
+        return false;
+    }
     if orig.active_mode.is_some() && p.active_mode != orig.active_mode {
         return false;
     }
-    if orig.use_angle == Some(true) && p.use_angle != Some(true) {
+    if orig.use_angle.is_some() && p.use_angle != orig.use_angle {
         return false;
     }
     if orig.loading_boost_duration.is_some()
@@ -1363,6 +1630,24 @@ fn preserved_fields_still_intact(
     if !orig.unpreservable_fields.is_empty() && p.unpreservable_fields != orig.unpreservable_fields
     {
         return false;
+    }
+    for (mode_id, exp_entry) in &orig.modes {
+        if exp_entry.fps.is_some()
+            || exp_entry.use_angle.is_some()
+            || exp_entry.loading_boost_duration.is_some()
+            || !exp_entry.unpreservable_fields.is_empty()
+        {
+            let Some(got_entry) = p.modes.get(mode_id) else {
+                return false;
+            };
+            if got_entry.fps != exp_entry.fps
+                || got_entry.use_angle != exp_entry.use_angle
+                || got_entry.loading_boost_duration != exp_entry.loading_boost_duration
+                || got_entry.unpreservable_fields != exp_entry.unpreservable_fields
+            {
+                return false;
+            }
+        }
     }
     true
 }
