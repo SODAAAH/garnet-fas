@@ -49,7 +49,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const ENGINE_VERSION: &str = "3.2.2";
+const ENGINE_VERSION: &str = "3.2.3";
 const CRASH_BACKUP_PATH: &str = LEGACY_BACKUP_PATH;
 const INTENTIONAL_STOP_PATH: &str = "/data/adb/garnet-fas/run/intentional_stop";
 const EBPF_OBJECT_PATH: &str = "/data/adb/modules/garnet_fas/ebpf/frame_uprobe.o";
@@ -274,6 +274,7 @@ fn main() {
         screen_state: ScreenState::Unknown,
         journal_summary: initial_journal_summary,
         macro_caps: macro_caps.clone(),
+        thermal_zone: garnet_fas::types::ThermalZone::Normal,
     };
 
     let tcp_bind = cfg.general.ipc_tcp_bind.clone();
@@ -1217,6 +1218,7 @@ fn main() {
             );
         }
 
+        let thermal_zone = decision.actuation.thermal_zone;
         let snap = DaemonSnapshot {
             engine_version: ENGINE_VERSION.to_string(),
             protocol_version: PROTOCOL_VERSION,
@@ -1272,6 +1274,7 @@ fn main() {
             screen_state,
             journal_summary: journal_mgr.summary(),
             macro_caps: macro_caps.clone(),
+            thermal_zone,
         };
 
         recorder.record_tick_with_intervals(&snap, &new_intervals_ms);

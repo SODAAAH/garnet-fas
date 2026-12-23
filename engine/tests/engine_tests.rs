@@ -657,6 +657,7 @@ fn test_ipc_dispatch_protocol_and_safe_disable() {
             screen_state: Default::default(),
             journal_summary: Default::default(),
             macro_caps: Default::default(),
+            thermal_zone: Default::default(),
         },
         hardware: HardwareCapabilitiesReport {
             codename: "garnet".to_string(),
@@ -794,7 +795,9 @@ fn test_simultaneous_gpu_saturation_and_thermal_warning_not_hidden() {
 
     let (primary, signals) =
         evaluate_bottleneck_signals(&frame, &cpu, &gpu, &thermal, &cfg.thermal, 0.70);
-    assert_eq!(primary, BottleneckClass::ThermalLimited);
+    // v3.2.3: gpu_max_c = 77.6 is warning-level (>= 74.0, < 82.0 critical), so it must NOT
+    // produce BottleneckClass::ThermalLimited; it enters Zone 1 ThermalGuard while preserving GPU classification.
+    assert_eq!(primary, BottleneckClass::GpuBound);
     assert!(signals.gpu_saturated);
     assert!(signals.thermal_warning);
     assert!(!signals.cpu_saturated);
@@ -820,8 +823,12 @@ fn test_simultaneous_gpu_saturation_and_thermal_warning_not_hidden() {
         &thermal,
         &AzState::default(),
     );
-    assert_eq!(decision.state, ControllerState::ThermalLimited);
-    assert_eq!(decision.actuation.target_uclamp_min, 0);
+    assert_ne!(decision.state, ControllerState::ThermalLimited);
+    assert_eq!(
+        decision.actuation.thermal_zone,
+        garnet_fas::types::ThermalZone::ThermalGuard
+    );
+    assert_eq!(decision.actuation.big_min_cpus, 2);
     assert!(decision.bottleneck_signals.gpu_saturated);
     assert!(decision.bottleneck_signals.thermal_warning);
 }
@@ -1062,11 +1069,12 @@ fn test_thermal_hysteresis_holds_for_skin_and_battery_domains() {
     };
     let az = AzState::default();
 
-    // Skin temp triggers ThermalLimited (warn=46.5, hysteresis=3.0 -> exit at <= 43.5)
+    // Skin temp triggers Zone 2 ThermalLimited (crit=47.5, crit_hyst=1.5 -> exit at <= 46.0)
+    // and drops into Zone 1 ThermalGuard (warn=45.5, hyst=1.0 -> exit at <= 44.5)
     let skin_hot = ThermalTelemetry {
         cpu_max_c: 65.0,
         gpu_max_c: 60.0,
-        skin_c: 46.7,
+        skin_c: 47.7,
         battery_c: 39.0,
         ..Default::default()
     };
@@ -1085,10 +1093,14 @@ fn test_thermal_hysteresis_holds_for_skin_and_battery_domains() {
         &az,
     );
     assert_eq!(d1.state, ControllerState::ThermalLimited);
+    assert_eq!(
+        d1.actuation.thermal_zone,
+        garnet_fas::types::ThermalZone::ThermalLimited
+    );
 
-    // Skin drops to 44.5 (> 43.5) while CPU/GPU are cool -> MUST stay ThermalLimited
+    // Skin drops to 46.5 (> 46.0) while CPU/GPU are cool -> MUST stay Zone 2 ThermalLimited
     let skin_warm = ThermalTelemetry {
-        skin_c: 44.5,
+        skin_c: 46.5,
         ..skin_hot.clone()
     };
     let d2 = ctrl.step(
@@ -1108,10 +1120,10 @@ fn test_thermal_hysteresis_holds_for_skin_and_battery_domains() {
     assert_eq!(d2.state, ControllerState::ThermalLimited);
     assert_eq!(d2.actuation.reason, "thermal_hysteresis_hold");
 
-    // Skin drops to 43.4 (<= 43.5), but battery is 42.0 (> 44.5 - 3.0 = 41.5) -> STILL hold
+    // Skin drops to 45.8 (<= 46.0), battery is 43.5 (> 44.5 - 1.5 = 43.0) -> STILL hold Zone 2
     let batt_warm = ThermalTelemetry {
-        skin_c: 43.4,
-        battery_c: 42.0,
+        skin_c: 45.8,
+        battery_c: 43.5,
         ..skin_hot.clone()
     };
     let d3 = ctrl.step(
@@ -1130,11 +1142,11 @@ fn test_thermal_hysteresis_holds_for_skin_and_battery_domains() {
     );
     assert_eq!(d3.state, ControllerState::ThermalLimited);
 
-    // All 4 domains <= warn - hysteresis -> exits ThermalLimited
-    let all_cool = ThermalTelemetry {
-        skin_c: 43.0,
-        battery_c: 41.0,
-        ..skin_hot
+    // Battery drops to 42.9 (<= 43.0) while skin is still 45.8 -> exits Zone 2 directly into Zone 1
+    let to_guard = ThermalTelemetry {
+        skin_c: 45.8,
+        battery_c: 42.9,
+        ..skin_hot.clone()
     };
     let d4 = ctrl.step(
         4000,
@@ -1147,10 +1159,39 @@ fn test_thermal_hysteresis_holds_for_skin_and_battery_domains() {
         &stressed,
         &cpu_hot,
         &gpu_ok,
-        &all_cool,
+        &to_guard,
         &az,
     );
     assert_ne!(d4.state, ControllerState::ThermalLimited);
+    assert_eq!(
+        d4.actuation.thermal_zone,
+        garnet_fas::types::ThermalZone::ThermalGuard
+    );
+
+    // All 4 domains <= warn - split_hyst (skin <= 44.5, battery <= 41.5) -> exits Zone 1 to Normal
+    let all_cool = ThermalTelemetry {
+        skin_c: 44.0,
+        battery_c: 41.0,
+        ..skin_hot
+    };
+    let d5 = ctrl.step(
+        5000,
+        OperatingMode::Adaptive,
+        true,
+        false,
+        tuning,
+        &cfg.thermal,
+        &cfg.hardware,
+        &stressed,
+        &cpu_hot,
+        &gpu_ok,
+        &all_cool,
+        &az,
+    );
+    assert_eq!(
+        d5.actuation.thermal_zone,
+        garnet_fas::types::ThermalZone::Normal
+    );
 }
 
 #[test]
@@ -2029,9 +2070,9 @@ fn test_v200_adpf_pid_asymmetry_anti_windup_jank_surge_and_hold() {
     }
     assert!(saw_hold, "expected anti-bounce placement hold after decay");
 
-    // Cancel immediately on ThermalLimited
+    // Cancel immediately on Zone 2 ThermalLimited (>= 86.0 C cpu critical)
     let hot = ThermalTelemetry {
-        cpu_max_c: 85.0,
+        cpu_max_c: 86.5,
         ..Default::default()
     };
     let d_hot = ctrl.step(
@@ -2468,6 +2509,7 @@ presentToPresent
         screen_state: Default::default(),
         journal_summary: Default::default(),
         macro_caps: Default::default(),
+        thermal_zone: Default::default(),
     };
     rec.record_tick_with_intervals(&snap, &[8.3, 8.5, 9.0]);
     let (_, card) = rec
@@ -6725,10 +6767,10 @@ fn test_v322_stage5_csv_schema_blockers_effective_uclamp_and_zoh() {
     let tcfg = FasConfig::default().thermal;
     let _ = std::any::type_name::<ThermalConfig>();
     let cool_th = ThermalTelemetry {
-        cpu_max_c: tcfg.cpu_warn_temp_c - tcfg.recovery_hysteresis_c,
-        gpu_max_c: tcfg.gpu_warn_temp_c - tcfg.recovery_hysteresis_c,
-        skin_c: tcfg.skin_warn_temp_c - tcfg.recovery_hysteresis_c,
-        battery_c: tcfg.battery_warn_temp_c - tcfg.recovery_hysteresis_c,
+        cpu_max_c: tcfg.cpu_critical_temp_c - tcfg.silicon_critical_hysteresis_c,
+        gpu_max_c: tcfg.gpu_critical_temp_c - tcfg.silicon_critical_hysteresis_c,
+        skin_c: tcfg.skin_critical_temp_c - tcfg.chassis_critical_hysteresis_c,
+        battery_c: tcfg.battery_critical_temp_c - tcfg.chassis_critical_hysteresis_c,
         thermal_throttling_active: false,
         sensor_confidence: MetricConfidence::Measured,
         ..Default::default()
@@ -6741,7 +6783,7 @@ fn test_v322_stage5_csv_schema_blockers_effective_uclamp_and_zoh() {
     assert_eq!(
         evaluate_thermal_recovery_blockers(
             &ThermalTelemetry {
-                cpu_max_c: tcfg.cpu_warn_temp_c - tcfg.recovery_hysteresis_c + 0.1,
+                cpu_max_c: tcfg.cpu_critical_temp_c - tcfg.silicon_critical_hysteresis_c + 0.1,
                 ..cool_th.clone()
             },
             &cool_gpu,
@@ -6752,7 +6794,7 @@ fn test_v322_stage5_csv_schema_blockers_effective_uclamp_and_zoh() {
     assert_eq!(
         evaluate_thermal_recovery_blockers(
             &ThermalTelemetry {
-                gpu_max_c: tcfg.gpu_warn_temp_c - tcfg.recovery_hysteresis_c + 0.1,
+                gpu_max_c: tcfg.gpu_critical_temp_c - tcfg.silicon_critical_hysteresis_c + 0.1,
                 ..cool_th.clone()
             },
             &cool_gpu,
@@ -6763,7 +6805,7 @@ fn test_v322_stage5_csv_schema_blockers_effective_uclamp_and_zoh() {
     assert_eq!(
         evaluate_thermal_recovery_blockers(
             &ThermalTelemetry {
-                skin_c: tcfg.skin_warn_temp_c - tcfg.recovery_hysteresis_c + 0.1,
+                skin_c: tcfg.skin_critical_temp_c - tcfg.chassis_critical_hysteresis_c + 0.1,
                 ..cool_th.clone()
             },
             &cool_gpu,
@@ -6774,7 +6816,7 @@ fn test_v322_stage5_csv_schema_blockers_effective_uclamp_and_zoh() {
     assert_eq!(
         evaluate_thermal_recovery_blockers(
             &ThermalTelemetry {
-                battery_c: tcfg.battery_warn_temp_c - tcfg.recovery_hysteresis_c + 0.1,
+                battery_c: tcfg.battery_critical_temp_c - tcfg.chassis_critical_hysteresis_c + 0.1,
                 ..cool_th.clone()
             },
             &cool_gpu,
@@ -6935,6 +6977,7 @@ fn test_v322_stage5_csv_schema_blockers_effective_uclamp_and_zoh() {
             screen_state: ScreenState::On,
             journal_summary: Default::default(),
             macro_caps: Default::default(),
+            thermal_zone: Default::default(),
         }
     };
 
@@ -7037,12 +7080,688 @@ fn test_v322_stage5_csv_schema_blockers_effective_uclamp_and_zoh() {
     // Verify CSV header + 4 rows + escaped quoted field + empty watts on Unavailable
     let csv = std::fs::read_to_string(&summary.csv_path).unwrap();
     let lines: Vec<&str> = csv.lines().collect();
-    assert_eq!(lines[0], CSV_HEADER_V322);
+    assert_eq!(lines[0], garnet_fas::diagnostics::recorder::CSV_HEADER_V323);
+    assert!(lines[0].starts_with(CSV_HEADER_V322));
+    assert_eq!(lines[0].split(',').count(), 41);
     assert_eq!(lines.len(), 5);
     assert!(lines[1].contains("\"Charging, fast\""));
     assert!(lines[1].contains(",zero,"));
     assert!(lines[2].contains(",0,gpu_saturated|thermal_warning,")); // effective_uclamp_active=0
     assert!(lines[3].contains(",,unavailable,")); // empty watts when Unavailable
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_v323_stage1_thermal_defaults_legacy_toml_and_validation() {
+    use garnet_fas::config::{merge_config_file, ThermalConfig, BATTERY_CRITICAL_MAX_TEMP_C};
+
+    // 1. Shipped config/garnet-fas.toml and FasConfig::default() expose exact 3-zone values.
+    let repo_toml = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("config")
+        .join("garnet-fas.toml");
+    let loaded = load_config(&repo_toml).expect("v3.2.3 config/garnet-fas.toml must validate");
+    let def = FasConfig::default();
+    for t in [&loaded.thermal, &def.thermal] {
+        assert_eq!(t.cpu_warn_temp_c, 78.0);
+        assert_eq!(t.cpu_critical_temp_c, 86.0);
+        assert_eq!(t.gpu_warn_temp_c, 74.0);
+        assert_eq!(t.gpu_critical_temp_c, 82.0);
+        assert_eq!(t.skin_warn_temp_c, 45.5);
+        assert_eq!(t.skin_critical_temp_c, 47.5);
+        assert_eq!(t.battery_warn_temp_c, 42.5);
+        assert_eq!(t.battery_critical_temp_c, 44.5);
+        assert_eq!(t.cpu_taper_ref_temp_c, 78.0);
+        assert_eq!(t.gpu_taper_ref_temp_c, 74.0);
+        assert_eq!(t.skin_taper_ref_temp_c, 46.5);
+        assert_eq!(t.battery_taper_ref_temp_c, 44.5);
+        assert_eq!(t.taper_margin_c, 3.5);
+        assert_eq!(t.thermal_lookahead_s, 4.0);
+        assert_eq!(t.silicon_hysteresis_c, 3.0);
+        assert_eq!(t.silicon_critical_hysteresis_c, 5.0);
+        assert_eq!(t.chassis_hysteresis_c, 1.0);
+        assert_eq!(t.chassis_critical_hysteresis_c, 1.5);
+        assert_eq!(t.recovery_hysteresis_c, 3.0);
+        assert_eq!(t.thermal_guard_max_uclamp, 320);
+        assert_eq!(t.thermal_guard_min_uclamp, 160);
+        assert_eq!(t.thermal_guard_big_min_cpus, 2);
+        t.validate().unwrap();
+    }
+    assert_eq!(BATTERY_CRITICAL_MAX_TEMP_C, 44.5);
+
+    // 2. Legacy v3.2.2 TOML without new keys deserializes cleanly and migrates via merge_config_file.
+    let legacy_thermal_toml = r#"
+cpu_warn_temp_c = 78.0
+cpu_critical_temp_c = 86.0
+gpu_warn_temp_c = 74.0
+gpu_critical_temp_c = 82.0
+skin_warn_temp_c = 46.5
+battery_warn_temp_c = 44.5
+recovery_hysteresis_c = 3.0
+taper_margin_c = 3.5
+thermal_lookahead_s = 4.0
+"#;
+    let legacy_parsed: ThermalConfig =
+        toml::from_str(legacy_thermal_toml).expect("legacy ThermalConfig must deserialize");
+    assert_eq!(legacy_parsed.skin_critical_temp_c, 47.5);
+    assert_eq!(legacy_parsed.battery_critical_temp_c, 44.5);
+    assert_eq!(legacy_parsed.skin_taper_ref_temp_c, 46.5);
+    assert_eq!(legacy_parsed.battery_taper_ref_temp_c, 44.5);
+    assert_eq!(legacy_parsed.silicon_hysteresis_c, 3.0);
+    assert_eq!(legacy_parsed.chassis_hysteresis_c, 1.0);
+    assert_eq!(legacy_parsed.thermal_guard_max_uclamp, 320);
+    assert_eq!(legacy_parsed.thermal_guard_min_uclamp, 160);
+    assert_eq!(legacy_parsed.thermal_guard_big_min_cpus, 2);
+
+    let tmp_dir = std::env::temp_dir().join(format!("garnet_v323_s1_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let cfg_path = tmp_dir.join("garnet-fas.toml");
+    std::fs::write(
+        &cfg_path,
+        format!("[thermal]\n{}", legacy_thermal_toml),
+    )
+    .unwrap();
+    let merged = merge_config_file(&cfg_path, None).expect("v3.2.2 upgrade merge must succeed");
+    assert_eq!(merged.thermal.battery_warn_temp_c, 42.5);
+    assert_eq!(merged.thermal.battery_critical_temp_c, 44.5);
+    merged.thermal.validate().unwrap();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    // 3. Invalid configs fail validation explicitly.
+    let mut bad = def.thermal.clone();
+    bad.battery_critical_temp_c = 46.0;
+    assert!(bad.validate().is_err(), "battery_critical > 44.5 must fail");
+
+    let mut bad = def.thermal.clone();
+    bad.skin_warn_temp_c = 47.5;
+    assert!(bad.validate().is_err(), "skin_warn >= skin_crit must fail");
+
+    let mut bad = def.thermal.clone();
+    bad.thermal_guard_min_uclamp = 400;
+    bad.thermal_guard_max_uclamp = 320;
+    assert!(bad.validate().is_err(), "guard_min > guard_max must fail");
+
+    let mut bad = def.thermal.clone();
+    bad.thermal_guard_min_uclamp = 0;
+    assert!(bad.validate().is_err(), "guard_min == 0 must fail");
+
+    let mut bad = def.thermal.clone();
+    bad.thermal_guard_big_min_cpus = 5;
+    assert!(bad.validate().is_err(), "big_min_cpus == 5 must fail");
+
+    let mut bad = def.thermal.clone();
+    bad.chassis_hysteresis_c = -1.0;
+    assert!(bad.validate().is_err(), "negative hysteresis must fail");
+
+    let mut bad = def.thermal.clone();
+    bad.silicon_critical_hysteresis_c = 15.0; // exit 71.0 < warn exit 75.0
+    assert!(bad.validate().is_err(), "inverted exit ordering must fail");
+
+    let mut bad = def.thermal.clone();
+    bad.taper_margin_c = 0.2;
+    assert!(bad.validate().is_err(), "taper_margin < 0.5 must fail");
+
+    let mut bad = def.thermal.clone();
+    bad.thermal_lookahead_s = 20.0;
+    assert!(bad.validate().is_err(), "lookahead > 15 must fail");
+}
+
+#[test]
+fn test_v323_stage2_3zone_policy_decoupled_taper_and_blocker_parity() {
+    use garnet_fas::controller::state_machine::{
+        compute_thermal_guard_cap, evaluate_thermal_guard_blockers,
+        evaluate_thermal_recovery_blockers,
+    };
+    use garnet_fas::thermal::monitor::ThermalMonitor;
+    use garnet_fas::types::ThermalZone;
+
+    let cfg = FasConfig::default();
+    let tcfg = &cfg.thermal;
+    let tuning = cfg.profiles.for_profile(FasProfile::Gaming);
+
+    // 1. Decoupled predictive taper: skin=44.83, battery=40.5 -> ~0.66 (NOT 0.47), battery contributes 0.0
+    let tmp = std::env::temp_dir().join(format!("garnet_v323_s2_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    for (idx, (kind, temp)) in [
+        (0, ("cpuss-0", "65000")),
+        (1, ("gpuss-0", "60000")),
+        (2, ("quiet_therm", "44830")),
+        (3, ("battery", "40500")),
+    ] {
+        let z = tmp.join(format!("thermal_zone{}", idx));
+        std::fs::create_dir_all(&z).unwrap();
+        std::fs::write(z.join("type"), format!("{}\n", kind)).unwrap();
+        std::fs::write(z.join("temp"), format!("{}\n", temp)).unwrap();
+    }
+    let mon = ThermalMonitor::from_base_dir(&tmp);
+    let r = mon.read_with_battery_temp_path_and_config(0, None, tcfg);
+    assert_eq!(r.sensor_confidence, MetricConfidence::Measured);
+    let expected_taper = 1.0 - 0.65 * ((44.83 - (46.5 - 3.5)) / 3.5);
+    assert!(
+        (r.thermal_taper_scale - expected_taper).abs() < 0.01,
+        "expected taper ~{:.3}, got {:.3}",
+        expected_taper,
+        r.thermal_taper_scale
+    );
+    assert!((r.thermal_taper_scale - 0.66).abs() < 0.01);
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    // 2. GPU warning regression: gpu=74.0, skin=43.29, cpu=70.3, battery=38.0 -> ThermalGuard (NOT ThermalLimited)
+    let stressed = FrameMetrics {
+        confidence: MetricConfidence::Measured,
+        sample_count: 60,
+        fast_sample_count: 28,
+        target_fps: 120,
+        avg_fps: 98.0,
+        missed_deadline_ratio: 0.20,
+        fast_missed_deadline_ratio: 0.25,
+        p95_frame_time_ms: 14.0,
+        fast_p95_frame_time_ms: 14.0,
+        ..Default::default()
+    };
+    let cpu_load = CpuTelemetry {
+        big_util_pct: 80.0,
+        max_big_core_util_pct: 90.0,
+        ..Default::default()
+    };
+    let gpu_ok = GpuTelemetry {
+        available: true,
+        util_pct: 55.0,
+        thermal_pwrlevel: 0,
+        ..Default::default()
+    };
+    let gpu_warn_th = ThermalTelemetry {
+        cpu_max_c: 70.3,
+        gpu_max_c: 74.0,
+        skin_c: 43.29,
+        battery_c: 38.0,
+        thermal_taper_scale: 1.0,
+        sensor_confidence: MetricConfidence::Measured,
+        ..Default::default()
+    };
+    let mut ctrl = FasController::default();
+    let d_warn = ctrl.step(
+        1000,
+        OperatingMode::Adaptive,
+        true,
+        false,
+        tuning,
+        tcfg,
+        &cfg.hardware,
+        &stressed,
+        &cpu_load,
+        &gpu_ok,
+        &gpu_warn_th,
+        &AzState::default(),
+    );
+    assert_ne!(d_warn.bottleneck, BottleneckClass::ThermalLimited);
+    assert_ne!(d_warn.state, ControllerState::ThermalLimited);
+    assert_eq!(d_warn.actuation.thermal_zone, ThermalZone::ThermalGuard);
+    assert!(d_warn.actuation.target_uclamp_min > 0);
+    assert_eq!(d_warn.actuation.big_min_cpus, 2);
+    assert_eq!(d_warn.actuation.thermal_guard_blockers, vec!["gpu"]);
+
+    // Verify Zone 1 exits cleanly to Normal once gpu <= 71.0
+    let gpu_cool_th = ThermalTelemetry {
+        gpu_max_c: 71.0,
+        ..gpu_warn_th.clone()
+    };
+    let d_norm = ctrl.step(
+        2000,
+        OperatingMode::Adaptive,
+        true,
+        false,
+        tuning,
+        tcfg,
+        &cfg.hardware,
+        &stressed,
+        &cpu_load,
+        &gpu_ok,
+        &gpu_cool_th,
+        &AzState::default(),
+    );
+    assert_eq!(d_norm.actuation.thermal_zone, ThermalZone::Normal);
+    assert!(d_norm.actuation.thermal_guard_blockers.is_empty());
+
+    // 3. GPU critical regression: gpu=82.0 -> BottleneckClass/ControllerState/ThermalZone::ThermalLimited
+    let gpu_crit_th = ThermalTelemetry {
+        gpu_max_c: 82.0,
+        ..gpu_warn_th.clone()
+    };
+    let d_crit = ctrl.step(
+        3000,
+        OperatingMode::Adaptive,
+        true,
+        false,
+        tuning,
+        tcfg,
+        &cfg.hardware,
+        &stressed,
+        &cpu_load,
+        &gpu_ok,
+        &gpu_crit_th,
+        &AzState::default(),
+    );
+    assert_eq!(d_crit.bottleneck, BottleneckClass::ThermalLimited);
+    assert_eq!(d_crit.state, ControllerState::ThermalLimited);
+    assert_eq!(d_crit.actuation.thermal_zone, ThermalZone::ThermalLimited);
+    assert_eq!(d_crit.actuation.target_uclamp_min, 0);
+
+    // 4. Arbiter !allow_state restores baselines when ControllerState::ThermalLimited
+    let mut arbiter = HardwareArbiter::new();
+    let mut backend = MockHardwareBackend::default();
+    let mut plan_on = d_warn.actuation.clone();
+    let _ = arbiter.apply_with_readback(
+        &mut backend,
+        OperatingMode::Adaptive,
+        false,
+        true,
+        d_warn.state,
+        &mut plan_on,
+        &cfg.hardware,
+        &AzState::default(),
+        &gpu_ok,
+        Some(1234),
+        &["UnityMain".to_string()],
+    );
+    assert!(backend.has_active_overrides());
+    assert!(plan_on.effective_uclamp_active());
+    assert_eq!(plan_on.big_min_cpus, 2);
+
+    let mut plan_off = d_crit.actuation.clone();
+    let _ = arbiter.apply_with_readback(
+        &mut backend,
+        OperatingMode::Adaptive,
+        false,
+        true,
+        d_crit.state,
+        &mut plan_off,
+        &cfg.hardware,
+        &AzState::default(),
+        &gpu_ok,
+        Some(1234),
+        &["UnityMain".to_string()],
+    );
+    assert!(!backend.has_active_overrides());
+    assert!(!plan_off.effective_uclamp_active());
+
+    // 5. Zone 1 linear guard_cap formula and zero-floor invariant
+    let th_for_skin = |skin_c: f64| ThermalTelemetry {
+        cpu_max_c: 55.0,
+        gpu_max_c: 50.0,
+        skin_c,
+        battery_c: 35.0,
+        ..Default::default()
+    };
+    assert_eq!(compute_thermal_guard_cap(&th_for_skin(45.5), tcfg), 320);
+    assert_eq!(compute_thermal_guard_cap(&th_for_skin(46.5), tcfg), 240);
+    assert_eq!(compute_thermal_guard_cap(&th_for_skin(47.0), tcfg), 200);
+    assert_eq!(compute_thermal_guard_cap(&th_for_skin(47.49), tcfg), 161);
+
+    let stable_frame = FrameMetrics {
+        confidence: MetricConfidence::Measured,
+        sample_count: 60,
+        target_fps: 120,
+        avg_fps: 120.0,
+        p95_frame_time_ms: 8.3,
+        ..Default::default()
+    };
+    let mut ctrl_zero = FasController::default();
+    let d_zero = ctrl_zero.step(
+        1000,
+        OperatingMode::Adaptive,
+        true,
+        false,
+        tuning,
+        tcfg,
+        &cfg.hardware,
+        &stable_frame,
+        &CpuTelemetry::default(),
+        &gpu_ok,
+        &th_for_skin(47.0),
+        &AzState::default(),
+    );
+    assert_eq!(d_zero.actuation.thermal_zone, ThermalZone::ThermalGuard);
+    assert_eq!(d_zero.actuation.target_uclamp_min, 0);
+    assert_eq!(d_zero.actuation.big_min_cpus, 2);
+
+    // 6. Zone 2 critical entry (cpu=86.9, skin=47.5, battery=44.5) & exit-to-Zone-1 when skin=45.8
+    for th in [
+        ThermalTelemetry {
+            cpu_max_c: 86.9,
+            ..Default::default()
+        },
+        ThermalTelemetry {
+            skin_c: 47.5,
+            ..Default::default()
+        },
+        ThermalTelemetry {
+            battery_c: 44.5,
+            ..Default::default()
+        },
+    ] {
+        let mut c = FasController::default();
+        let d = c.step(
+            1000,
+            OperatingMode::Adaptive,
+            true,
+            false,
+            tuning,
+            tcfg,
+            &cfg.hardware,
+            &stressed,
+            &cpu_load,
+            &gpu_ok,
+            &th,
+            &AzState::default(),
+        );
+        assert_eq!(d.actuation.thermal_zone, ThermalZone::ThermalLimited);
+        assert_eq!(d.state, ControllerState::ThermalLimited);
+    }
+
+    let mut c_exit = FasController::default();
+    let _ = c_exit.step(
+        1000,
+        OperatingMode::Adaptive,
+        true,
+        false,
+        tuning,
+        tcfg,
+        &cfg.hardware,
+        &stressed,
+        &cpu_load,
+        &gpu_ok,
+        &ThermalTelemetry {
+            cpu_max_c: 86.9,
+            gpu_max_c: 82.0,
+            skin_c: 47.5,
+            battery_c: 44.5,
+            ..Default::default()
+        },
+        &AzState::default(),
+    );
+    let d_to_z1 = c_exit.step(
+        2000,
+        OperatingMode::Adaptive,
+        true,
+        false,
+        tuning,
+        tcfg,
+        &cfg.hardware,
+        &stressed,
+        &cpu_load,
+        &gpu_ok,
+        &ThermalTelemetry {
+            cpu_max_c: 81.0,
+            gpu_max_c: 77.0,
+            skin_c: 45.8,
+            battery_c: 43.0,
+            ..Default::default()
+        },
+        &AzState::default(),
+    );
+    assert_eq!(d_to_z1.actuation.thermal_zone, ThermalZone::ThermalGuard);
+    assert_ne!(d_to_z1.state, ControllerState::ThermalLimited);
+    assert!(
+        d_to_z1.actuation.target_uclamp_min
+            <= compute_thermal_guard_cap(
+                &ThermalTelemetry {
+                    cpu_max_c: 81.0,
+                    gpu_max_c: 77.0,
+                    skin_c: 45.8,
+                    battery_c: 43.0,
+                    ..Default::default()
+                },
+                tcfg
+            )
+    );
+    assert_eq!(d_to_z1.actuation.big_min_cpus, 2);
+
+    // 7. Unconditional HW/sensor gates force Zone 2; vendor_cap_reasons alone does NOT
+    for (th, gp) in [
+        (
+            ThermalTelemetry {
+                thermal_throttling_active: true,
+                ..Default::default()
+            },
+            gpu_ok.clone(),
+        ),
+        (
+            ThermalTelemetry::default(),
+            GpuTelemetry {
+                thermal_pwrlevel: 1,
+                ..gpu_ok.clone()
+            },
+        ),
+        (
+            ThermalTelemetry {
+                sensor_confidence: MetricConfidence::Unavailable,
+                ..Default::default()
+            },
+            gpu_ok.clone(),
+        ),
+    ] {
+        let mut c = FasController::default();
+        let d = c.step(
+            1000,
+            OperatingMode::Adaptive,
+            true,
+            false,
+            tuning,
+            tcfg,
+            &cfg.hardware,
+            &stressed,
+            &cpu_load,
+            &gp,
+            &th,
+            &AzState::default(),
+        );
+        assert_eq!(d.actuation.thermal_zone, ThermalZone::ThermalLimited);
+        assert_eq!(d.bottleneck, BottleneckClass::ThermalLimited);
+    }
+
+    let vendor_only = ThermalTelemetry {
+        cpu_max_c: 65.0,
+        gpu_max_c: 60.0,
+        skin_c: 39.0,
+        battery_c: 36.0,
+        vendor_cap_reasons: vec!["big_max_capped=1497MHz/2400MHz".to_string()],
+        ..Default::default()
+    };
+    let mut c_vc = FasController::default();
+    let d_vc = c_vc.step(
+        1000,
+        OperatingMode::Adaptive,
+        true,
+        false,
+        tuning,
+        tcfg,
+        &cfg.hardware,
+        &stressed,
+        &cpu_load,
+        &gpu_ok,
+        &vendor_only,
+        &AzState::default(),
+    );
+    assert_eq!(d_vc.actuation.thermal_zone, ThermalZone::Normal);
+    assert_ne!(d_vc.bottleneck, BottleneckClass::ThermalLimited);
+    assert!(d_vc.bottleneck_signals.hw_thermal_throttled);
+
+    // 8. Shared blocker helper parity across all domains
+    assert_eq!(
+        evaluate_thermal_guard_blockers(
+            &ThermalTelemetry {
+                cpu_max_c: 75.1,
+                gpu_max_c: 71.1,
+                skin_c: 44.6,
+                battery_c: 41.6,
+                ..Default::default()
+            },
+            tcfg
+        ),
+        vec!["cpu", "gpu", "skin", "battery"]
+    );
+    assert_eq!(
+        evaluate_thermal_recovery_blockers(
+            &ThermalTelemetry {
+                cpu_max_c: 81.1,
+                gpu_max_c: 77.1,
+                skin_c: 46.1,
+                battery_c: 43.1,
+                thermal_throttling_active: true,
+                sensor_confidence: MetricConfidence::Unavailable,
+                ..Default::default()
+            },
+            &GpuTelemetry {
+                thermal_pwrlevel: 1,
+                ..Default::default()
+            },
+            tcfg
+        ),
+        vec![
+            "thermal_throttling_active",
+            "gpu_thermal_pwrlevel",
+            "sensor_confidence_unavailable",
+            "cpu",
+            "gpu",
+            "skin",
+            "battery"
+        ]
+    );
+}
+
+#[test]
+fn test_v323_stage3_csv_41_columns_vendor_cap_and_thermal_guard_pct() {
+    use garnet_fas::diagnostics::recorder::{SessionRecorder, CSV_HEADER_V322, CSV_HEADER_V323};
+    use garnet_fas::types::{
+        ActivationTier, ActuationPlan, OwnershipMode, ScreenState, SystemProfileMode, ThermalZone,
+    };
+
+    assert!(CSV_HEADER_V323.starts_with(CSV_HEADER_V322));
+    assert_eq!(CSV_HEADER_V322.split(',').count(), 38);
+    assert_eq!(CSV_HEADER_V323.split(',').count(), 41);
+    assert!(CSV_HEADER_V323.ends_with(",thermal_zone,thermal_guard_blockers,vendor_cap_reasons"));
+
+    let tmp = std::env::temp_dir().join(format!("garnet_v323_s3_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let mut rec = SessionRecorder::new(tmp.clone());
+    rec.start_at_boottime(
+        "com.mobile.legends",
+        "MLBB",
+        10_000,
+        10_000,
+        "Adaptive",
+        "Gaming",
+    )
+    .unwrap();
+
+    let mk_snap = |boot: u64,
+                   zone: ThermalZone,
+                   guard_blockers: Vec<&str>,
+                   cooling: Vec<&str>,
+                   vendor_caps: Vec<&str>| DaemonSnapshot {
+        engine_version: "3.2.3".to_string(),
+        protocol_version: PROTOCOL_VERSION,
+        timestamp_ms: boot,
+        elapsed_realtime_ms: boot,
+        device_codename: "garnet".to_string(),
+        device_model: "23122PCD1G".to_string(),
+        operating_mode: OperatingMode::Adaptive,
+        profile: FasProfile::Gaming,
+        controller_state: ControllerState::CpuRequest,
+        bottleneck: BottleneckClass::CpuBound,
+        bottleneck_signals: BottleneckSignals::default(),
+        active_game: None,
+        frame: FrameMetrics {
+            sample_count: 60,
+            target_fps: 120,
+            avg_fps: 112.0,
+            low_1pct_fps: 84.0,
+            ..Default::default()
+        },
+        cpu: CpuTelemetry::default(),
+        gpu: GpuTelemetry::default(),
+        thermal: ThermalTelemetry {
+            cpu_max_c: 76.0,
+            gpu_max_c: 74.0,
+            skin_c: 44.0,
+            battery_c: 39.0,
+            thermal_throttling_active: !cooling.is_empty(),
+            active_cooling_reasons: cooling.into_iter().map(str::to_string).collect(),
+            vendor_cap_reasons: vendor_caps.into_iter().map(str::to_string).collect(),
+            ..Default::default()
+        },
+        azenith: AzState::default(),
+        actuation: ActuationPlan {
+            thermal_zone: zone,
+            thermal_guard_blockers: guard_blockers.into_iter().map(str::to_string).collect(),
+            ..Default::default()
+        },
+        resource_ownership: vec![],
+        observer_status: "active".to_string(),
+        ebpf_status: "active".to_string(),
+        daemon_rss_kb: 2048,
+        daemon_cpu_pct: 0.4,
+        daemon_affinity: None,
+        session_recording: true,
+        last_error: None,
+        observer_backend: "dual_plane_ebpf".to_string(),
+        ebpf_fallback_reason: None,
+        activation_tier: ActivationTier::Controlled,
+        system_profile_mode: SystemProfileMode::Gaming,
+        active_system_profile: SystemProfileMode::Gaming,
+        disable_all_tweaks: false,
+        ownership_mode: OwnershipMode::Standalone,
+        screen_state: ScreenState::On,
+        journal_summary: Default::default(),
+        macro_caps: Default::default(),
+        thermal_zone: zone,
+    };
+
+    // Sample 1 owns 1000 ms (ThermalGuard with empty cooling_reasons and raw vendor_cap_reasons)
+    rec.record_tick_with_intervals(
+        &mk_snap(
+            10_000,
+            ThermalZone::ThermalGuard,
+            vec!["gpu", "skin"],
+            vec![],
+            vec!["big_max_capped=1497MHz/2400MHz"],
+        ),
+        &[8.3, 8.4],
+    );
+    // Sample 2 owns 1000 ms (Normal)
+    rec.record_tick_with_intervals(
+        &mk_snap(11_000, ThermalZone::Normal, vec![], vec![], vec![]),
+        &[8.3, 8.4],
+    );
+    let (summary, card) = rec.stop_with_scorecard_at_boottime(12_000, 12_000).unwrap();
+    assert!(
+        (card.thermal_guard_pct - 50.0).abs() < 0.1,
+        "expected thermal_guard_pct ~50.0, got {}",
+        card.thermal_guard_pct
+    );
+
+    let csv = std::fs::read_to_string(&summary.csv_path).unwrap();
+    let lines: Vec<&str> = csv.lines().collect();
+    assert_eq!(lines[0], CSV_HEADER_V323);
+    assert_eq!(lines.len(), 3);
+    let row1_cols: Vec<&str> = lines[1].split(',').collect();
+    assert_eq!(row1_cols.len(), 41);
+    assert_eq!(row1_cols[24], "0"); // thermal_throttling_active == 0
+    assert_eq!(row1_cols[25], ""); // cooling_reasons untouched / empty
+    assert_eq!(row1_cols[38], "thermal_guard");
+    assert_eq!(row1_cols[39], "gpu|skin");
+    assert_eq!(row1_cols[40], "big_max_capped=1497MHz/2400MHz");
+
+    let row2_cols: Vec<&str> = lines[2].split(',').collect();
+    assert_eq!(row2_cols.len(), 41);
+    assert_eq!(row2_cols[38], "normal");
+    assert_eq!(row2_cols[39], "");
+    assert_eq!(row2_cols[40], "");
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

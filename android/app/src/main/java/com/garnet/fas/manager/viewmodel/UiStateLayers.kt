@@ -16,6 +16,7 @@ import com.garnet.fas.manager.data.SessionSummary
 import com.garnet.fas.manager.data.SystemProfileMode
 import com.garnet.fas.manager.data.ThermalStage
 import com.garnet.fas.manager.data.ThermalTelemetry
+import com.garnet.fas.manager.data.ThermalZone
 import java.util.Locale
 
 const val SHORT_SESSION_THRESHOLD_S = 60L
@@ -319,13 +320,29 @@ object MetricFormatter {
     }
 
     /**
-     * Honest battery-side directional label (never labels battery V*I as charger input power).
+     * Short directional battery-side label sized for the 5-column Dashboard strip.
      */
     fun formatBatteryPowerLabel(thermal: ThermalTelemetry?): String = when (thermal?.battery_power_dir) {
-        com.garnet.fas.manager.data.BatteryPowerDirection.CHARGING -> "Battery Charge"
-        com.garnet.fas.manager.data.BatteryPowerDirection.DISCHARGING -> "Battery Draw"
-        com.garnet.fas.manager.data.BatteryPowerDirection.ZERO -> "Battery Flow"
-        else -> "Battery Power"
+        com.garnet.fas.manager.data.BatteryPowerDirection.CHARGING -> "Charge"
+        com.garnet.fas.manager.data.BatteryPowerDirection.DISCHARGING -> "Draw"
+        com.garnet.fas.manager.data.BatteryPowerDirection.ZERO -> "Flow"
+        else -> "Power"
+    }
+
+    /**
+     * Resolves the effective 3-zone thermal state with backward-compatible fallback
+     * for older daemon payloads omitting `thermal_zone`.
+     */
+    fun resolveThermalZone(snapshot: DaemonSnapshot?): ThermalZone {
+        val snap = snapshot ?: return ThermalZone.NORMAL
+        if (snap.thermal_zone != ThermalZone.NORMAL) return snap.thermal_zone
+        if (snap.actuation.thermal_zone != ThermalZone.NORMAL) return snap.actuation.thermal_zone
+        if (snap.controller_state == com.garnet.fas.manager.data.ControllerState.THERMAL_LIMITED ||
+            snap.thermal.thermal_stage == ThermalStage.HARD_THERMAL_LIMITED
+        ) {
+            return ThermalZone.THERMAL_LIMITED
+        }
+        return ThermalZone.NORMAL
     }
 
     fun formatPowerState(thermal: ThermalTelemetry?): String? {

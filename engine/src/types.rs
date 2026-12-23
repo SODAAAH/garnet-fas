@@ -67,6 +67,15 @@ pub enum ThermalStage {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum ThermalZone {
+    #[default]
+    Normal,
+    ThermalGuard,
+    ThermalLimited,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CgroupVersion {
     V1,
     V2,
@@ -677,10 +686,17 @@ pub struct ActuationPlan {
     /// applied state cannot be established.
     #[serde(default)]
     pub last_write_succeeded: bool,
-    /// Exact thermal domains/gates currently blocking exit from `ThermalLimited`
+    /// Exact thermal domains/gates currently blocking exit from `ThermalLimited` (Zone 2)
     /// (shared directly with `state_machine.rs` recovery predicates).
     #[serde(default)]
     pub thermal_recovery_blockers: Vec<String>,
+    /// Active 3-zone thermal restriction state (`normal` | `thermal_guard` | `thermal_limited`).
+    #[serde(default)]
+    pub thermal_zone: ThermalZone,
+    /// Exact thermal domains currently blocking exit from `ThermalGuard` (Zone 1)
+    /// (shared directly with `state_machine.rs` guard predicates).
+    #[serde(default)]
+    pub thermal_guard_blockers: Vec<String>,
     #[serde(default = "default_one")]
     pub thermal_taper_scale: f64,
     #[serde(default)]
@@ -754,6 +770,8 @@ impl Default for ActuationPlan {
             final_target_uclamp_min: 0,
             last_write_succeeded: false,
             thermal_recovery_blockers: Vec::new(),
+            thermal_zone: ThermalZone::Normal,
+            thermal_guard_blockers: Vec::new(),
             thermal_taper_scale: 1.0,
             clamped_tids_count: 0,
             clamped_thread_names: Vec::new(),
@@ -839,4 +857,6 @@ pub struct DaemonSnapshot {
     pub journal_summary: JournalSummary,
     #[serde(default)]
     pub macro_caps: MacroCapabilities,
+    #[serde(default)]
+    pub thermal_zone: ThermalZone,
 }

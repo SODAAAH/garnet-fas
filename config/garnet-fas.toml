@@ -45,16 +45,39 @@ fallback_foreground_poll = true
 
 [thermal]
 # Never disable or override system thermal protection.
-# Trigger THERMAL_LIMITED when any sensor exceeds warn_temp_c or cooling devices engage.
+# First-pass experimental 3-zone targets pending 15m and 45-60m MLBB soak validation.
+# Zone 1 (ThermalGuard) is a bounded boost-floor policy (upper cap on FAS's own uclamp.min),
+# NOT a hardware frequency cap or uclamp.max ceiling.
 cpu_warn_temp_c = 78.0
 cpu_critical_temp_c = 86.0
 gpu_warn_temp_c = 74.0
 gpu_critical_temp_c = 82.0
-skin_warn_temp_c = 46.5
-battery_warn_temp_c = 44.5
-recovery_hysteresis_c = 3.0
+skin_warn_temp_c = 45.5
+skin_critical_temp_c = 47.5
+battery_warn_temp_c = 42.5
+# Hard safety ceiling: battery_critical_temp_c must never exceed 44.5 C.
+battery_critical_temp_c = 44.5
+# Decoupled Zone 0 predictive-taper reference thresholds (preserve exact v3.2.2 taper curve).
+cpu_taper_ref_temp_c = 78.0
+gpu_taper_ref_temp_c = 74.0
+skin_taper_ref_temp_c = 46.5
+battery_taper_ref_temp_c = 44.5
 taper_margin_c = 3.5
 thermal_lookahead_s = 4.0
+# Split silicon/chassis hysteresis.
+# Note: battery critical exit (44.5 - 1.5 = 43.0 C) intentionally relaxes hard-zero recovery
+# vs. v3.2.2 (41.5 C) because exit transitions into ThermalGuard (Zone 1), not Normal (Zone 0).
+silicon_hysteresis_c = 3.0
+silicon_critical_hysteresis_c = 5.0
+chassis_hysteresis_c = 1.0
+chassis_critical_hysteresis_c = 1.5
+# Retained for legacy v3.2.2 TOML compatibility.
+recovery_hysteresis_c = 3.0
+# Zone 1 (ThermalGuard) actuation cap bounds:
+# thermal_guard_min_uclamp is the lower bound of calculated guard_cap, NOT a floor on PID requests.
+thermal_guard_max_uclamp = 320
+thermal_guard_min_uclamp = 160
+thermal_guard_big_min_cpus = 2
 
 [hardware]
 # Resource ownership policy:

@@ -1,5 +1,30 @@
 # Changelog — Garnet FAS
 
+## v3.2.3 (2026-12-21) — 3-Zone Thermal Policy, Classifier Separation, Decoupled Taper & Vendor-Cap Telemetry
+
+Synchronized release for Engine (`garnet-fasd` `v3.2.3`), Manager (`v3.2.3`, `versionCode = 323`), and KernelSU module (`v3.2.3`). All threshold values below are **first-pass experimental validation targets** pending live 15-minute and 45–60-minute MLBB soak verification.
+
+### What Changed
+- **3-Zone Thermal Architecture (`Normal` / `ThermalGuard` / `ThermalLimited`) & Classifier Separation:**
+  - Separated `ControllerState` (what the adaptive PID controller is doing), `ThermalZone` (stateful thermal restriction level in `FasController`), and `BottleneckClass` (what limits performance).
+  - Reserved `BottleneckClass::ThermalLimited` and hard-zero `reset_actuation()` / arbiter `!allow_state` baseline restoration **exclusively** for Zone 2 critical temperatures (`cpu >= 86.0 °C`, `gpu >= 82.0 °C`, `skin >= 47.5 °C`, `battery >= 44.5 °C`), active kernel cooling (`thermal_throttling_active`), `gpu.thermal_pwrlevel > 0`, or `sensor_confidence == Unavailable`.
+  - Warning-level temperatures (`cpu >= 78.0 °C`, `gpu >= 74.0 °C`, `skin >= 45.5 °C`, `battery >= 42.5 °C`) now enter Zone 1 (`ThermalGuard`) without forcing `BottleneckClass::ThermalLimited` or `restore_all()`. `hw_thermal_throttled` / `vendor_cap_reasons` remain excluded from Zone 2 entry and exit gates.
+  - **Honest actuation semantics:** Zone 1 (`ThermalGuard`) is a **bounded boost-floor policy** (`min(pid_tapered_uclamp, guard_cap)` with `guard_cap` linearly scaled between `320` and `160`, `big_min_cpus = 2`, zero-floor preserved, no anti-bounce hold). No `uclamp.max`, `scaling_max_freq`, or `devfreq/max_freq` capping is implemented, and Tier-1 priority is not big-core pinning.
+- **Decoupled Predictive Taper & Split Silicon/Chassis Hysteresis:**
+  - Added decoupled Zone 0 predictive-taper references (`cpu_taper_ref_temp_c = 78.0`, `gpu_taper_ref_temp_c = 74.0`, `skin_taper_ref_temp_c = 46.5`, `battery_taper_ref_temp_c = 44.5`) preserving the exact `v3.2.2` taper curve (`taper_margin_c = 3.5`, `thermal_lookahead_s = 4.0`, `0.35` floor).
+  - Wired previously unused `cpu_critical_temp_c` (`86.0`) and `gpu_critical_temp_c` (`82.0`), added `skin_critical_temp_c` (`47.5`) and `battery_critical_temp_c` (`44.5`, hard validated ceiling `<= 44.5 °C`).
+  - Added split hysteresis (`silicon_hysteresis_c = 3.0`, `silicon_critical_hysteresis_c = 5.0`, `chassis_hysteresis_c = 1.0`, `chassis_critical_hysteresis_c = 1.5`) while retaining `recovery_hysteresis_c = 3.0` for legacy TOML compatibility. **Note:** Battery critical exit (`43.0 °C`) intentionally relaxes hard-zero recovery vs. `v3.2.2` (`41.5 °C`) because exit transitions into `ThermalGuard` (Zone 1), not `Normal` (Zone 0).
+  - Added explicit `ThermalConfig::validate()` enforcing `warn < critical`, `battery_critical_temp_c <= 44.5`, positive hysteresis with non-inverted exit ordering, valid `guard` cap/core bounds, and legacy `v3.2.2` upgrade migration in `merge_config_file`.
+- **41-Column CSV Telemetry (`CSV_HEADER_V323`) & ZOH `thermal_guard_pct`:**
+  - Preserves exact 38-column `CSV_HEADER_V322` prefix verbatim and appends `thermal_zone`, `thermal_guard_blockers`, and `vendor_cap_reasons` (keeping `cooling_reasons` strictly tied to `active_cooling_reasons`).
+  - Adds `thermal_guard_pct` (`CLOCK_BOOTTIME` ZOH time-weighted %) additively to `SessionScorecard`.
+- **Manager UI (`ThermalGuard` + Battery Label Polish):**
+  - Added `ThermalZone` serialization (with backward-compatible fallback for older daemons) and distinct amber **Thermal Guard** pill/banner honestly describing reduced boost floor (separate from red **Thermal Limited** hard protection and green **Normal**).
+  - Shortened 5-column Dashboard battery labels to **Charge** / **Draw** / **Flow** / **Power** to prevent ellipsis truncation.
+
+### Preserved `v3.2.2` Invariants
+- `engine/src/journal.rs`, `engine/src/cpu/walt_io.rs`, `BATTERY_ZERO_CURRENT_DEADBAND_UA` (`10_000`), `MAX_SAMPLE_DT_MS` (`3_000`), `CLOCK_BOOTTIME` ZOH math, and PID controller gains remain untouched.
+
 ## v3.2.2 (2026-12-20) — Ownership, Restoration, Android 16 DND, Battery Polarity & Telemetry Hotfix
 
 Synchronized hotfix release for Engine (`garnet-fasd` `v3.2.2`), Manager (`v3.2.2`, `versionCode = 322`), and KernelSU module (`v3.2.2`). Thermal thresholds, `recovery_hysteresis_c`, `thermal_taper_scale` math, WALT `hispeed_load` write behavior, PID/controller tuning, and `ThermalLimited` entry/exit policy remain unchanged pending live data from the new CSV telemetry columns.

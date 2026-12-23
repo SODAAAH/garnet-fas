@@ -40,6 +40,7 @@ import com.garnet.fas.manager.data.GameProfileEntry
 import com.garnet.fas.manager.data.MetricConfidence
 import com.garnet.fas.manager.data.OperatingMode
 import com.garnet.fas.manager.data.ThermalStage
+import com.garnet.fas.manager.data.ThermalZone
 import com.garnet.fas.manager.ui.components.FrameOscilloscope
 import com.garnet.fas.manager.ui.components.LinearUtilizationRow
 import com.garnet.fas.manager.ui.components.SectionHeader
@@ -78,6 +79,7 @@ fun DashboardScreen(
         state.liveTelemetry.isStale(System.currentTimeMillis())
     }
     val displayedThermal = state.liveTelemetry.displayedThermalStage
+    val thermalZone = MetricFormatter.resolveThermalZone(snap)
     val hiddenShortCount = remember(state.scorecards) {
         SessionHistoryFilter.countHiddenShort(state.scorecards)
     }
@@ -131,7 +133,8 @@ fun DashboardScreen(
                         }
                         val (badgeFg, badgeBg) = when {
                             !connected -> c.accentText to c.accentMuted
-                            displayedThermal == ThermalStage.HARD_THERMAL_LIMITED -> c.accentText to c.accentMuted
+                            thermalZone == ThermalZone.THERMAL_LIMITED || displayedThermal == ThermalStage.HARD_THERMAL_LIMITED -> c.accentText to c.accentMuted
+                            thermalZone == ThermalZone.THERMAL_GUARD -> c.statusWarnText to c.statusWarnBg
                             snap?.actuation?.degraded_reason != null -> c.statusWarnText to c.statusWarnBg
                             effMode == OperatingMode.ADAPTIVE -> c.statusStableText to c.statusStableBg
                             else -> c.textSecondary to c.surfaceControl
@@ -205,20 +208,21 @@ fun DashboardScreen(
                         ActivationTier.CONTROLLED -> "Manual (Fixed)"
                         ActivationTier.AUTONOMOUS -> "Autonomous"
                     }
-                    val thermLabel = when (displayedThermal) {
-                        ThermalStage.NOMINAL -> "Thermal nominal"
-                        ThermalStage.PREDICTIVE_SOFT_TAPER -> "Soft thermal taper"
-                        ThermalStage.HARD_THERMAL_LIMITED -> "Thermal limited"
+                    val thermLabel = when {
+                        thermalZone == ThermalZone.THERMAL_LIMITED || displayedThermal == ThermalStage.HARD_THERMAL_LIMITED -> "Thermal Limited"
+                        thermalZone == ThermalZone.THERMAL_GUARD -> "Thermal Guard"
+                        displayedThermal == ThermalStage.PREDICTIVE_SOFT_TAPER -> "Soft thermal taper"
+                        else -> "Normal"
                     }
-                    val thermFg = when (displayedThermal) {
-                        ThermalStage.NOMINAL -> c.textSecondary
-                        ThermalStage.PREDICTIVE_SOFT_TAPER -> c.statusWarnText
-                        ThermalStage.HARD_THERMAL_LIMITED -> c.accentText
+                    val thermFg = when {
+                        thermalZone == ThermalZone.THERMAL_LIMITED || displayedThermal == ThermalStage.HARD_THERMAL_LIMITED -> c.accentText
+                        thermalZone == ThermalZone.THERMAL_GUARD || displayedThermal == ThermalStage.PREDICTIVE_SOFT_TAPER -> c.statusWarnText
+                        else -> c.statusStableText
                     }
-                    val thermBg = when (displayedThermal) {
-                        ThermalStage.NOMINAL -> c.surfaceControl
-                        ThermalStage.PREDICTIVE_SOFT_TAPER -> c.statusWarnBg
-                        ThermalStage.HARD_THERMAL_LIMITED -> c.accentMuted
+                    val thermBg = when {
+                        thermalZone == ThermalZone.THERMAL_LIMITED || displayedThermal == ThermalStage.HARD_THERMAL_LIMITED -> c.accentMuted
+                        thermalZone == ThermalZone.THERMAL_GUARD || displayedThermal == ThermalStage.PREDICTIVE_SOFT_TAPER -> c.statusWarnBg
+                        else -> c.statusStableBg
                     }
                     val profileName = snap.active_system_profile.name.lowercase(Locale.US)
                         .replaceFirstChar { it.uppercase() }
@@ -242,22 +246,27 @@ fun DashboardScreen(
 
                     // Tier 2 warning/critical banner ONLY (no routine Journal or ExternalOverride counts here).
                     val isCritical = snap.journal_summary.error_safe_mode ||
+                        thermalZone == ThermalZone.THERMAL_LIMITED ||
                         displayedThermal == ThermalStage.HARD_THERMAL_LIMITED
-                    val isWarning = snap.actuation.degraded_reason != null ||
+                    val isWarning = thermalZone == ThermalZone.THERMAL_GUARD ||
+                        snap.actuation.degraded_reason != null ||
                         snap.controller_state == ControllerState.THERMAL_LIMITED ||
                         snap.thermal.sensor_confidence != MetricConfidence.MEASURED
                     if (isCritical || isWarning) {
                         val title = when {
                             snap.journal_summary.error_safe_mode -> "Recovery safe mode active"
-                            displayedThermal == ThermalStage.HARD_THERMAL_LIMITED -> "Hard thermal limit reached"
+                            thermalZone == ThermalZone.THERMAL_LIMITED || displayedThermal == ThermalStage.HARD_THERMAL_LIMITED -> "Hard thermal limit reached"
+                            thermalZone == ThermalZone.THERMAL_GUARD -> "Thermal Guard active"
                             snap.actuation.degraded_reason != null -> "Boost reduced"
                             else -> "Thermal warning"
                         }
                         val body = when {
                             snap.journal_summary.error_safe_mode ->
                                 "${snap.journal_summary.error_safe_reason ?: "Automatic restore needs attention."} Boosting is paused."
-                            displayedThermal == ThermalStage.HARD_THERMAL_LIMITED ->
-                                "Device temperature crossed the safety limit. Boosting is restricted until temperatures recover."
+                            thermalZone == ThermalZone.THERMAL_LIMITED || displayedThermal == ThermalStage.HARD_THERMAL_LIMITED ->
+                                "Device temperature crossed the critical safety limit. Boost overrides are restored until temperatures recover."
+                            thermalZone == ThermalZone.THERMAL_GUARD ->
+                                "Temperatures reached the warning threshold. Boost floor is reduced until temperatures recover (not a hardware cap)."
                             snap.actuation.degraded_reason != null -> snap.actuation.degraded_reason
                             else -> "One or more temperature sensors look unreliable. Boost limits stay conservative."
                         }

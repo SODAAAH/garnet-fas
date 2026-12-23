@@ -55,6 +55,13 @@ enum class ThermalStage {
 }
 
 @Serializable
+enum class ThermalZone {
+    @SerialName("normal") NORMAL,
+    @SerialName("thermal_guard") THERMAL_GUARD,
+    @SerialName("thermal_limited") THERMAL_LIMITED
+}
+
+@Serializable
 enum class CgroupVersion {
     @SerialName("v1") V1,
     @SerialName("v2") V2,
@@ -254,7 +261,8 @@ data class FrameMetrics(
     val ownership_mode: OwnershipMode = OwnershipMode.UNKNOWN_OWNERSHIP,
     val screen_state: ScreenState = ScreenState.UNKNOWN,
     val journal_summary: JournalSummary = JournalSummary(),
-    val macro_caps: MacroCapabilities = MacroCapabilities()
+    val macro_caps: MacroCapabilities = MacroCapabilities(),
+    val thermal_zone: ThermalZone = ThermalZone.NORMAL
 )
 
 @Serializable
@@ -387,7 +395,9 @@ data class ActuationPlan(
     val predictive_taper_active: Boolean = false,
     val power_budget_heuristic_active: Boolean = false,
     val tdp_conservation_active: Boolean = false,
-    val control_mode: ControlLawMode = ControlLawMode.ADPF_PID
+    val control_mode: ControlLawMode = ControlLawMode.ADPF_PID,
+    val thermal_zone: ThermalZone = ThermalZone.NORMAL,
+    val thermal_guard_blockers: List<String> = emptyList()
 )
 
 @Serializable
@@ -436,7 +446,8 @@ data class DaemonSnapshot(
     val ownership_mode: OwnershipMode = OwnershipMode.UNKNOWN_OWNERSHIP,
     val screen_state: ScreenState = ScreenState.UNKNOWN,
     val journal_summary: JournalSummary = JournalSummary(),
-    val macro_caps: MacroCapabilities = MacroCapabilities()
+    val macro_caps: MacroCapabilities = MacroCapabilities(),
+    val thermal_zone: ThermalZone = ThermalZone.NORMAL
 )
 
 @Serializable
@@ -570,7 +581,8 @@ data class SessionScorecard(
     val taper_active_pct: Float = 0f,
     val tdp_conserve_pct: Float = 0f,
     val observer_backend: String = "",
-    val control_mode: String = ""
+    val control_mode: String = "",
+    val thermal_guard_pct: Float = 0f
 )
 
 @Serializable

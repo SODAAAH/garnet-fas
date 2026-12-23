@@ -42,11 +42,19 @@ pub fn evaluate_bottleneck_signals_with_threshold(
     let gpu_saturated = gpu.available && (gpu.util_pct >= 76.0 || is_gpu_near_cap(gpu));
     // Missing all critical thermal sensors is treated conservatively as a thermal warning.
     let thermal_sensors_unavailable = thermal.sensor_confidence == MetricConfidence::Unavailable;
+    // Warning-level flags remain surfaced in BottleneckSignals for diagnostics/Zone 1,
+    // but CANNOT independently trigger BottleneckClass::ThermalLimited.
     let thermal_warning = thermal_sensors_unavailable
         || thermal.cpu_max_c >= thermal_cfg.cpu_warn_temp_c
         || thermal.gpu_max_c >= thermal_cfg.gpu_warn_temp_c
         || thermal.skin_c >= thermal_cfg.skin_warn_temp_c
         || thermal.battery_c >= thermal_cfg.battery_warn_temp_c;
+    // Zone 2 critical/sensor protection exclusively triggers BottleneckClass::ThermalLimited.
+    let thermal_critical = thermal_sensors_unavailable
+        || thermal.cpu_max_c >= thermal_cfg.cpu_critical_temp_c
+        || thermal.gpu_max_c >= thermal_cfg.gpu_critical_temp_c
+        || thermal.skin_c >= thermal_cfg.skin_critical_temp_c
+        || thermal.battery_c >= thermal_cfg.battery_critical_temp_c;
     let hw_thermal_throttled = thermal.thermal_throttling_active
         || gpu.thermal_pwrlevel > 0
         || !thermal.vendor_cap_reasons.is_empty();
@@ -80,8 +88,10 @@ pub fn evaluate_bottleneck_signals_with_threshold(
         simultaneous_flags: flags,
     };
 
+    // Reserve BottleneckClass::ThermalLimited exclusively for Zone 2 critical/HW/sensor protection.
+    // hw_thermal_throttled / vendor_cap_reasons stay deliberately excluded from Zone 2 gating.
     let primary =
-        if thermal.thermal_throttling_active || gpu.thermal_pwrlevel > 0 || thermal_warning {
+        if thermal.thermal_throttling_active || gpu.thermal_pwrlevel > 0 || thermal_critical {
             BottleneckClass::ThermalLimited
         } else if frame.confidence == MetricConfidence::Unavailable || frame.sample_count < 8 {
             BottleneckClass::Unknown

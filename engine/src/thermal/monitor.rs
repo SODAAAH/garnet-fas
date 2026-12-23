@@ -484,21 +484,38 @@ impl ThermalMonitor {
         let margin = thermal_cfg.taper_margin_c.max(0.5);
         let mut max_p_actual = 0.0_f64;
         let mut max_p_pred = 0.0_f64;
-        for (valid, temp, rate, warn) in [
-            (cpu_valid, cpu_max_c, cpu_rate, thermal_cfg.cpu_warn_temp_c),
-            (gpu_valid, gpu_max_c, gpu_rate, thermal_cfg.gpu_warn_temp_c),
-            (skin_valid, skin_c, skin_rate, thermal_cfg.skin_warn_temp_c),
+        // Decoupled Zone 0 predictive-taper references preserve the exact v3.2.2 taper curve
+        // independently of tightened Zone 1 ThermalGuard warning thresholds.
+        for (valid, temp, rate, taper_ref) in [
+            (
+                cpu_valid,
+                cpu_max_c,
+                cpu_rate,
+                thermal_cfg.cpu_taper_ref_temp_c,
+            ),
+            (
+                gpu_valid,
+                gpu_max_c,
+                gpu_rate,
+                thermal_cfg.gpu_taper_ref_temp_c,
+            ),
+            (
+                skin_valid,
+                skin_c,
+                skin_rate,
+                thermal_cfg.skin_taper_ref_temp_c,
+            ),
             (
                 battery_valid,
                 battery_c,
                 batt_rate,
-                thermal_cfg.battery_warn_temp_c,
+                thermal_cfg.battery_taper_ref_temp_c,
             ),
         ] {
             if valid {
-                let p_actual = ((temp - (warn - margin)) / margin).clamp(0.0, 1.0);
+                let p_actual = ((temp - (taper_ref - margin)) / margin).clamp(0.0, 1.0);
                 let t_pred = temp + lookahead_s * (rate.max(0.0) as f64);
-                let p_pred = ((t_pred - (warn - margin)) / margin).clamp(0.0, 1.0);
+                let p_pred = ((t_pred - (taper_ref - margin)) / margin).clamp(0.0, 1.0);
                 max_p_actual = max_p_actual.max(p_actual);
                 max_p_pred = max_p_pred.max(p_pred);
             }
@@ -562,12 +579,13 @@ impl ThermalMonitor {
             .and_then(|s| s.trim().parse::<u8>().ok())
             .map(|v| v == 1);
 
+        // HardThermalLimited aligns strictly with Zone 2 critical/hardware protection thresholds.
         let hard_thermal_warn = !cooling_reasons.is_empty()
             || gpu_thermal_pwrlevel > 0
-            || (cpu_valid && cpu_max_c >= thermal_cfg.cpu_warn_temp_c)
-            || (gpu_valid && gpu_max_c >= thermal_cfg.gpu_warn_temp_c)
-            || (skin_valid && skin_c >= thermal_cfg.skin_warn_temp_c)
-            || (battery_valid && battery_c >= thermal_cfg.battery_warn_temp_c);
+            || (cpu_valid && cpu_max_c >= thermal_cfg.cpu_critical_temp_c)
+            || (gpu_valid && gpu_max_c >= thermal_cfg.gpu_critical_temp_c)
+            || (skin_valid && skin_c >= thermal_cfg.skin_critical_temp_c)
+            || (battery_valid && battery_c >= thermal_cfg.battery_critical_temp_c);
         let thermal_stage = if hard_thermal_warn {
             ThermalStage::HardThermalLimited
         } else if predictive_taper_active || thermal_taper_scale < 0.99 {

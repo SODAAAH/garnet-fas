@@ -1,5 +1,5 @@
 use crate::config::write_atomic;
-use crate::types::{BatteryPowerDirection, DaemonSnapshot};
+use crate::types::{BatteryPowerDirection, DaemonSnapshot, ThermalZone};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
@@ -17,6 +17,17 @@ pub const CSV_HEADER_PREFIX_20: &str = "timestamp_ms,state,bottleneck,avg_fps,lo
 
 /// Full 38-column CSV header (20 legacy columns + 18 additive `v3.2.2` telemetry columns).
 pub const CSV_HEADER_V322: &str = "timestamp_ms,state,bottleneck,avg_fps,low_1pct_fps,low_0_1pct_fps,p95_ms,p99_ms,missed_ratio,cpu_little_pct,cpu_big_pct,gpu_util_pct,gpu_freq_mhz,cpu_temp_c,gpu_temp_c,uclamp_min,big_min_cpus,daemon_rss_kb,max_big_core_pct,thermal_taper_scale,elapsed_realtime_ms,sample_dt_ms,skin_c,battery_c,thermal_throttling_active,cooling_reasons,gpu_thermal_pwrlevel,cpu_max_sensor,sensor_confidence,thermal_recovery_blockers,effective_uclamp_active,bottleneck_flags,battery_watts,battery_power_dir,battery_status,battery_current_ua,battery_voltage_uv,usb_online";
+
+/// Full 41-column CSV header (exact 38-column `v3.2.2` prefix + 3 additive `v3.2.3` columns).
+pub const CSV_HEADER_V323: &str = "timestamp_ms,state,bottleneck,avg_fps,low_1pct_fps,low_0_1pct_fps,p95_ms,p99_ms,missed_ratio,cpu_little_pct,cpu_big_pct,gpu_util_pct,gpu_freq_mhz,cpu_temp_c,gpu_temp_c,uclamp_min,big_min_cpus,daemon_rss_kb,max_big_core_pct,thermal_taper_scale,elapsed_realtime_ms,sample_dt_ms,skin_c,battery_c,thermal_throttling_active,cooling_reasons,gpu_thermal_pwrlevel,cpu_max_sensor,sensor_confidence,thermal_recovery_blockers,effective_uclamp_active,bottleneck_flags,battery_watts,battery_power_dir,battery_status,battery_current_ua,battery_voltage_uv,usb_online,thermal_zone,thermal_guard_blockers,vendor_cap_reasons";
+
+fn thermal_zone_wire(zone: ThermalZone) -> &'static str {
+    match zone {
+        ThermalZone::Normal => "normal",
+        ThermalZone::ThermalGuard => "thermal_guard",
+        ThermalZone::ThermalLimited => "thermal_limited",
+    }
+}
 
 fn csv_escape_field(val: &str) -> String {
     if val.contains([',', '"', '\n', '\r']) {
@@ -69,6 +80,9 @@ pub struct SessionScorecard {
     pub session_wide_low_1pct_fps: f64,
     #[serde(default)]
     pub per_window_low_1pct_fps: f64,
+    // Additive v3.2.3 time-weighted Zone 1 percentage.
+    #[serde(default)]
+    pub thermal_guard_pct: f32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -106,6 +120,7 @@ struct PendingCsvRow {
     battery_power_dir: BatteryPowerDirection,
     taper_active: bool,
     tdp_conserve_active: bool,
+    thermal_guard_active: bool,
 }
 
 struct ActiveSession {
@@ -122,6 +137,7 @@ struct ActiveSession {
     unobserved_ms: u64,
     taper_ms: u64,
     tdp_conserve_ms: u64,
+    thermal_guard_ms: u64,
     watts_weighted_sum: f64,
     watts_weight_ms: u64,
     fps_sum: f64,
@@ -148,6 +164,9 @@ fn flush_pending_row(act: &mut ActiveSession, end_boottime_ms: u64) {
     }
     if row.tdp_conserve_active {
         act.tdp_conserve_ms = act.tdp_conserve_ms.saturating_add(dt_ms);
+    }
+    if row.thermal_guard_active {
+        act.thermal_guard_ms = act.thermal_guard_ms.saturating_add(dt_ms);
     }
     // Include valid 0.0 W readings in time-weighted avg_watts; exclude only Unavailable.
     if row.battery_power_dir != BatteryPowerDirection::Unavailable && dt_ms > 0 {
@@ -245,7 +264,7 @@ impl SessionRecorder {
         let mut intervals_file = BufWriter::new(raw_file);
         let _ = writeln!(intervals_file, "dt_ms");
 
-        writeln!(file, "{}", CSV_HEADER_V322)
+        writeln!(file, "{}", CSV_HEADER_V323)
             .map_err(|e| format!("Failed writing CSV header: {}", e))?;
 
         self.active = Some(ActiveSession {
@@ -279,6 +298,7 @@ impl SessionRecorder {
             unobserved_ms: 0,
             taper_ms: 0,
             tdp_conserve_ms: 0,
+            thermal_guard_ms: 0,
             watts_weighted_sum: 0.0,
             watts_weight_ms: 0,
             fps_sum: 0.0,
@@ -384,8 +404,12 @@ impl SessionRecorder {
             .usb_online
             .map(|b| if b { "1" } else { "0" })
             .unwrap_or("");
+        let zone_wire = thermal_zone_wire(snap.thermal_zone);
+        let guard_blockers_joined =
+            csv_escape_field(&snap.actuation.thermal_guard_blockers.join("|"));
+        let vendor_caps_joined = csv_escape_field(&snap.thermal.vendor_cap_reasons.join("|"));
         let suffix_16_after_dt = format!(
-            "{:.2},{:.2},{},{},{},{},{:?},{},{},{},{},{},{},{},{},{}",
+            "{:.2},{:.2},{},{},{},{},{:?},{},{},{},{},{},{},{},{},{},{},{},{}",
             snap.thermal.skin_c,
             snap.thermal.battery_c,
             if snap.thermal.thermal_throttling_active {
@@ -405,7 +429,10 @@ impl SessionRecorder {
             status_field,
             curr_field,
             volt_field,
-            usb_field
+            usb_field,
+            zone_wire,
+            guard_blockers_joined,
+            vendor_caps_joined
         );
         act.pending_row = Some(PendingCsvRow {
             boottime_ms: sample_boot_ms,
@@ -416,6 +443,7 @@ impl SessionRecorder {
             taper_active: snap.actuation.thermal_taper_scale < 0.99
                 || snap.actuation.predictive_taper_active,
             tdp_conserve_active: snap.actuation.tdp_conservation_active,
+            thermal_guard_active: snap.thermal_zone == ThermalZone::ThermalGuard,
         });
 
         act.summary.samples += 1;
@@ -537,6 +565,7 @@ impl SessionRecorder {
                 avg_fps_wall,
                 session_wide_low_1pct_fps,
                 per_window_low_1pct_fps,
+                thermal_guard_pct: ((act.thermal_guard_ms as f64 / attr_denom) * 100.0) as f32,
             };
             let _ = self.persist_scorecard(scorecard.clone());
             Some((act.summary, scorecard))

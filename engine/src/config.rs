@@ -214,6 +214,8 @@ fn default_true() -> bool {
     true
 }
 
+pub const BATTERY_CRITICAL_MAX_TEMP_C: f64 = 44.5;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ThermalConfig {
     pub cpu_warn_temp_c: f64,
@@ -221,12 +223,83 @@ pub struct ThermalConfig {
     pub gpu_warn_temp_c: f64,
     pub gpu_critical_temp_c: f64,
     pub skin_warn_temp_c: f64,
+    #[serde(default = "default_skin_critical_temp_c")]
+    pub skin_critical_temp_c: f64,
     pub battery_warn_temp_c: f64,
+    #[serde(default = "default_battery_critical_temp_c")]
+    pub battery_critical_temp_c: f64,
+    #[serde(default = "default_cpu_taper_ref_temp_c")]
+    pub cpu_taper_ref_temp_c: f64,
+    #[serde(default = "default_gpu_taper_ref_temp_c")]
+    pub gpu_taper_ref_temp_c: f64,
+    #[serde(default = "default_skin_taper_ref_temp_c")]
+    pub skin_taper_ref_temp_c: f64,
+    #[serde(default = "default_battery_taper_ref_temp_c")]
+    pub battery_taper_ref_temp_c: f64,
+    #[serde(default = "default_recovery_hysteresis_c")]
     pub recovery_hysteresis_c: f64,
+    #[serde(default = "default_silicon_hysteresis_c")]
+    pub silicon_hysteresis_c: f64,
+    #[serde(default = "default_silicon_critical_hysteresis_c")]
+    pub silicon_critical_hysteresis_c: f64,
+    #[serde(default = "default_chassis_hysteresis_c")]
+    pub chassis_hysteresis_c: f64,
+    #[serde(default = "default_chassis_critical_hysteresis_c")]
+    pub chassis_critical_hysteresis_c: f64,
     #[serde(default = "default_taper_margin_c")]
     pub taper_margin_c: f64,
     #[serde(default = "default_thermal_lookahead_s")]
     pub thermal_lookahead_s: f32,
+    #[serde(default = "default_thermal_guard_max_uclamp")]
+    pub thermal_guard_max_uclamp: u32,
+    #[serde(default = "default_thermal_guard_min_uclamp")]
+    pub thermal_guard_min_uclamp: u32,
+    #[serde(default = "default_thermal_guard_big_min_cpus")]
+    pub thermal_guard_big_min_cpus: u32,
+}
+
+fn default_skin_critical_temp_c() -> f64 {
+    47.5
+}
+
+fn default_battery_critical_temp_c() -> f64 {
+    44.5
+}
+
+fn default_cpu_taper_ref_temp_c() -> f64 {
+    78.0
+}
+
+fn default_gpu_taper_ref_temp_c() -> f64 {
+    74.0
+}
+
+fn default_skin_taper_ref_temp_c() -> f64 {
+    46.5
+}
+
+fn default_battery_taper_ref_temp_c() -> f64 {
+    44.5
+}
+
+fn default_recovery_hysteresis_c() -> f64 {
+    3.0
+}
+
+fn default_silicon_hysteresis_c() -> f64 {
+    3.0
+}
+
+fn default_silicon_critical_hysteresis_c() -> f64 {
+    5.0
+}
+
+fn default_chassis_hysteresis_c() -> f64 {
+    1.0
+}
+
+fn default_chassis_critical_hysteresis_c() -> f64 {
+    1.5
 }
 
 fn default_taper_margin_c() -> f64 {
@@ -235,6 +308,148 @@ fn default_taper_margin_c() -> f64 {
 
 fn default_thermal_lookahead_s() -> f32 {
     4.0
+}
+
+fn default_thermal_guard_max_uclamp() -> u32 {
+    320
+}
+
+fn default_thermal_guard_min_uclamp() -> u32 {
+    160
+}
+
+fn default_thermal_guard_big_min_cpus() -> u32 {
+    2
+}
+
+impl ThermalConfig {
+    /// Validates the 3-zone thermal policy thresholds, hysteresis ordering, safety ceiling,
+    /// predictive-taper bounds, and Zone 1 actuation cap bounds.
+    pub fn validate(&self) -> Result<(), String> {
+        let floats = [
+            ("cpu_warn_temp_c", self.cpu_warn_temp_c),
+            ("cpu_critical_temp_c", self.cpu_critical_temp_c),
+            ("gpu_warn_temp_c", self.gpu_warn_temp_c),
+            ("gpu_critical_temp_c", self.gpu_critical_temp_c),
+            ("skin_warn_temp_c", self.skin_warn_temp_c),
+            ("skin_critical_temp_c", self.skin_critical_temp_c),
+            ("battery_warn_temp_c", self.battery_warn_temp_c),
+            ("battery_critical_temp_c", self.battery_critical_temp_c),
+            ("cpu_taper_ref_temp_c", self.cpu_taper_ref_temp_c),
+            ("gpu_taper_ref_temp_c", self.gpu_taper_ref_temp_c),
+            ("skin_taper_ref_temp_c", self.skin_taper_ref_temp_c),
+            ("battery_taper_ref_temp_c", self.battery_taper_ref_temp_c),
+            ("recovery_hysteresis_c", self.recovery_hysteresis_c),
+            ("silicon_hysteresis_c", self.silicon_hysteresis_c),
+            (
+                "silicon_critical_hysteresis_c",
+                self.silicon_critical_hysteresis_c,
+            ),
+            ("chassis_hysteresis_c", self.chassis_hysteresis_c),
+            (
+                "chassis_critical_hysteresis_c",
+                self.chassis_critical_hysteresis_c,
+            ),
+            ("taper_margin_c", self.taper_margin_c),
+            ("thermal_lookahead_s", self.thermal_lookahead_s as f64),
+        ];
+        for (name, v) in floats {
+            if !v.is_finite() {
+                return Err(format!("thermal.{} must be finite", name));
+            }
+        }
+        if self.battery_critical_temp_c > BATTERY_CRITICAL_MAX_TEMP_C {
+            return Err(format!(
+                "thermal.battery_critical_temp_c ({}) exceeds hard safety ceiling ({})",
+                self.battery_critical_temp_c, BATTERY_CRITICAL_MAX_TEMP_C
+            ));
+        }
+        for (domain, warn, crit, warn_hyst, crit_hyst) in [
+            (
+                "cpu",
+                self.cpu_warn_temp_c,
+                self.cpu_critical_temp_c,
+                self.silicon_hysteresis_c,
+                self.silicon_critical_hysteresis_c,
+            ),
+            (
+                "gpu",
+                self.gpu_warn_temp_c,
+                self.gpu_critical_temp_c,
+                self.silicon_hysteresis_c,
+                self.silicon_critical_hysteresis_c,
+            ),
+            (
+                "skin",
+                self.skin_warn_temp_c,
+                self.skin_critical_temp_c,
+                self.chassis_hysteresis_c,
+                self.chassis_critical_hysteresis_c,
+            ),
+            (
+                "battery",
+                self.battery_warn_temp_c,
+                self.battery_critical_temp_c,
+                self.chassis_hysteresis_c,
+                self.chassis_critical_hysteresis_c,
+            ),
+        ] {
+            if warn >= crit {
+                return Err(format!(
+                    "thermal.{}_warn_temp_c ({}) must be < {}_critical_temp_c ({})",
+                    domain, warn, domain, crit
+                ));
+            }
+            if warn_hyst <= 0.0 || crit_hyst <= 0.0 {
+                return Err(format!(
+                    "thermal.{} hysteresis values must be > 0.0 (warn_hyst={}, crit_hyst={})",
+                    domain, warn_hyst, crit_hyst
+                ));
+            }
+            let crit_exit = crit - crit_hyst;
+            let warn_exit = warn - warn_hyst;
+            if crit_exit < warn_exit {
+                return Err(format!(
+                    "thermal.{} exit ordering inverted: critical_exit ({}) < warn_exit ({})",
+                    domain, crit_exit, warn_exit
+                ));
+            }
+        }
+        if self.recovery_hysteresis_c <= 0.0 {
+            return Err(format!(
+                "thermal.recovery_hysteresis_c ({}) must be > 0.0",
+                self.recovery_hysteresis_c
+            ));
+        }
+        if self.thermal_guard_min_uclamp == 0
+            || self.thermal_guard_min_uclamp > self.thermal_guard_max_uclamp
+            || self.thermal_guard_max_uclamp > 1024
+        {
+            return Err(format!(
+                "thermal guard uclamp bounds invalid: min={}, max={} (require 0 < min <= max <= 1024)",
+                self.thermal_guard_min_uclamp, self.thermal_guard_max_uclamp
+            ));
+        }
+        if !(2..=4).contains(&self.thermal_guard_big_min_cpus) {
+            return Err(format!(
+                "thermal.thermal_guard_big_min_cpus ({}) must be in 2..=4",
+                self.thermal_guard_big_min_cpus
+            ));
+        }
+        if self.taper_margin_c < 0.5 {
+            return Err(format!(
+                "thermal.taper_margin_c ({}) must be >= 0.5",
+                self.taper_margin_c
+            ));
+        }
+        if !(0.0..=15.0).contains(&self.thermal_lookahead_s) {
+            return Err(format!(
+                "thermal.thermal_lookahead_s ({}) must be in 0.0..=15.0",
+                self.thermal_lookahead_s
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -432,11 +647,24 @@ impl Default for FasConfig {
                 cpu_critical_temp_c: 86.0,
                 gpu_warn_temp_c: 74.0,
                 gpu_critical_temp_c: 82.0,
-                skin_warn_temp_c: 46.5,
-                battery_warn_temp_c: 44.5,
+                skin_warn_temp_c: 45.5,
+                skin_critical_temp_c: 47.5,
+                battery_warn_temp_c: 42.5,
+                battery_critical_temp_c: 44.5,
+                cpu_taper_ref_temp_c: 78.0,
+                gpu_taper_ref_temp_c: 74.0,
+                skin_taper_ref_temp_c: 46.5,
+                battery_taper_ref_temp_c: 44.5,
                 recovery_hysteresis_c: 3.0,
+                silicon_hysteresis_c: 3.0,
+                silicon_critical_hysteresis_c: 5.0,
+                chassis_hysteresis_c: 1.0,
+                chassis_critical_hysteresis_c: 1.5,
                 taper_margin_c: 3.5,
                 thermal_lookahead_s: 4.0,
+                thermal_guard_max_uclamp: 320,
+                thermal_guard_min_uclamp: 160,
+                thermal_guard_big_min_cpus: 2,
             },
             hardware: HardwareConfig {
                 allow_task_uclamp: true,
@@ -499,7 +727,10 @@ impl Default for FasConfig {
 pub fn load_config(path: &Path) -> Result<FasConfig, String> {
     let raw = fs::read_to_string(path)
         .map_err(|e| format!("Failed reading config {}: {}", path.display(), e))?;
-    toml::from_str(&raw).map_err(|e| format!("Failed parsing TOML {}: {}", path.display(), e))
+    let cfg: FasConfig =
+        toml::from_str(&raw).map_err(|e| format!("Failed parsing TOML {}: {}", path.display(), e))?;
+    cfg.thermal.validate()?;
+    Ok(cfg)
 }
 
 pub fn save_config_atomic(path: &Path, cfg: &FasConfig) -> Result<(), String> {
@@ -599,7 +830,48 @@ pub fn merge_config_file(
 
     let mut merged_val = toml::Value::try_from(&default_cfg)
         .map_err(|e| format!("Failed encoding default config: {}", e))?;
+    let legacy_missing_skin_crit = user_val
+        .get("thermal")
+        .and_then(|t| t.get("skin_critical_temp_c"))
+        .is_none();
+    let legacy_missing_batt_crit = user_val
+        .get("thermal")
+        .and_then(|t| t.get("battery_critical_temp_c"))
+        .is_none();
     merge_toml_values(&mut merged_val, user_val);
+
+    // Migrate pre-v3.2.3 shipped chassis warn defaults (46.5 / 44.5) when new critical keys
+    // were absent so upgrade merges stay valid under warn < critical.
+    if let Some(th_tbl) = merged_val.get_mut("thermal").and_then(|v| v.as_table_mut()) {
+        if legacy_missing_skin_crit {
+            let warn = th_tbl.get("skin_warn_temp_c").and_then(|v| v.as_float());
+            let crit = th_tbl
+                .get("skin_critical_temp_c")
+                .and_then(|v| v.as_float());
+            if let (Some(w), Some(c)) = (warn, crit) {
+                if w >= c {
+                    th_tbl.insert(
+                        "skin_warn_temp_c".to_string(),
+                        toml::Value::Float(default_cfg.thermal.skin_warn_temp_c),
+                    );
+                }
+            }
+        }
+        if legacy_missing_batt_crit {
+            let warn = th_tbl.get("battery_warn_temp_c").and_then(|v| v.as_float());
+            let crit = th_tbl
+                .get("battery_critical_temp_c")
+                .and_then(|v| v.as_float());
+            if let (Some(w), Some(c)) = (warn, crit) {
+                if w >= c {
+                    th_tbl.insert(
+                        "battery_warn_temp_c".to_string(),
+                        toml::Value::Float(default_cfg.thermal.battery_warn_temp_c),
+                    );
+                }
+            }
+        }
+    }
 
     // Enforce non-disableable thermal deference even in migrated v1.0/v1.1 configs
     if let Some(az_tbl) = merged_val.get_mut("azenith").and_then(|v| v.as_table_mut()) {
@@ -613,6 +885,7 @@ pub fn merge_config_file(
         .try_into()
         .map_err(|e| format!("Merged config failed schema validation: {}", e))?;
     merged_cfg.azenith.respect_thermalcore = true;
+    merged_cfg.thermal.validate()?;
 
     let backup_path = backup_path_for(user_cfg_path);
     write_atomic(&backup_path, raw_user.as_bytes())?;

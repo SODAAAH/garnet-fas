@@ -4,18 +4,53 @@ use crate::cpu::core_ctl::SiliconOppCalibration;
 use crate::types::{
     ActuationPlan, AzProfile, AzState, BottleneckClass, BottleneckSignals, ControlLawMode,
     ControllerState, CpuTelemetry, FasProfile, FrameMetrics, GpuTelemetry, MetricConfidence,
-    OperatingMode, OwnershipMode, ThermalStage, ThermalTelemetry,
+    OperatingMode, OwnershipMode, ThermalStage, ThermalTelemetry, ThermalZone,
 };
 
-/// Single shared source of truth for `ThermalLimited` recovery blockers.
-/// Returns every domain/condition currently blocking exit from `ThermalLimited` using the
-/// exact configured warning thresholds and `recovery_hysteresis_c`.
+/// Returns `true` when any temperature domain crosses its Zone 1 (`ThermalGuard`) warning threshold.
+pub fn evaluate_thermal_guard_entry(
+    thermal: &ThermalTelemetry,
+    thermal_cfg: &ThermalConfig,
+) -> bool {
+    thermal.cpu_max_c >= thermal_cfg.cpu_warn_temp_c
+        || thermal.gpu_max_c >= thermal_cfg.gpu_warn_temp_c
+        || thermal.skin_c >= thermal_cfg.skin_warn_temp_c
+        || thermal.battery_c >= thermal_cfg.battery_warn_temp_c
+}
+
+/// Single shared source of truth for `ThermalGuard` (Zone 1) exit blockers.
+/// Returns every domain currently blocking exit from `ThermalGuard` back to `Normal`
+/// using split silicon/chassis warning hysteresis.
+pub fn evaluate_thermal_guard_blockers(
+    thermal: &ThermalTelemetry,
+    thermal_cfg: &ThermalConfig,
+) -> Vec<&'static str> {
+    let mut blockers = Vec::new();
+    if thermal.cpu_max_c > (thermal_cfg.cpu_warn_temp_c - thermal_cfg.silicon_hysteresis_c) {
+        blockers.push("cpu");
+    }
+    if thermal.gpu_max_c > (thermal_cfg.gpu_warn_temp_c - thermal_cfg.silicon_hysteresis_c) {
+        blockers.push("gpu");
+    }
+    if thermal.skin_c > (thermal_cfg.skin_warn_temp_c - thermal_cfg.chassis_hysteresis_c) {
+        blockers.push("skin");
+    }
+    if thermal.battery_c > (thermal_cfg.battery_warn_temp_c - thermal_cfg.chassis_hysteresis_c) {
+        blockers.push("battery");
+    }
+    blockers
+}
+
+/// Single shared source of truth for `ThermalLimited` (Zone 2) recovery blockers.
+/// Returns every domain/condition currently blocking exit from `ThermalLimited` using
+/// critical thresholds with split silicon/chassis critical hysteresis plus unconditional
+/// hardware/sensor protection gates. `hw_thermal_throttled` / `vendor_cap_reasons` are
+/// deliberately excluded.
 pub fn evaluate_thermal_recovery_blockers(
     thermal: &ThermalTelemetry,
     gpu: &GpuTelemetry,
     thermal_cfg: &ThermalConfig,
 ) -> Vec<&'static str> {
-    let hyst = thermal_cfg.recovery_hysteresis_c;
     let mut blockers = Vec::new();
     if thermal.thermal_throttling_active {
         blockers.push("thermal_throttling_active");
@@ -26,19 +61,62 @@ pub fn evaluate_thermal_recovery_blockers(
     if thermal.sensor_confidence == MetricConfidence::Unavailable {
         blockers.push("sensor_confidence_unavailable");
     }
-    if thermal.cpu_max_c > (thermal_cfg.cpu_warn_temp_c - hyst) {
+    if thermal.cpu_max_c
+        > (thermal_cfg.cpu_critical_temp_c - thermal_cfg.silicon_critical_hysteresis_c)
+    {
         blockers.push("cpu");
     }
-    if thermal.gpu_max_c > (thermal_cfg.gpu_warn_temp_c - hyst) {
+    if thermal.gpu_max_c
+        > (thermal_cfg.gpu_critical_temp_c - thermal_cfg.silicon_critical_hysteresis_c)
+    {
         blockers.push("gpu");
     }
-    if thermal.skin_c > (thermal_cfg.skin_warn_temp_c - hyst) {
+    if thermal.skin_c > (thermal_cfg.skin_critical_temp_c - thermal_cfg.chassis_critical_hysteresis_c)
+    {
         blockers.push("skin");
     }
-    if thermal.battery_c > (thermal_cfg.battery_warn_temp_c - hyst) {
+    if thermal.battery_c
+        > (thermal_cfg.battery_critical_temp_c - thermal_cfg.chassis_critical_hysteresis_c)
+    {
         blockers.push("battery");
     }
     blockers
+}
+
+/// Computes the Zone 1 (`ThermalGuard`) upper cap on FAS's own `uclamp.min` boost floor.
+/// `thermal_guard_min_uclamp` is the lower bound of the calculated cap, NOT a minimum
+/// floor applied to PID requests.
+pub fn compute_thermal_guard_cap(thermal: &ThermalTelemetry, thermal_cfg: &ThermalConfig) -> u32 {
+    let p_domain = |temp: f64, warn: f64, crit: f64| -> f64 {
+        let span = (crit - warn).max(0.1);
+        ((temp - warn) / span).clamp(0.0, 1.0)
+    };
+    let p_cpu = p_domain(
+        thermal.cpu_max_c,
+        thermal_cfg.cpu_warn_temp_c,
+        thermal_cfg.cpu_critical_temp_c,
+    );
+    let p_gpu = p_domain(
+        thermal.gpu_max_c,
+        thermal_cfg.gpu_warn_temp_c,
+        thermal_cfg.gpu_critical_temp_c,
+    );
+    let p_skin = p_domain(
+        thermal.skin_c,
+        thermal_cfg.skin_warn_temp_c,
+        thermal_cfg.skin_critical_temp_c,
+    );
+    let p_battery = p_domain(
+        thermal.battery_c,
+        thermal_cfg.battery_warn_temp_c,
+        thermal_cfg.battery_critical_temp_c,
+    );
+    let p_guard = p_cpu.max(p_gpu).max(p_skin).max(p_battery);
+    let guard_high = thermal_cfg.thermal_guard_max_uclamp;
+    let guard_low = thermal_cfg.thermal_guard_min_uclamp.min(guard_high);
+    (guard_high as f64 - p_guard * (guard_high - guard_low) as f64)
+        .round()
+        .clamp(guard_low as f64, guard_high as f64) as u32
 }
 
 #[derive(Debug, Clone)]
@@ -203,6 +281,7 @@ impl AdpfPidController {
 
 pub struct FasController {
     state: ControllerState,
+    thermal_zone: ThermalZone,
     bad_streak: u32,
     good_streak: u32,
     last_step_ms: u64,
@@ -232,6 +311,7 @@ impl Default for FasController {
     fn default() -> Self {
         Self {
             state: ControllerState::Idle,
+            thermal_zone: ThermalZone::Normal,
             bad_streak: 0,
             good_streak: 0,
             last_step_ms: 0,
@@ -330,6 +410,7 @@ impl FasController {
         self.bad_streak = 0;
         self.good_streak = 0;
         self.anti_bounce_until_ms = 0;
+        self.thermal_zone = ThermalZone::Normal;
         self.state = ControllerState::Idle;
     }
 
@@ -431,11 +512,46 @@ impl FasController {
         if mode == OperatingMode::MonitoringOnly || game_monitoring_only {
             self.reset_actuation();
             self.anti_bounce_until_ms = 0;
-            self.state = if bottleneck == BottleneckClass::ThermalLimited {
-                ControllerState::ThermalLimited
+            let mut recovery_blockers = Vec::new();
+            let mut guard_blockers = Vec::new();
+            if bottleneck == BottleneckClass::ThermalLimited {
+                self.thermal_zone = ThermalZone::ThermalLimited;
+                self.state = ControllerState::ThermalLimited;
+                recovery_blockers = evaluate_thermal_recovery_blockers(thermal, gpu, thermal_cfg)
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect();
+            } else if self.thermal_zone == ThermalZone::ThermalLimited {
+                let blockers = evaluate_thermal_recovery_blockers(thermal, gpu, thermal_cfg);
+                if !blockers.is_empty() {
+                    self.state = ControllerState::ThermalLimited;
+                    recovery_blockers = blockers.into_iter().map(str::to_string).collect();
+                } else {
+                    let ge = evaluate_thermal_guard_entry(thermal, thermal_cfg);
+                    let gb = evaluate_thermal_guard_blockers(thermal, thermal_cfg);
+                    if ge || !gb.is_empty() {
+                        self.thermal_zone = ThermalZone::ThermalGuard;
+                        guard_blockers = gb.into_iter().map(str::to_string).collect();
+                    } else {
+                        self.thermal_zone = ThermalZone::Normal;
+                    }
+                    self.state = ControllerState::Observing;
+                }
             } else {
-                ControllerState::Observing
-            };
+                let ge = evaluate_thermal_guard_entry(thermal, thermal_cfg);
+                let gb = evaluate_thermal_guard_blockers(thermal, thermal_cfg);
+                if self.thermal_zone == ThermalZone::ThermalGuard {
+                    if gb.is_empty() {
+                        self.thermal_zone = ThermalZone::Normal;
+                    } else {
+                        guard_blockers = gb.into_iter().map(str::to_string).collect();
+                    }
+                } else if ge {
+                    self.thermal_zone = ThermalZone::ThermalGuard;
+                    guard_blockers = gb.into_iter().map(str::to_string).collect();
+                }
+                self.state = ControllerState::Observing;
+            }
             let explanation = if game_monitoring_only && mode == OperatingMode::Adaptive {
                 "Game is configured for Monitor Only (per-game override)".to_string()
             } else {
@@ -452,12 +568,15 @@ impl FasController {
                     effective_profile: self.effective_profile,
                     per_game_override_active: self.per_game_override_active,
                     thermal_taper_scale: thermal.thermal_taper_scale,
+                    thermal_zone: self.thermal_zone,
+                    thermal_recovery_blockers: recovery_blockers,
+                    thermal_guard_blockers: guard_blockers,
                     ..Default::default()
                 },
             };
         }
 
-        // Thermal protection strictly overrides target FPS
+        // Zone 2 (ThermalLimited): unconditional critical/HW/sensor protection strictly overrides target FPS
         if bottleneck == BottleneckClass::ThermalLimited {
             let blockers = evaluate_thermal_recovery_blockers(thermal, gpu, thermal_cfg)
                 .into_iter()
@@ -467,6 +586,7 @@ impl FasController {
             self.bad_streak = 0;
             self.good_streak = 0;
             self.anti_bounce_until_ms = 0;
+            self.thermal_zone = ThermalZone::ThermalLimited;
             self.state = ControllerState::ThermalLimited;
             return ControllerDecision {
                 state: self.state,
@@ -477,20 +597,23 @@ impl FasController {
                     explanation: if thermal.sensor_confidence == MetricConfidence::Unavailable {
                         "Thermal sensors unavailable; safety release active".to_string()
                     } else {
-                        "Thermal protection is active".to_string()
+                        "Critical thermal protection is active".to_string()
                     },
                     effective_mode,
                     effective_profile: self.effective_profile,
                     per_game_override_active: self.per_game_override_active,
                     thermal_taper_scale: thermal.thermal_taper_scale,
+                    thermal_zone: ThermalZone::ThermalLimited,
                     thermal_recovery_blockers: blockers,
                     ..Default::default()
                 },
             };
         }
 
-        // Hysteresis out of ThermalLimited: all four thermal domains + throttling indicators must clear
-        if self.state == ControllerState::ThermalLimited {
+        // Zone 2 hysteresis out of ThermalLimited: all critical domains + HW/sensor gates must clear.
+        if self.state == ControllerState::ThermalLimited
+            || self.thermal_zone == ThermalZone::ThermalLimited
+        {
             let blockers = evaluate_thermal_recovery_blockers(thermal, gpu, thermal_cfg);
             if !blockers.is_empty() {
                 return ControllerDecision {
@@ -499,12 +622,13 @@ impl FasController {
                     bottleneck_signals,
                     actuation: ActuationPlan {
                         reason: "thermal_hysteresis_hold".to_string(),
-                        explanation: "Thermal protection is active (cooling hysteresis hold)"
+                        explanation: "Critical thermal protection is active (cooling hysteresis hold)"
                             .to_string(),
                         effective_mode,
                         effective_profile: self.effective_profile,
                         per_game_override_active: self.per_game_override_active,
                         thermal_taper_scale: thermal.thermal_taper_scale,
+                        thermal_zone: ThermalZone::ThermalLimited,
                         thermal_recovery_blockers: blockers
                             .into_iter()
                             .map(str::to_string)
@@ -513,9 +637,41 @@ impl FasController {
                     },
                 };
             }
-            // Hysteresis cleared: exit ThermalLimited immediately into Observing until streaks trigger.
+            // Zone 2 cleared: drop into ThermalGuard if Zone 1 entry or hold conditions are active,
+            // otherwise Normal; controller exits into Observing until streaks trigger.
+            let guard_enter = evaluate_thermal_guard_entry(thermal, thermal_cfg);
+            let guard_blockers = evaluate_thermal_guard_blockers(thermal, thermal_cfg);
+            self.thermal_zone = if guard_enter || !guard_blockers.is_empty() {
+                ThermalZone::ThermalGuard
+            } else {
+                ThermalZone::Normal
+            };
             self.state = ControllerState::Observing;
+        } else {
+            // Zone 0 <-> Zone 1 stateful hysteresis tracking (never triggers reset_actuation / restore_all).
+            let guard_enter = evaluate_thermal_guard_entry(thermal, thermal_cfg);
+            let guard_blockers = evaluate_thermal_guard_blockers(thermal, thermal_cfg);
+            if self.thermal_zone == ThermalZone::ThermalGuard {
+                if guard_blockers.is_empty() {
+                    self.thermal_zone = ThermalZone::Normal;
+                }
+            } else if guard_enter {
+                self.thermal_zone = ThermalZone::ThermalGuard;
+            }
         }
+        let active_guard_blockers: Vec<String> = if self.thermal_zone == ThermalZone::ThermalGuard {
+            evaluate_thermal_guard_blockers(thermal, thermal_cfg)
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let guard_cap_opt: Option<u32> = if self.thermal_zone == ThermalZone::ThermalGuard {
+            Some(compute_thermal_guard_cap(thermal, thermal_cfg))
+        } else {
+            None
+        };
 
         // Stale-frame / static session decay (Part 9.3)
         if frame.static_session || frame.static_screen {
@@ -538,6 +694,8 @@ impl FasController {
                     thermal_taper_scale: thermal.thermal_taper_scale,
                     predictive_taper_active: thermal.predictive_taper_active,
                     control_mode: self.control_mode,
+                    thermal_zone: self.thermal_zone,
+                    thermal_guard_blockers: active_guard_blockers,
                     ..Default::default()
                 },
             };
@@ -560,6 +718,8 @@ impl FasController {
                     effective_profile: self.effective_profile,
                     per_game_override_active: self.per_game_override_active,
                     thermal_taper_scale: thermal.thermal_taper_scale,
+                    thermal_zone: self.thermal_zone,
+                    thermal_guard_blockers: active_guard_blockers,
                     ..Default::default()
                 },
             };
@@ -594,7 +754,14 @@ impl FasController {
         let max_uclamp =
             ((tuning.max_uclamp_min.min(cadence_cap) as f64) * eco_cap_factor).round() as u32;
         let taper = thermal.thermal_taper_scale.clamp(0.35, 1.0);
-        let effective_max_uclamp = ((max_uclamp as f64) * taper).round().clamp(0.0, 1024.0) as u32;
+        let base_effective_max_uclamp =
+            ((max_uclamp as f64) * taper).round().clamp(0.0, 1024.0) as u32;
+        // In Zone 1 (ThermalGuard), cap PID's effective ceiling with min(tapered_max, guard_cap)
+        // so the integral cannot wind up above guard_cap and zero requests remain zero.
+        let effective_max_uclamp = match guard_cap_opt {
+            Some(gc) => base_effective_max_uclamp.min(gc),
+            None => base_effective_max_uclamp,
+        };
 
         let mut pid_snapped_uclamp: Option<u32> = None;
         let mut pid_raw_uclamp: Option<u32> = None;
@@ -670,7 +837,9 @@ impl FasController {
             } else {
                 tuning.max_big_min_cpus.clamp(2, 4)
             };
-            if gpu_tdp_conserve || single_core_stall {
+            if self.thermal_zone == ThermalZone::ThermalGuard {
+                self.big_min_cpus = thermal_cfg.thermal_guard_big_min_cpus.clamp(2, 4);
+            } else if gpu_tdp_conserve || single_core_stall {
                 self.big_min_cpus = 2;
             } else if multi_core_stall && snapped > 0 {
                 let ratio = snapped as f32 / max_uclamp.max(1) as f32;
@@ -844,6 +1013,7 @@ impl FasController {
             now_ms,
             tuning,
             effective_target,
+            thermal_cfg,
             hw_cfg,
             thermal,
             azenith,
@@ -855,6 +1025,8 @@ impl FasController {
             pid_raw_uclamp,
             single_core_stall,
             gpu_tdp_conserve,
+            guard_cap_opt,
+            active_guard_blockers,
         );
         ControllerDecision {
             state: self.state,
@@ -870,6 +1042,7 @@ impl FasController {
         now_ms: u64,
         tuning: &ProfileTuning,
         effective_target: u32,
+        thermal_cfg: &ThermalConfig,
         hw_cfg: &HardwareConfig,
         thermal: &ThermalTelemetry,
         azenith: &AzState,
@@ -881,6 +1054,8 @@ impl FasController {
         pid_raw_uclamp: Option<u32>,
         single_core_stall: bool,
         gpu_tdp_conserve: bool,
+        guard_cap_opt: Option<u32>,
+        thermal_guard_blockers: Vec<String>,
     ) -> ActuationPlan {
         // Respect AZenith Eco mode by capping adaptive boost gently when respect_azenith_profile is enabled
         let eco_active = self.respect_azenith_profile && azenith.profile == AzProfile::Eco;
@@ -901,7 +1076,14 @@ impl FasController {
         let max_uclamp =
             ((tuning.max_uclamp_min.min(cadence_cap) as f64) * eco_cap_factor).round() as u32;
         let taper = thermal.thermal_taper_scale.clamp(0.35, 1.0);
-        let effective_max_uclamp = ((max_uclamp as f64) * taper).round().clamp(0.0, 1024.0) as u32;
+        let base_effective_max_uclamp =
+            ((max_uclamp as f64) * taper).round().clamp(0.0, 1024.0) as u32;
+        // In Zone 1 (ThermalGuard), cap PID's effective ceiling with min(tapered_max, guard_cap)
+        // so the integral cannot wind up above guard_cap and zero requests remain zero.
+        let effective_max_uclamp = match guard_cap_opt {
+            Some(gc) => base_effective_max_uclamp.min(gc),
+            None => base_effective_max_uclamp,
+        };
         let migration_floor = self
             .opp_calibration
             .big_migration_floor
@@ -959,9 +1141,11 @@ impl FasController {
             tier3_uclamp_cap = Some(self.opp_calibration.big_migration_floor.saturating_sub(16));
         }
 
-        // Anti-Bounce Placement Hold: maintain placement-only floor on Tier 1 threads after active boost decays
+        // Anti-Bounce Placement Hold: maintain placement-only floor on Tier 1 threads after active boost decays.
+        // Disabled in Zone 1 (ThermalGuard) so a PID request of 0 always remains 0.
         if allow_uclamp
             && self.enable_anti_bounce_hold
+            && self.thermal_zone != ThermalZone::ThermalGuard
             && applied_uclamp_min == 0
             && now_ms < self.anti_bounce_until_ms
             && !eco_active
@@ -972,8 +1156,13 @@ impl FasController {
             tier2_uclamp_cap = Some(0);
             tier3_uclamp_cap = Some(0);
             anti_bounce_hold_active = applied_uclamp_min > 0;
-        } else if now_ms >= self.anti_bounce_until_ms {
+        } else if now_ms >= self.anti_bounce_until_ms || self.thermal_zone == ThermalZone::ThermalGuard {
             self.anti_bounce_until_ms = 0;
+        }
+
+        // Zone 1 (ThermalGuard): bounded boost-floor upper cap (NEVER raises PID requests or forces a floor).
+        if let Some(guard_cap) = guard_cap_opt {
+            applied_uclamp_min = applied_uclamp_min.min(guard_cap);
         }
 
         // Guarantee invariant: applied_uclamp_min <= requested_uclamp_min
@@ -985,7 +1174,9 @@ impl FasController {
         } else {
             tuning.max_big_min_cpus
         };
-        let big_min_cpus = if hw_cfg.allow_core_ctl_min_cpus
+        let big_min_cpus = if self.thermal_zone == ThermalZone::ThermalGuard {
+            thermal_cfg.thermal_guard_big_min_cpus.clamp(2, 4)
+        } else if hw_cfg.allow_core_ctl_min_cpus
             && !eco_active
             && !self.lite_mode
             && !gpu_tdp_conserve
@@ -997,12 +1188,13 @@ impl FasController {
         };
 
         // Coupled GPU Floor Lifting: strictly gated on Autonomous + Standalone + discovered OPPs
-        // + ThermalStage::Nominal + healthy sensors + gpu_max_c < 70.0 + !lite_mode + !eco_active
+        // + ThermalZone::Normal + ThermalStage::Nominal + healthy sensors + gpu_max_c < 70.0 + !lite_mode + !eco_active
         let gpu_min_freq_hz = if hw_cfg.allow_gpu_min_freq
             && self.coupled_gpu_eligible
             && self.ownership_mode == OwnershipMode::Standalone
             && self.kgsl_floor_available
             && !self.discovered_gpu_opps_hz.is_empty()
+            && self.thermal_zone == ThermalZone::Normal
             && thermal.thermal_stage == ThermalStage::Nominal
             && thermal.sensor_confidence == MetricConfidence::Measured
             && thermal.gpu_max_c < 70.0
@@ -1026,6 +1218,11 @@ impl FasController {
             format!(
                 "GPU TDP Conservation: Tier 1 capped at {} for Adreno headroom",
                 applied_uclamp_min
+            )
+        } else if let Some(guard_cap) = guard_cap_opt {
+            format!(
+                "Thermal Guard: boost floor capped at {} (cap {}, big min {})",
+                applied_uclamp_min, guard_cap, big_min_cpus
             )
         } else if eco_active && taper < 0.99 {
             format!(
@@ -1087,6 +1284,8 @@ impl FasController {
             control_mode: self.control_mode,
             tier2_uclamp_cap,
             tier3_uclamp_cap,
+            thermal_zone: self.thermal_zone,
+            thermal_guard_blockers,
             ..Default::default()
         }
     }

@@ -56,7 +56,7 @@ class GarnetManagerUiTest {
         gameDraft: GameDraftState? = null
     ): FasUiState {
         val snap = DaemonSnapshot(
-            engine_version = "3.2.2",
+            engine_version = "3.2.3",
             protocol_version = 1,
             device_codename = "garnet",
             operating_mode = OperatingMode.ADAPTIVE,
@@ -143,7 +143,7 @@ class GarnetManagerUiTest {
                 GarnetManagerShell(state = testState(connected = true, paused = true), darkTheme = true)
             }
         }
-        composeRule.onNodeWithText("Manager 3.2.2 · Engine 3.2.2 · garnet").assertIsDisplayed()
+        composeRule.onNodeWithText("Manager 3.2.3 · Engine 3.2.3 · garnet").assertIsDisplayed()
         composeRule.onNodeWithTag("header_conn_badge").assertIsDisplayed()
         composeRule.onNodeWithTag("header_paused_badge").assertIsDisplayed()
     }

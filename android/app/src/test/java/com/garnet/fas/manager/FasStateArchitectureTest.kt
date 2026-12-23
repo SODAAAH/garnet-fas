@@ -365,7 +365,7 @@ class FasStateArchitectureTest {
             )
         )
         assertEquals(
-            "Battery Charge",
+            "Charge",
             MetricFormatter.formatBatteryPowerLabel(
                 ThermalTelemetry(battery_power_dir = com.garnet.fas.manager.data.BatteryPowerDirection.CHARGING)
             )
@@ -383,9 +383,21 @@ class FasStateArchitectureTest {
             )
         )
         assertEquals(
-            "Battery Draw",
+            "Draw",
             MetricFormatter.formatBatteryPowerLabel(
                 ThermalTelemetry(battery_power_dir = com.garnet.fas.manager.data.BatteryPowerDirection.DISCHARGING)
+            )
+        )
+        assertEquals(
+            "Flow",
+            MetricFormatter.formatBatteryPowerLabel(
+                ThermalTelemetry(battery_power_dir = com.garnet.fas.manager.data.BatteryPowerDirection.ZERO)
+            )
+        )
+        assertEquals(
+            "Power",
+            MetricFormatter.formatBatteryPowerLabel(
+                ThermalTelemetry(battery_power_dir = com.garnet.fas.manager.data.BatteryPowerDirection.UNAVAILABLE)
             )
         )
         assertEquals(
@@ -445,5 +457,33 @@ class FasStateArchitectureTest {
         assertEquals(ThermalStage.PREDICTIVE_SOFT_TAPER, debouncer.update(ThermalStage.PREDICTIVE_SOFT_TAPER, 3600L))
         // Hard limit is never delayed
         assertEquals(ThermalStage.HARD_THERMAL_LIMITED, debouncer.update(ThermalStage.HARD_THERMAL_LIMITED, 3601L))
+
+        // ThermalZone JSON round-trip + missing-field backward compatibility + fallback mapping
+        val zDecoded = json.decodeFromString(
+            DaemonSnapshot.serializer(),
+            """{"engine_version":"3.2.3","thermal_zone":"thermal_guard"}"""
+        )
+        assertEquals(com.garnet.fas.manager.data.ThermalZone.THERMAL_GUARD, zDecoded.thermal_zone)
+        assertEquals(
+            com.garnet.fas.manager.data.ThermalZone.THERMAL_GUARD,
+            MetricFormatter.resolveThermalZone(zDecoded)
+        )
+        val zLegacy = json.decodeFromString(
+            DaemonSnapshot.serializer(),
+            """{"engine_version":"3.2.2","controller_state":"thermal_limited"}"""
+        )
+        assertEquals(com.garnet.fas.manager.data.ThermalZone.NORMAL, zLegacy.thermal_zone)
+        assertEquals(
+            com.garnet.fas.manager.data.ThermalZone.THERMAL_LIMITED,
+            MetricFormatter.resolveThermalZone(zLegacy)
+        )
+        val zNormal = json.decodeFromString(
+            DaemonSnapshot.serializer(),
+            """{"engine_version":"3.2.2"}"""
+        )
+        assertEquals(
+            com.garnet.fas.manager.data.ThermalZone.NORMAL,
+            MetricFormatter.resolveThermalZone(zNormal)
+        )
     }
 }
