@@ -1,5 +1,7 @@
 # GARNET FAS — Implementation, UI, IPC, Security & Release Audit (v3.1.2)
 
+> **HISTORICAL DOCUMENT — Original version: `v3.1.2` (2026-12-19).** Preserved as an audit snapshot only. Do **not** use as current operating instructions (`v4.0.0+` removed AZenith integration and added session history, export, Thermal Supervisor, and `v4.2.0` remediation). See [docs/README.md](README.md) for current guides.
+
 > Complete read-only audit of `garnet-fas/` at **v3.1.2** (`versionCode=312`, commit `9cd9323`). Updated from `v3.0.3` → `v3.0.5` → `v3.1.2` on 2026-12-19. Every claim cites verified source lines. Zero working source files modified.
 
 ---

@@ -1,5 +1,7 @@
 # GARNET FAS v4.0.0 — Stage 5B Human-Operated Validation Guide
 
+> **HISTORICAL DOCUMENT — Original version: `v4.0.0` (2026-12-23).** Superseded for live testing by [STAGE_V410_HUMAN_VALIDATION.md](STAGE_V410_HUMAN_VALIDATION.md) and [V420_BENCHMARK_PLANS.md](V420_BENCHMARK_PLANS.md). Preserved for traceability only.
+
 This guide covers the **human-operated** POCO X6 5G (`garnet`) validation sequence for **Mobile Legends: Bang Bang (MLBB)** Training/custom sessions. No Stage 5B gameplay results are included or claimed in Stage 5A.
 
 ## Prerequisites

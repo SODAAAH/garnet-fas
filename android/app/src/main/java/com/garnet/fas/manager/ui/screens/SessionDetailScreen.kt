@@ -220,7 +220,7 @@ fun SessionDetailScreen(
                     KvRow("P95 / P99", String.format(Locale.US, "%.2f / %.2f ms", session.p95_frame_time_ms, session.p99_frame_time_ms))
                     if (rows.isNotEmpty()) {
                         GapAwareTimeline(
-                            label = "FPS Timeline (breaks on >3.5s gaps)",
+                            label = "FPS History (breaks on >3.5s gaps)",
                             values = rows.map { it.avgFps },
                             timestamps = rows.map { it.timestampMs },
                             lineColor = c.statusStable
@@ -236,10 +236,10 @@ fun SessionDetailScreen(
                 val littleAvg = rows.mapNotNull { it.cpuLittlePct }.takeIf { it.isNotEmpty() }?.average()
                 val bigAvg = rows.mapNotNull { it.cpuBigPct }.takeIf { it.isNotEmpty() }?.average()
                 val waitAvg = rows.mapNotNull { it.schedstatWaitRatio }.takeIf { it.isNotEmpty() }?.average()
-                SectionHeader(title = "3. CPU & Pressure")
+                SectionHeader(title = "3. CPU Usage & Load")
                 DetailBand {
                     KvRow("LITTLE / BIG Avg", "${fmtPct(littleAvg)} / ${fmtPct(bigAvg)}")
-                    KvRow("Schedstat Wait Ratio", waitAvg?.let { String.format(Locale.US, "%.3f", it) } ?: "Unavailable")
+                    KvRow("CPU wait ratio", waitAvg?.let { String.format(Locale.US, "%.3f", it) } ?: "Unavailable")
                     KvRow("Pressure Populated", if (parsedCsv != null && parsedCsv.columns.contains("pressure_evidence_populated")) "${parsedCsv.pressurePopulatedSamples}/${rows.size} rows" else "Unavailable")
                 }
             }
@@ -306,7 +306,7 @@ fun SessionDetailScreen(
 
             // Section 8: GameManager
             item {
-                SectionHeader(title = "8. GameManager & Profile")
+                SectionHeader(title = "8. Resolution & Profile")
                 DetailBand {
                     KvRow("Package", session.pkg)
                     KvRow("Profile", session.profile)
@@ -320,7 +320,7 @@ fun SessionDetailScreen(
                 val blockers = rows.mapNotNull { it.thermalRecoveryBlockers }.filter { it.isNotBlank() && it != "none" }.distinct()
                 SectionHeader(title = "9. Events & Diagnostics")
                 DetailBand {
-                    KvRow("Dropped eBPF Events", if (parsedCsv != null && parsedCsv.columns.contains("dropped_events_delta")) "${parsedCsv.droppedEventTotal}" else "Unavailable")
+                    KvRow("Dropped frame events", if (parsedCsv != null && parsedCsv.columns.contains("dropped_events_delta")) "${parsedCsv.droppedEventTotal}" else "Unavailable")
                     KvRow("Batch Incomplete Rows", if (parsedCsv != null && parsedCsv.columns.contains("batch_incomplete")) "${parsedCsv.batchIncompleteSamples}" else "Unavailable")
                     KvRow("Cooling Reasons", cooling.takeIf { it.isNotEmpty() }?.joinToString(", ") ?: "None recorded")
                     KvRow("Recovery Blockers", blockers.takeIf { it.isNotEmpty() }?.joinToString(", ") ?: "None recorded")

@@ -158,3 +158,13 @@ Never claim a successful release until the remote repository is verified.
 - Avoid heavy technical jargon, code terms, and complicated wording so the rules are easy to read and understand.
 - Keep each rule short and direct—just say what to do clearly.
 - When confirming the change, summarize what was updated in simple, non-technical words.
+
+## Keeping the Changelog Up to Date
+
+- Update `CHANGELOG.md` after every meaningful code, app, config, doc, test, or packaging change — not just major releases.
+- Put work that has not been released yet under **`## Unreleased`**. Never describe unreleased work as already published.
+- Use only the headings that apply: **Added**, **Changed**, **Fixed**, **Improved**, **Removed**, **Security & Safety**, **Documentation**, and **Testing**.
+- Explain each bug fix clearly: say what went wrong and how it was fixed. Avoid vague notes like "fixed various bugs" or "minor fixes."
+- Put plain English first so users understand the impact, and add short technical details only when needed.
+- Never invent features, fixes, dates, or test results, and never rewrite past published releases unless correcting a proven mistake with clear evidence.
+- Before finishing an update, check the full change list to make sure `CHANGELOG.md` matches what actually changed.

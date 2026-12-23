@@ -1,5 +1,7 @@
 # GARNET FAS — Hardware, Kernel & Android Interface Reference (v3.2.0)
 
+> **HISTORICAL DOCUMENT — Original version: `v3.2.0` (2026-12-20).** Preserved for technical review and hardware traceability only. Do **not** use as current operating instructions for `v4.1.0` / `v4.2.0`. See [docs/README.md](README.md) for current guides.
+
 > Every sysfs path, procfs file, cgroup node, Android property, syscall, CLI command, and runtime path accessed by `garnet-fas` **v3.2.0**. Standalone `macro_orch/` controls are live opt-in via `MacroOrchestrator` + `JournalManager` under the strict `Standalone` gate.
 
 ---

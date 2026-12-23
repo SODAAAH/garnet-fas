@@ -1,5 +1,7 @@
 # GARNET FAS — Configuration Master Reference (v3.2.0)
 
+> **HISTORICAL DOCUMENT — Original version: `v3.2.0` (2026-12-20).** Preserved for engineering traceability only. Do **not** use this document as current setup or configuration instructions (`v4.0.0+` is 100% standalone, removed `[azenith]` and `enable_profile_notifications`, and uses `config_schema_version = 5`). See [docs/README.md](README.md) for current guides.
+
 > Source basis: `engine/src/config.rs`, `config/garnet-fas.toml`, `config/games.toml`, `engine/src/ipc/server.rs`, `android/.../FasModels.kt` (**v3.2.0**).
 > **Schema Additions (`v3.2.0`, `#[serde(default)]` backward-compatible):** `macro_orch.walt_presets` (`gaming`, `balanced`, `eco` — allowlisted keys `up_rate_limit_us`, `down_rate_limit_us`, `hispeed_load`, `hispeed_freq`, `pl`) and `macro_orch.ufs_read_ahead_kb` (default `512`, clamped `128..=2048`).
 > **Validation Note:** `config.rs` (`load_config`/`load_games`) still performs **no** range validation or clamping on disk load. In **v3.1.0**, IPC mutation handlers (`ipc/server.rs:764-781, 810-846, 967-986`) **do** validate bounds & finiteness (see §3).

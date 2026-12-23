@@ -1,4 +1,6 @@
-# Development & Build Guide — Garnet FAS (`v4.1.0`)
+# Development & Build Guide — Garnet FAS (`v4.2.0` dev)
+
+> **Version note:** Covers the current `v4.2.0` working tree (`versionCode = 420`, unreleased local development build; latest published GitHub release is `v4.1.0`). Documentation index: [docs/README.md](docs/README.md).
 
 ## Host Prerequisites
 
@@ -7,7 +9,7 @@
 - JDK 17+ & Gradle 9.1.0
 - Python 3.10+
 
-## `v4.1.0` Release Verification Workflow
+## `v4.2.0` Release Verification Workflow
 
 ### 1. Rust Engine & Static Checks
 ```powershell
@@ -37,16 +39,16 @@ python tools/package_release.py
 ```
 
 Outputs are generated in `releases/` (gitignored, published via GitHub Releases):
-- `GarnetFAS-Manager-v4.1.0.apk`
-- `GarnetFAS-KernelSU-v4.1.0.zip`
+- `GarnetFAS-Manager-v4.2.0.apk`
+- `GarnetFAS-KernelSU-v4.2.0.zip`
 - `GarnetFAS-Source.zip`
-- `manifest-v4.1.0.json`
-- `SHA256SUMS-v4.1.0.txt`
+- `manifest-v4.2.0.json`
+- `SHA256SUMS-v4.2.0.txt`
 
 `tools/package_release.py` automatically verifies:
-- Matching `version` / `versionCode` across `module/module.prop` and `android/app/build.gradle.kts` (`410`).
+- Matching `version` / `versionCode` across `module/module.prop` and `android/app/build.gradle.kts` (`420`).
 - Valid ELF `e_machine` headers (`0xB7` AArch64 for `bin/garnet-fasd`, `0xF7` BPF for `ebpf/frame_uprobe.o`).
-- Clean source archive hygiene (excludes `.git`, `.agents`, `target`, `build`, `releases`, `*.patch`, `*.apk`, `*.zip`, `*.pftrace`, `local.properties`).
+- Clean source archive hygiene (excludes `.git`, `.agents`, `target`, `build`, `releases`, `backups`, `benchmarks`, `*.log`, `*.patch`, `*.apk`, `*.zip`, `*.pftrace`, `local.properties`).
 - Git provenance (`git_head`, `git_dirty`) and SHA-256 checksums.
 
 ## Offline Verification vs Physical-Device Validation

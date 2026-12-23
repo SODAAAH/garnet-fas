@@ -216,37 +216,37 @@ fun SystemScreen(
                 }
                 if (mc != null) {
                     CapabilityReadOnlyRow(
-                        name = "WALT scheduling",
+                        name = "CPU scheduling optimization",
                         status = if (mc.walt_available) "Live" else "Unsupported",
                         detail = if (mc.walt_available) "${mc.walt_tunables.size} tunable(s) discovered" else "No writable walt/* tunables"
                     )
                     CapabilityReadOnlyRow(
-                        name = "UFS read-ahead",
+                        name = "Storage optimization",
                         status = if (mc.ufs_read_ahead_paths.isNotEmpty()) "Live" else "Unsupported",
                         detail = "${mc.ufs_read_ahead_paths.size} queue node(s)"
                     )
                     CapabilityReadOnlyRow(
-                        name = "KGSL GPU floor",
+                        name = "GPU frequency floor",
                         status = if (mc.kgsl.kgsl_floor_available) "Live" else "Unsupported",
                         detail = if (mc.kgsl.kgsl_floor_available) "${mc.kgsl.available_frequencies_hz.size} frequency steps" else mc.kgsl.reason.ifBlank { "Unavailable" }
                     )
                     CapabilityReadOnlyRow(
-                        name = "Background cgroup limiter",
+                        name = "Background app CPU limits",
                         status = if (mc.bg_contention_file != null) "Live" else "Unsupported",
                         detail = mc.bg_contention_file ?: "Node not discovered"
                     )
                     CapabilityReadOnlyRow(
-                        name = "ANGLE driver",
+                        name = "ANGLE graphics driver",
                         status = if (mc.angle_driver_available) "Live" else "Unsupported",
                         detail = mc.angle_reason.ifBlank { "Probe pending" }
                     )
                     CapabilityReadOnlyRow(
-                        name = "HWUI renderer override",
+                        name = "Global renderer override",
                         status = if (mc.hwui_override_supported) "Live" else "Unsupported",
                         detail = "resetprop=${if (mc.resetprop_available) "found" else "missing"} · ${mc.hwui_reason.ifBlank { "global launch-time override" }}"
                     )
                     CapabilityReadOnlyRow(
-                        name = "GameManager downscale",
+                        name = "Render resolution scaling",
                         status = if (mc.gamemanager_downscale_available) "Live" else "Unsupported",
                         detail = mc.gamemanager_reason.ifBlank { "Probe pending" }
                     )
@@ -329,7 +329,7 @@ fun SystemScreen(
                         )
                         if (js.error_safe_mode) {
                             Text(
-                                text = "ErrorSafeMode: ${js.error_safe_reason ?: "automatic restore needs attention"}",
+                                text = "Safe mode — recovery needs attention: ${js.error_safe_reason ?: "automatic restore needs attention"}",
                                 fontSize = 11.sp,
                                 color = c.accentText
                             )

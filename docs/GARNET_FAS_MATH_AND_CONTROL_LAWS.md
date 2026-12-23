@@ -1,5 +1,7 @@
 # GARNET FAS — Mathematical Reference & Control Laws (v3.1.2)
 
+> **HISTORICAL DOCUMENT — Original version: `v3.1.2` (2026-12-19).** Preserved for technical review of the `v3.1.2` equations only. Do **not** treat as current operating instructions or assume every threshold matches `v4.1.0` / `v4.2.0`. See [docs/README.md](README.md) for current guides.
+
 > Every equation below is transcribed from executable source code in `garnet-fas/engine/src/` and `perf-lab/garnet_perf_lab/` at **v3.1.2** (`9cd9323`). Textbook formulas **not** used by the code are excluded or contrasted. Worked examples use SM7435 (`garnet`) defaults; assumed inputs are labeled `[assumed]`.
 
 ---

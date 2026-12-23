@@ -607,11 +607,11 @@ class FasStateArchitectureTest {
 
         val monOnly = resolver.resolve(true, activeSnap.copy(operating_mode = OperatingMode.MONITORING_ONLY))
         assertEquals(android.service.quicksettings.Tile.STATE_INACTIVE, monOnly.state)
-        assertEquals("Watch Only", monOnly.subtitle)
+        assertEquals("Monitor Only", monOnly.subtitle)
 
         val tierMon = resolver.resolve(true, activeSnap.copy(activation_tier = ActivationTier.MONITOR_ONLY))
         assertEquals(android.service.quicksettings.Tile.STATE_INACTIVE, tierMon.state)
-        assertEquals("Watch Only", tierMon.subtitle)
+        assertEquals("Monitor Only", tierMon.subtitle)
 
         // Manual (Controlled) and Autonomous (Standalone) active states
         val manual = resolver.resolve(true, activeSnap.copy(activation_tier = ActivationTier.CONTROLLED))

@@ -1,5 +1,7 @@
 # GARNET FAS — Master Technical Reference
 
+> **HISTORICAL DOCUMENT — Original version: `v3.1.2` (2026-12-19).** Preserved for engineering traceability only. Do **not** use as current operating instructions for `v4.1.0` / `v4.2.0` (AZenith coexistence was removed in `v4.0.0`). See [docs/README.md](README.md) for current guides.
+
 > **Audit Baseline:** Repository `garnet-fas/` at **v3.1.2** (`versionCode=312`, git commit `9cd9323`), audited read-only offline on 2026-12-19 (delta updated from `v3.0.3` → `v3.0.5` → `v3.1.2`, incorporating the 37.66-min `v3.0.3` live soak test `benchmarks/soak_1h_20261219_121706/`).
 > **Evidence Legend:** **Implemented** (executable code exists) · **Tested** (automated test executes behavior) · **Mock-verified** (synthetic fixtures / closures / temp files only) · **ROM-dependent** (depends on Android/OEM userspace) · **Hardware-dependent** (requires physical POCO X6 5G `garnet` validation) · **Unsupported** (intentionally locked/unavailable) · **Library-only / Pending v3.2** (probed or helper code only; UI disabled in v3.1.0) · **Unverified** (insufficient evidence).
 

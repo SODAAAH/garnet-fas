@@ -1,4 +1,6 @@
-# Safety & Resource Protection Policy — Garnet FAS (`v4.1.0`)
+# Safety & Resource Protection Policy — Garnet FAS (`v4.2.0` dev)
+
+> **Version note:** Matches the current `v4.2.0` working tree (latest published GitHub release: `v4.1.0`). All hard prohibitions below also apply to `v4.0.0` and `v4.1.0`.
 
 ## 1. Hard Prohibitions
 
@@ -19,6 +21,8 @@ Garnet FAS **never**:
 - **Fail-Closed CPU Pressure Gate:** Coarse utilization heuristics cannot produce CPU-bound escalation; verified `schedstat` and `/proc/pressure/cpu` delta evidence is required.
 - **GameManager Fail-Closed Restoration:** Full outer AOSP bracket validation, flat `Current mode` parsing, explicit `Use Angle: false` preservation, unknown-active-mode broad-reset blocking, and crash-durable transaction directory sync.
 - **Permanently Locked/Excluded:** Display Saturation Override (`enable_saturation_override = false`), Smart Charge Guard (`charge_hold_enabled = false`), Thermal Stage 2 (`stage2_supported = false`), and Lite Mode Max-Freq Cap.
+- **Promotion-Only Thread Priority (`v4.2.0` dev):** Optional Tier 1 thread-priority tuning raises only `SCHED_OTHER` threads worse than `nice -6` and leaves threads already at higher priority (such as `-10`, `-8`, `-7`, `-6`) untouched.
+- **Capability-Gated Opt-In Assists (`v4.2.0` dev):** Big-core CPU assist (`allow_core_ctl_min_cpus`) and GPU frequency assist (`allow_gpu_min_freq`) stay `false` by default and refuse to enable when hardware support is missing.
 
 ## 3. Crash-Consistent Two-Phase Recovery Journal (`recovery_journal.json`)
 

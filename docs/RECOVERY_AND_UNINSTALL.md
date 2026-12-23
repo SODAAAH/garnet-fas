@@ -1,25 +1,25 @@
-# Recovery & Uninstall Guide — Garnet FAS (`v4.1.0`)
+# Recovery & Uninstall Guide — Garnet FAS
 
-## Directories
+> **Applies to:** `v4.1.0` (latest published release) and `v4.2.0` (current working tree).
 
-- **KernelSU Module Install Directory (`id=garnet_fas`):** `/data/adb/modules/garnet_fas`
-- **Runtime Data, Config & Recovery Directory:** `/data/adb/garnet-fas`
+## Emergency Safe Disable (Recommended First Step)
 
-## Emergency Safe Disable
-
-1. **From Garnet FAS Manager:** Open **System** → tap **Safe Disable & Restore Controls**. `garnet-fasd` immediately restores tracked per-task `uclamp.min` (`tracked_tids`), `macro_orch/` state, and journaled sysfs/cgroup/setting baselines from `recovery_journal.json`, and switches to `DISABLED`.
-2. **From KernelSU Next Manager:** Disable **Garnet FAS** (creates `/data/adb/modules/garnet_fas/disable`) and reboot.
-3. **Crash / `SIGKILL` Recovery:** On boot, unexpected crash, or uninstall, `garnet-fasd --restore-backup` runs idempotent two-phase recovery for `/data/adb/garnet-fas/run/recovery_journal.json` (`schema_version = 4`, preserving `recovery_journal.v3.bak` on migration) and read-only cleanup for legacy `overrides_backup.json`. Prior-boot and prior-instance `EphemeralThread` entries are retired without writes (single-daemon-lifetime scope). A corrupt, future-version, or failed journal enters **`ErrorSafeMode`**, preserves the file on disk for diagnostics, and halts actuation without blind writes.
-4. **GameManager Transaction Recovery:** Incomplete `90% → 100%` GameManager downscale restorations persist durably under `/data/adb/garnet-fas/run/gm_transactions` and re-verify safely on startup.
-5. **Migration Failure Safety:** If config migration fails during boot in `service.sh`, daemon launch is blocked so an unmigrated config cannot run.
-6. **Automatic Bootloop Protection:** Two consecutive failed boots before `sys.boot_completed=1` trigger `post-fs-data.sh` to create `/data/adb/modules/garnet_fas/disable`.
+1. **From the Manager app:** Open **System** → tap **Safe Disable & Restore Controls**. Garnet FAS restores all tracked settings to their original values and turns itself off (`DISABLED`).
+2. **From KernelSU Next Manager:** Disable **Garnet FAS** and reboot.
 
 ## Complete Uninstall
 
-1. In **KernelSU Next Manager**, mark **Garnet FAS** for removal and reboot.
-2. `uninstall.sh` executes in order:
-   - Stops the `service.sh` supervisor PID first (verified via `/proc/$pid/cmdline`) so it cannot respawn, then stops `garnet-fasd` cleanly (`SIGTERM`, then `SIGKILL` after bounded wait, cmdline-verified).
-   - Runs `--restore-backup` to restore captured baselines safely.
-   - Checks `/data/adb/garnet-fas/manager_owned`: **only** if this module originally installed `com.garnet.fas.manager`, removes it via `pm uninstall com.garnet.fas.manager` when PackageManager is ready. User-installed Manager APKs are preserved.
-   - Removes `/data/data/com.garnet.fas.manager/files/ipc.token` and `/data/adb/garnet-fas`.
-3. System thermal services (`mi_thermald`, QTI thermal HAL) and SELinux remain untouched.
+1. Open **KernelSU Next Manager**.
+2. Mark **Garnet FAS** for removal and **Reboot**.
+3. On reboot, the uninstaller stops the service cleanly, restores any captured original settings, removes the Manager app **only** if the module originally installed it, and cleans up runtime files.
+4. Built-in thermal protection (`mi_thermald`, QTI thermal HAL) and SELinux (`Enforcing`) are never disabled or altered.
+
+## Advanced Recovery Mechanics
+
+- **KernelSU module directory (`id=garnet_fas`):** `/data/adb/modules/garnet_fas`
+- **Runtime data, config & recovery directory:** `/data/adb/garnet-fas`
+- **Crash / `SIGKILL` recovery:** On boot, unexpected crash, or uninstall, `garnet-fasd --restore-backup` runs idempotent two-phase recovery on `/data/adb/garnet-fas/run/recovery_journal.json` (`schema_version = 4`, keeping `recovery_journal.v3.bak` on migration) and read-only cleanup for legacy `overrides_backup.json`. Stale prior-boot / prior-instance `EphemeralThread` entries are retired without writes. A corrupt, future-version, or failed journal enters **Safe mode — recovery needs attention** (`ErrorSafeMode`), preserves the file for diagnostics, and halts boosting without blind writes.
+- **GameManager transaction recovery:** Incomplete `90% → 100%` resolution-scale restorations persist under `/data/adb/garnet-fas/run/gm_transactions` and re-verify on startup.
+- **Migration failure safety:** If config migration fails during boot in `service.sh`, daemon launch is blocked so an unmigrated config cannot run.
+- **Automatic bootloop protection:** Two consecutive incomplete boots before `sys.boot_completed=1` cause `post-fs-data.sh` to create `/data/adb/modules/garnet_fas/disable`.
+- **Uninstall order:** `uninstall.sh` stops the `service.sh` supervisor PID first (verified via `/proc/$pid/cmdline`), then stops `garnet-fasd` (`SIGTERM`, then `SIGKILL` after bounded wait), runs `--restore-backup`, removes `com.garnet.fas.manager` only when `/data/adb/garnet-fas/manager_owned` exists, and deletes `/data/data/com.garnet.fas.manager/files/ipc.token` and `/data/adb/garnet-fas`.

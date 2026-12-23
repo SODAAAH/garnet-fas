@@ -1,5 +1,7 @@
 # GARNET FAS Manager v3.2.1 — Source Verification and Skill Audit
 
+> **HISTORICAL DOCUMENT — Original version: Manager `v3.2.1` (2026-12-20).** Preserved as a historical verification record only. Do **not** use as current operating instructions (`v4.1.0` / `v4.2.0` use a 5-tab layout including History & Export). See [docs/README.md](README.md) for current guides.
+
 ## 1. Release Identity and Scope
 
 - Product: GARNET FAS Manager

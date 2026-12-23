@@ -54,7 +54,7 @@ object FasTileStateResolver {
                 Tile.STATE_INACTIVE to "Off"
             snapshot.operating_mode == OperatingMode.MONITORING_ONLY ||
                 snapshot.activation_tier == ActivationTier.MONITOR_ONLY ->
-                Tile.STATE_INACTIVE to "Watch Only"
+                Tile.STATE_INACTIVE to "Monitor Only"
             snapshot.activation_tier == ActivationTier.CONTROLLED ->
                 Tile.STATE_ACTIVE to "Manual"
             else -> Tile.STATE_ACTIVE to "Standalone"

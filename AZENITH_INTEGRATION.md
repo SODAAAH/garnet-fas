@@ -1,6 +1,6 @@
 # AZenith Integration & Standalone Ownership (`v3.2.0` — Historical Archive)
 
-> **Archived / Removed in `v4.0.0`:** All AZenith runtime integration, `OwnershipMode`, adapters, shell probes, config sections, and Manager UI cards were **completely removed** in Garnet FAS `v4.0.0`. Garnet FAS `v4.0.0+` and `v4.1.0` run **100% standalone**. This file is preserved solely as historical pre-`v4.0.0` documentation.
+> **HISTORICAL / ARCHIVED — Original version: `v3.2.0` (2026-12-20). Removed in `v4.0.0`.** All AZenith runtime integration, `OwnershipMode`, adapters, shell probes, config sections, and Manager UI cards were completely removed in Garnet FAS `v4.0.0`. Garnet FAS runs **100% standalone**. Do **not** use this document as current setup or operating instructions.
 
 **Target AZenith Release (Coexistence Reference):** `5.3 (2049-56aa3446-Stellars-Beta)` (`zx.azenith`, `/data/adb/modules/AZenith`)
 

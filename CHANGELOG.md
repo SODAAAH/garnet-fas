@@ -1,5 +1,40 @@
 # Changelog — Garnet FAS
 
+All notable changes to Garnet FAS are recorded here.
+Latest published GitHub release: **`v4.1.0`**. Changes under **Unreleased** are in the working tree targeting **`v4.2.0`** (`versionCode = 420`) and have **not yet been tagged or published**.
+
+## Unreleased
+
+Targeting **v4.2.0** (Engine `garnet-fasd` `4.2.0`, Manager `4.2.0` / `versionCode = 420`, KernelSU module `v4.2.0`). A local release candidate exists in `releases/` (`manifest-v4.2.0.json`, `git_dirty: true`) pending live physical-device validation. All safety prohibitions and opt-in defaults remain unchanged.
+
+### Added
+- **Capability-gated CPU and GPU assist controls (opt-in):** Added **Big-core CPU assist (opt-in)** and **GPU frequency assist (opt-in)** toggles in the Manager **Tune** tab with live status, utilization, frequency, requested/applied values, and blocking reasons. Both default to `false`, and the new authenticated `set_adaptive_assists` IPC command refuses to enable them on unsupported hardware.
+- **Controlled standalone benchmark plans:** Added [docs/V420_BENCHMARK_PLANS.md](docs/V420_BENCHMARK_PLANS.md) covering separate CPU-bound, GPU-bound, and normal MLBB test workflows.
+- **Documentation index:** Added [docs/README.md](docs/README.md) organizing every repository document by audience (Users, Developers, Technical Reviewers & Historical Records), version, and current status.
+
+### Changed
+- **Standalone A/B/C/D benchmark tooling:** Updated `tools/run_abcd_benchmark.py` and `perf-lab/garnet_perf_lab/analyzer.py` for standalone baseline/monitor/CPU/assist comparisons with per-actuator flags (`--big-core-assist`, `--gpu-assist`), `--shuffle` counterbalancing, and automatic original-config restoration.
+- **Clearer Manager UI wording:** Standardized user-facing labels across **Monitor**, **Tune**, **Games**, **Session Detail**, **System**, and the Quick Settings tile (for example, *Boost behavior*, *Advanced frame monitoring*, *CPU scheduling optimization*, *Storage optimization*, *CPU Usage & Load*, *FPS History*, and *Safe mode — recovery needs attention*) without changing app behavior, IPC contracts, or config keys.
+- **Honest graphics renderer and priority notes:** Clarified in the UI and docs that the global Android HWUI override (`debug.hwui.renderer`) does **not** change native Unity renderers like MLBB, and that optional Tier 1 thread-priority tuning is strictly promotion-only.
+
+### Fixed
+- **Prevented lowering already-high game thread priority:** Fixed optional Tier 1 thread-priority tuning so threads already running above `nice -6` (such as MLBB `RenderThread` at `nice -10`) are left untouched with zero unnecessary writes or journal entries (`-10`/`-8`/`-7`/`-6` preserved; `-5`/`0`/`5` may be raised to `-6`).
+- **Prevented false journal ownership entries:** Fixed the recovery journal so a previously `Restored` setting whose live value already matches the target (such as `policy4/walt/hispeed_load = 85`) performs no write and stays `Restored` instead of falsely marking itself `Owned` with no confirmed value.
+- **Prevented unnamed hot threads from impersonating Tier 1 threads:** Capped dynamically promoted unnamed hot threads (such as `Thread-4567`) strictly at **Tier 2** so only verified engine-anchored threads (`UnityMain`, `RenderThread`) occupy Tier 1.
+- **Flagged contradictory battery readings:** Added `BatteryPowerDirection::Inconsistent` (`"inconsistent"`) when `battery_status` disagrees with the `current_now` sign (for example, `"Charging"` with positive µA). Contradictory readings are excluded from thermal power-budget heuristics and shown honestly in the Manager (`--` / `Check`).
+
+### Improved
+- **Verified boost read-back reporting:** The engine now reads back `uclamp.min` from the kernel immediately after applying it and reports `verified_uclamp_min`, `verified_uclamp_tids`, `uclamp_readback_failed`, timestamps, per-thread request/verification details, and explicit status/reason/applied values for GPU and big-core assists.
+
+### Removed
+- **Dead configuration flag:** Removed unused `enable_profile_notifications` from the default config (existing older TOML files remain backward-compatible).
+
+### Documentation
+- **Clearer version honesty:** Distinguished the latest published GitHub release (`v4.1.0`) from the unreleased `v4.2.0` working tree across `README.md`, `SAFETY.md`, `ARCHITECTURE.md`, `DEVELOPMENT.md`, and `docs/*.md`.
+- **Reorganized user guides:** Moved low-level paths, migration mechanics, and uninstall order into Advanced sections in [docs/INSTALLATION.md](docs/INSTALLATION.md) and [docs/RECOVERY_AND_UNINSTALL.md](docs/RECOVERY_AND_UNINSTALL.md).
+- **Labeled historical records:** Added clear **HISTORICAL** banners (with original version, date, and non-current warning) to older `v3.x` / `v4.0.0` audits, technical references, and removed AZenith integration records without altering original findings or `BENCHMARKS.md`.
+- **Changelog standards:** Documented the mandatory `Unreleased` and clear bug-fix changelog rules in `AGENTS.md`.
+
 ## v4.1.0 (2026-12-23) — Session History, Export, Identification UX & Share Fix
 
 Standalone release for Engine (`garnet-fasd` `v4.1.0`), Manager (`v4.1.0`, `versionCode = 410`), and KernelSU module (`v4.1.0`). Builds on the `v4.0.0` standalone engine with local session recording, history browsing, header-aware identification, and on-device ZIP export/sharing (no ADB required).

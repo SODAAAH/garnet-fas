@@ -1,5 +1,7 @@
 # GARNET FAS — Recovery Journal, Ownership, Supervision & Failure Modes (v3.1.2)
 
+> **HISTORICAL DOCUMENT — Original version: `v3.1.2` (2026-12-19).** Preserved for engineering traceability only. Do **not** use as current recovery instructions (`v3.2.2+` upgraded the journal to `schema_version = 4` and `v4.0.0+` removed AZenith ownership modes). See [RECOVERY_AND_UNINSTALL.md](RECOVERY_AND_UNINSTALL.md) for current instructions.
+
 > Source basis: `engine/src/journal.rs` (959 L), `engine/src/arbiter.rs` (603 L), `engine/src/az_enith/adapter.rs` (308 L), `engine/src/controller/profile_fsm.rs` (161 L), `engine/src/main.rs` (1,396 L), `module/*.sh` (**v3.1.2**, `9cd9323`).
 > **Runtime Wiring Note:** `journal.rs` runtime hooks remain deferred to `v3.2.0`. `main.rs:147` calls `JournalManager::open_or_safe_mode` (does **not** run `recover_journal_file` or pass `journal_mgr` to live writers). Live CPU/GPU/`core_ctl` overrides use in-memory `SysfsSnapshotGuard` + legacy `overrides_backup.json` (`arbiter.rs:107-176`).
 

@@ -1,5 +1,7 @@
 # AZenith Technical Analysis & Integration Strategy
 
+> **HISTORICAL DOCUMENT (Pre-`v4.0.0`).** AZenith integration was completely removed in Garnet FAS `v4.0.0`. Garnet FAS runs 100% standalone. Preserved for engineering history only.
+
 **Reference:** `https://github.com/Liliya2727/AZenith` + On-device `AZenith 5.3 (2049-56aa3446-Stellars-Beta)`
 
 ## 1. Architecture Observed on Device

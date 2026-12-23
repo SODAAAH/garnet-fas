@@ -469,7 +469,7 @@ fun GamesScreen(
                             Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
                                 Text("Do Not Disturb", fontSize = 13.sp, color = c.textPrimary)
                                 Text(
-                                    "Sets zen_mode=1 only when currently off; restores on focus loss.",
+                                    "Turns on DND only when currently off; restores when you leave the game.",
                                     fontSize = 11.sp,
                                     color = c.textMuted
                                 )
@@ -497,7 +497,7 @@ fun GamesScreen(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Text("Render resolution (GameManager)", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = c.textPrimary)
+                                Text("Render resolution scaling", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = c.textPrimary)
                                 StatusBadge(
                                     text = if (gmOk) "Live" else "Unsupported",
                                     fg = if (gmOk) c.statusStableText else c.textMuted,

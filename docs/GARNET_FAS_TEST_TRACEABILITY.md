@@ -1,5 +1,7 @@
 # GARNET FAS — Test Traceability, Perf Lab & Verification Matrix (v3.1.2)
 
+> **HISTORICAL DOCUMENT — Original version: `v3.1.2` (2026-12-19).** Preserved as a historical test snapshot only. Current test counts and validation status are tracked in [README.md](../README.md) and [CHANGELOG.md](../CHANGELOG.md). Do **not** use as current operating instructions.
+
 > Complete offline inspection of `engine/tests/engine_tests.rs` (**4,344 lines**, **48 `#[test]`**, **0 `#[ignore]`**) and `perf-lab/tests/test_perf_lab.py` (**373 lines**, **10 tests**). All tests are host/mock-only (zero live syscalls or real `/sys`/`dumpsys`/`settings`/`setprop`).
 
 ---

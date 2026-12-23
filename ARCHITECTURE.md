@@ -1,8 +1,10 @@
-# Garnet FAS — System Architecture (`v4.1.0`)
+# Garnet FAS — System Architecture (`v4.2.0` dev)
+
+> **Version note:** Matches the current `v4.2.0` working tree (latest published GitHub release: `v4.1.0`). Full documentation index: [docs/README.md](docs/README.md).
 
 ## 1. Design Philosophy
 
-`v4.1.0` runs the **100% standalone** closed-loop ADPF micro-scheduler with a dual-plane eBPF fast-plane submission window, runtime CPU-pressure gating (`/proc/<pid>/task/<tid>/schedstat` + `/proc/pressure/cpu`), multi-PID game-family tracking, decoupled `ThermalSupervisor` + undebounced Emergency Brake, live `JournalManager` (`recovery_journal.json` v4), fail-closed GameManager restoration, and full **Session History, Identification & Export** inside the 5-tab Android Manager.
+`v4.2.0` runs the **100% standalone** closed-loop ADPF micro-scheduler with a dual-plane eBPF fast-plane submission window, runtime CPU-pressure gating (`/proc/<pid>/task/<tid>/schedstat` + `/proc/pressure/cpu`), multi-PID game-family tracking, decoupled `ThermalSupervisor` + undebounced Emergency Brake, live `JournalManager` (`recovery_journal.json` v4), fail-closed GameManager restoration, and full **Session History, Identification & Export** inside the 5-tab Android Manager.
 
 ## 2. System Diagram
 
@@ -13,7 +15,7 @@
 +------------------------------------+------------------------------------+
                                      | Authenticated IPC (Unix / Loopback TCP)
 +------------------------------------v------------------------------------+
-|                    garnet-fasd v4.1.0 (Rust Daemon)                     |
+|                    garnet-fasd v4.2.0 (Rust Daemon)                     |
 |      Supervised by service.sh (fail-closed migration + ErrorSafeMode)   |
 |                                                                         |
 |  +-----------------+  +--------------------+  +----------------------+  |

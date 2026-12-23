@@ -375,7 +375,7 @@ fun PerformanceScreen(
                         color = c.textPrimary
                     )
                     Text(
-                        text = "Boost style, frame sensor, kernel tunables, global renderer, and custom parameters",
+                        text = "Boost behavior, frame monitoring, optional system tuning, and custom settings",
                         fontSize = 11.sp,
                         color = c.textMuted
                     )
@@ -410,12 +410,12 @@ fun PerformanceScreen(
                         .testTag("tune_advanced_content"),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    Text("Boost style (control law)", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = c.textPrimary)
-                    Text("PID reacts smoothly to frame drops; Discrete Steps uses fixed boost levels. Live.", fontSize = 11.sp, color = c.textMuted)
+                    Text("Boost behavior", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = c.textPrimary)
+                    Text("Smooth adapts gradually to frame drops; Fixed Steps uses preset boost levels.", fontSize = 11.sp, color = c.textMuted)
                     SegmentedStrip(
                         options = listOf(
-                            ControlLawMode.ADPF_PID to "PID (Smooth)",
-                            ControlLawMode.DISCRETE_TIERS to "Discrete Steps"
+                            ControlLawMode.ADPF_PID to "Smooth (PID)",
+                            ControlLawMode.DISCRETE_TIERS to "Fixed Steps"
                         ),
                         selected = controlMode,
                         enabled = controlsEnabled,
@@ -428,12 +428,12 @@ fun PerformanceScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                            Text("Fast frame sensor (eBPF)", fontSize = 13.sp, color = c.textPrimary)
+                            Text("Advanced frame monitoring", fontSize = 13.sp, color = c.textPrimary)
                             val ebpfSub = when {
-                                snap?.observer_backend == "dual_plane_ebpf" -> "Active: eBPF uprobe"
-                                !snap?.ebpf_fallback_reason.isNullOrBlank() -> "Fallback active: ${snap?.ebpf_fallback_reason}"
-                                ebpfEnabled -> "Enabled (falls back to SurfaceFlinger if unavailable)"
-                                else -> "Disabled (using SurfaceFlinger)"
+                                snap?.observer_backend == "dual_plane_ebpf" -> "Active: Direct frame monitoring"
+                                !snap?.ebpf_fallback_reason.isNullOrBlank() -> "Alternative monitoring active: ${snap?.ebpf_fallback_reason}"
+                                ebpfEnabled -> "Enabled (uses alternative frame-monitoring method if unavailable)"
+                                else -> "Disabled (using standard frame monitoring)"
                             }
                             Text(ebpfSub, fontSize = 11.sp, color = c.textMuted)
                         }
@@ -459,9 +459,9 @@ fun PerformanceScreen(
                     }
 
                     AdvancedToggleRow(
-                        title = "WALT scheduling control",
-                        subtitle = if (waltOk) "Live (journaled). Applies probed WALT presets and releases on thermal limit."
-                        else "Unavailable: no writable walt/* tunables on active CPU governor.",
+                        title = "CPU scheduling optimization",
+                        subtitle = if (waltOk) "Live (auto-restored). Adjusts supported scheduler settings and releases on thermal limit."
+                        else "Unavailable: no writable scheduler tunables on active CPU governor.",
                         statusLabel = if (waltOk) "Live" else "Unsupported",
                         checked = macroCfg.enable_walt_tuning,
                         enabled = macroUnlocked && waltOk,
@@ -469,9 +469,9 @@ fun PerformanceScreen(
                     )
 
                     AdvancedToggleRow(
-                        title = "UFS read-ahead tuning",
-                        subtitle = if (ufsOk) "Live during Gaming (journaled). ${macroCaps?.ufs_read_ahead_paths?.size ?: 0} queue node(s)."
-                        else "Unavailable: no writable UFS read_ahead_kb nodes detected.",
+                        title = "Storage optimization",
+                        subtitle = if (ufsOk) "Live during Gaming (auto-restored). Adjusts read-ahead on ${macroCaps?.ufs_read_ahead_paths?.size ?: 0} storage queue(s)."
+                        else "Unavailable: no writable storage read-ahead controls detected.",
                         statusLabel = if (ufsOk) "Live" else "Unsupported",
                         checked = macroCfg.enable_ufs_tuning,
                         enabled = macroUnlocked && ufsOk,
@@ -479,8 +479,8 @@ fun PerformanceScreen(
                     )
 
                     AdvancedToggleRow(
-                        title = "Game-file preload",
-                        subtitle = "Advisory (posix_fadvise WILLNEED, up to 256 MiB / 15% free RAM). Advised: $advisedMib MiB.",
+                        title = "Game file preloading",
+                        subtitle = "Advisory cache warm-up (up to 256 MiB / 15% free RAM). Advised: $advisedMib MiB.",
                         statusLabel = "Partial",
                         checked = macroCfg.enable_game_preload,
                         enabled = macroUnlocked,
@@ -488,9 +488,9 @@ fun PerformanceScreen(
                     )
 
                     AdvancedToggleRow(
-                        title = "Background cgroup management",
-                        subtitle = if (bgOk) "Live during Gaming (journaled). 50% proportional reduction on background CPU share."
-                        else "Unavailable: background cgroup weight/shares node not found.",
+                        title = "Background app CPU limits",
+                        subtitle = if (bgOk) "Live during Gaming (auto-restored). Reduces background apps' CPU share by 50%."
+                        else "Unavailable: background CPU share control not found.",
                         statusLabel = if (bgOk) "Live" else "Unsupported",
                         checked = macroCfg.enable_bg_contention_mgmt,
                         enabled = macroUnlocked && bgOk,
@@ -498,8 +498,8 @@ fun PerformanceScreen(
                     )
 
                     AdvancedToggleRow(
-                        title = "Tier 1 game-thread priority",
-                        subtitle = "Live (journaled). Sets nice -6 and BE/0 ioprio on SCHED_OTHER Tier 1 threads.",
+                        title = "Main game-thread priority",
+                        subtitle = "Live (auto-restored). Adjusts priority on eligible main game threads.",
                         statusLabel = "Live",
                         checked = macroCfg.enable_thread_priority,
                         enabled = macroUnlocked,
@@ -513,7 +513,7 @@ fun PerformanceScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "HWUI graphics renderer (global)",
+                                text = "Global app graphics renderer",
                                 fontSize = 13.sp,
                                 color = if (hwuiOk) c.textPrimary else c.textSecondary
                             )

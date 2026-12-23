@@ -1,5 +1,7 @@
 # GARNET FAS v3.2.2 — Read-Only Engine & Telemetry Audit
 
+> **HISTORICAL DOCUMENT — Original version: `v3.2.2` (2026-12-20).** Preserved as a historical engineering audit only. Most findings were addressed in `v3.2.2`–`v4.2.0`. Do **not** use as current operating instructions. See [docs/README.md](README.md) for current guides.
+
 - **Scope:** Read-only source audit against the 105-minute MLBB session findings (`session_com_mobile_legends_1797760457894`, `6,328.211 s` wall clock, `7,010` CSV samples, `678,516` accepted frame intervals, `garnet-fasd.log`).
 - **Baseline:** Manager `v3.2.1` (`versionCode = 321`, `android/app/build.gradle.kts:15-16`); Engine `garnet-fasd v3.2.0` (`engine/Cargo.toml:3`, `engine/src/main.rs:52`).
 - **Target:** POCO X6 5G (`garnet`, SM7435), Android 16 (LunarisAOSP), Linux 5.10 GKI.

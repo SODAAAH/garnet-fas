@@ -1,5 +1,7 @@
 # AZenith Audit Report
 
+> **HISTORICAL DOCUMENT (2026-12-12) — Pre-`v4.0.0` research only.** AZenith integration was completely removed in Garnet FAS `v4.0.0`. Garnet FAS runs 100% standalone. Do **not** use as current setup instructions.
+
 **Classification:** VERIFIED
 
 ## 1. Installed Release & Processes

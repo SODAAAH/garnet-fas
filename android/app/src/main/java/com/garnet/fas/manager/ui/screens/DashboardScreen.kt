@@ -382,11 +382,11 @@ fun DashboardScreen(
         if (snap != null) {
             item {
                 val srcLabel = when (snap.observer_backend.ifBlank { snap.frame.observer_backend }) {
-                    "dual_plane_ebpf" -> "eBPF uprobe"
-                    "surfaceflinger_timestats" -> "SurfaceFlinger"
+                    "dual_plane_ebpf" -> "Advanced monitor"
+                    "surfaceflinger_timestats" -> "Standard monitor"
                     else -> when (snap.frame.source) {
-                        FrameSourceKind.SURFACE_FLINGER_PRESENTATION -> "SurfaceFlinger"
-                        FrameSourceKind.EBPF_QUEUE_BUFFER_SUBMISSION -> "eBPF uprobe"
+                        FrameSourceKind.SURFACE_FLINGER_PRESENTATION -> "Standard monitor"
+                        FrameSourceKind.EBPF_QUEUE_BUFFER_SUBMISSION -> "Advanced monitor"
                         FrameSourceKind.SYNTHETIC_TEST -> "Test data"
                         FrameSourceKind.UNAVAILABLE -> "Unavailable"
                     }
