@@ -407,10 +407,33 @@ where
     )
 }
 
+use std::collections::{BTreeMap, HashSet};
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+pub const GM_TX_SCHEMA_VERSION: u32 = 1;
+pub const DEFAULT_GM_TX_DIR: &str = "/data/adb/garnet-fas/run/gm_transactions";
+
+/// Parsed state for a single GameManager mode block (keyed by normalized mode ID).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DumpsysModeEntry {
+    pub mode: String,
+    pub downscale: Option<String>,
+    pub fps: Option<String>,
+    pub use_angle: Option<bool>,
+    pub loading_boost_duration: Option<i64>,
+    pub unpreservable_fields: Vec<String>,
+}
+
 /// Complete parsed custom GameManager state from `dumpsys game` for a single package.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// Individual mode blocks are stored separately in `modes` so a clean mode never hides
+/// an active downscale or unrelated setting in another mode.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DumpsysCustomGameState {
     pub active_mode: Option<String>,
+    pub modes: BTreeMap<String, DumpsysModeEntry>,
+    /// Legacy flat convenience mirror when a package section has top-level fields without a mode ID.
     pub downscale: Option<String>,
     pub fps: Option<String>,
     pub use_angle: Option<bool>,
@@ -421,17 +444,51 @@ pub struct DumpsysCustomGameState {
 
 impl DumpsysCustomGameState {
     pub fn has_active_downscale(&self) -> bool {
-        self.downscale.is_some()
+        self.downscale.is_some() || self.modes.values().any(|m| m.downscale.is_some())
+    }
+
+    pub fn effective_fps(&self) -> Option<&str> {
+        if let Some(m) = self.modes.get("custom").and_then(|m| m.fps.as_deref()) {
+            return Some(m);
+        }
+        if let Some(f) = self.fps.as_deref() {
+            return Some(f);
+        }
+        self.modes.values().find_map(|m| m.fps.as_deref())
     }
 
     pub fn has_unpreservable_settings(&self) -> bool {
-        !self.unpreservable_fields.is_empty()
+        if !self.unpreservable_fields.is_empty()
             || self.use_angle == Some(true)
             || self.loading_boost_duration.is_some()
-            || matches!(
-                self.active_mode.as_deref(),
-                Some(m) if !matches!(m, "standard" | "performance" | "battery" | "custom")
-            )
+        {
+            return true;
+        }
+        if matches!(
+            self.active_mode.as_deref(),
+            Some(m) if !matches!(m, "standard" | "performance" | "battery" | "custom")
+        ) {
+            return true;
+        }
+        for (mode_id, entry) in &self.modes {
+            if !matches!(
+                mode_id.as_str(),
+                "standard" | "performance" | "battery" | "custom"
+            ) {
+                return true;
+            }
+            if !entry.unpreservable_fields.is_empty()
+                || entry.use_angle == Some(true)
+                || entry.loading_boost_duration.is_some()
+            {
+                return true;
+            }
+            // If multiple distinct modes carry FPS overrides, broad reset cannot reapply per-mode FPS unambiguously.
+            if entry.fps.is_some() && mode_id != "custom" {
+                return true;
+            }
+        }
+        false
     }
 
     pub fn unpreservable_summary(&self) -> Vec<String> {
@@ -447,7 +504,44 @@ impl DumpsysCustomGameState {
                 out.push(format!("active_mode={}", m));
             }
         }
+        for (mode_id, entry) in &self.modes {
+            if !matches!(
+                mode_id.as_str(),
+                "standard" | "performance" | "battery" | "custom"
+            ) {
+                out.push(format!("mode={}", mode_id));
+            }
+            for f in &entry.unpreservable_fields {
+                out.push(format!("{}:{}", mode_id, f));
+            }
+            if entry.use_angle == Some(true) {
+                out.push(format!("{}:useAngle=true", mode_id));
+            }
+            if let Some(d) = entry.loading_boost_duration {
+                out.push(format!("{}:loadingBoostDuration={}", mode_id, d));
+            }
+            if entry.fps.is_some() && mode_id != "custom" {
+                out.push(format!("{}:fps={}", mode_id, entry.fps.as_deref().unwrap_or("")));
+            }
+        }
         out
+    }
+
+    fn has_any_non_clean_content(&self) -> bool {
+        self.has_active_downscale()
+            || self.effective_fps().is_some()
+            || self.use_angle == Some(true)
+            || self.loading_boost_duration.is_some()
+            || !self.unpreservable_fields.is_empty()
+            || !matches!(self.active_mode.as_deref(), None | Some("standard"))
+            || self.modes.iter().any(|(id, m)| {
+                id != "standard"
+                    || m.downscale.is_some()
+                    || m.fps.is_some()
+                    || m.use_angle == Some(true)
+                    || m.loading_boost_duration.is_some()
+                    || !m.unpreservable_fields.is_empty()
+            })
     }
 }
 
@@ -460,6 +554,28 @@ pub enum GameManagerReadback {
     Unknown(String),
 }
 
+/// Durable transaction phase persisted BEFORE executing any GameManager mutation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GmTxPhase {
+    PendingReset,
+    NarrowDisabling,
+    FallbackResetting,
+    VerifyingPreservation,
+    UnknownCorrupt,
+}
+
+/// Crash-durable per-package GameManager reset transaction record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GameManagerTxRecord {
+    pub schema_version: u32,
+    pub package: String,
+    pub phase: GmTxPhase,
+    pub expected_snapshot: Option<DumpsysCustomGameState>,
+    #[serde(default)]
+    pub last_reason: Option<String>,
+}
+
 /// Outcome of reverting a package's GameManager downscale back to `100%` (native).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DownscaleRevertOutcome {
@@ -467,10 +583,156 @@ pub enum DownscaleRevertOutcome {
     BlockedUnpreservable {
         reason: String,
         fields: Vec<String>,
+        expected: Option<DumpsysCustomGameState>,
     },
     PendingRetry {
         reason: String,
+        expected: Option<DumpsysCustomGameState>,
     },
+}
+
+/// Injectable durability seam for per-package GameManager transaction files.
+pub trait GmTxOps {
+    fn write_atomic_tx(
+        &mut self,
+        dir: &Path,
+        pkg: &str,
+        record: &GameManagerTxRecord,
+    ) -> Result<(), String>;
+    fn load_tx(&mut self, dir: &Path, pkg: &str) -> Result<Option<GameManagerTxRecord>, String>;
+    fn list_tx_packages(&mut self, dir: &Path) -> Result<Vec<String>, String>;
+    fn remove_tx(&mut self, dir: &Path, pkg: &str) -> Result<(), String>;
+}
+
+pub fn sync_parent_dir(dir: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        let df = File::open(dir).map_err(|e| format!("open dir {} for fsync: {}", dir.display(), e))?;
+        df.sync_all()
+            .map_err(|e| format!("fsync dir {}: {}", dir.display(), e))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
+    Ok(())
+}
+
+pub fn gm_tx_file_path(dir: &Path, pkg: &str) -> PathBuf {
+    dir.join(format!("{}.tx.json", pkg))
+}
+
+/// Production filesystem implementation of `GmTxOps` with write -> file `sync_all()` -> atomic rename -> parent dir sync.
+#[derive(Debug, Default)]
+pub struct RealGmTxOps;
+
+impl GmTxOps for RealGmTxOps {
+    fn write_atomic_tx(
+        &mut self,
+        dir: &Path,
+        pkg: &str,
+        record: &GameManagerTxRecord,
+    ) -> Result<(), String> {
+        let safe_pkg = sanitize_package_name(pkg)?;
+        if record.schema_version != GM_TX_SCHEMA_VERSION || record.package != safe_pkg {
+            return Err(format!(
+                "Refusing invalid GameManager tx record (schema={}, pkg={})",
+                record.schema_version, record.package
+            ));
+        }
+        fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {}", dir.display(), e))?;
+        let final_path = gm_tx_file_path(dir, safe_pkg);
+        let tmp_path = dir.join(format!("{}.tx.tmp.{}", safe_pkg, std::process::id()));
+        let bytes = serde_json::to_vec_pretty(record)
+            .map_err(|e| format!("serialize tx {}: {}", safe_pkg, e))?;
+        {
+            let mut f = File::create(&tmp_path)
+                .map_err(|e| format!("create tmp tx {}: {}", tmp_path.display(), e))?;
+            f.write_all(&bytes)
+                .map_err(|e| format!("write tmp tx {}: {}", tmp_path.display(), e))?;
+            f.sync_all()
+                .map_err(|e| format!("sync tmp tx {}: {}", tmp_path.display(), e))?;
+        }
+        fs::rename(&tmp_path, &final_path).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            format!(
+                "rename tx {} -> {}: {}",
+                tmp_path.display(),
+                final_path.display(),
+                e
+            )
+        })?;
+        sync_parent_dir(dir)?;
+        Ok(())
+    }
+
+    fn load_tx(&mut self, dir: &Path, pkg: &str) -> Result<Option<GameManagerTxRecord>, String> {
+        let safe_pkg = sanitize_package_name(pkg)?;
+        let path = gm_tx_file_path(dir, safe_pkg);
+        let raw = match fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("read tx {}: {}", path.display(), e)),
+        };
+        let rec: GameManagerTxRecord = serde_json::from_str(&raw)
+            .map_err(|e| format!("corrupt tx {}: {}", path.display(), e))?;
+        if rec.schema_version != GM_TX_SCHEMA_VERSION {
+            return Err(format!(
+                "unsupported tx schema_version {} (expected {}) in {}",
+                rec.schema_version,
+                GM_TX_SCHEMA_VERSION,
+                path.display()
+            ));
+        }
+        if rec.package != safe_pkg {
+            return Err(format!(
+                "mismatched tx package '{}' (expected '{}') in {}",
+                rec.package,
+                safe_pkg,
+                path.display()
+            ));
+        }
+        if rec.phase == GmTxPhase::UnknownCorrupt || rec.expected_snapshot.is_none() {
+            return Err(format!(
+                "tx {} has no recoverable expected snapshot (phase={:?})",
+                path.display(),
+                rec.phase
+            ));
+        }
+        Ok(Some(rec))
+    }
+
+    fn list_tx_packages(&mut self, dir: &Path) -> Result<Vec<String>, String> {
+        let entries = match fs::read_dir(dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(format!("read_dir {}: {}", dir.display(), e)),
+        };
+        let mut pkgs = Vec::new();
+        for ent in entries.flatten() {
+            let name = ent.file_name().to_string_lossy().to_string();
+            if let Some(pkg) = name.strip_suffix(".tx.json") {
+                if !pkg.is_empty() {
+                    pkgs.push(pkg.to_string());
+                }
+            }
+        }
+        pkgs.sort();
+        Ok(pkgs)
+    }
+
+    fn remove_tx(&mut self, dir: &Path, pkg: &str) -> Result<(), String> {
+        let safe_pkg = sanitize_package_name(pkg)?;
+        let path = gm_tx_file_path(dir, safe_pkg);
+        match fs::remove_file(&path) {
+            Ok(()) => {
+                sync_parent_dir(dir)?;
+                Ok(())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("remove tx {}: {}", path.display(), e)),
+        }
+    }
 }
 
 /// Read-only live `dumpsys game` query. Never calls `wm size`, `wm density`, or `am force-stop`.
@@ -487,7 +749,10 @@ pub fn gm_dump_real(package: &str) -> Result<String, String> {
 }
 
 fn is_exact_pkg_match(candidate: &str, target_pkg: &str) -> bool {
-    candidate.trim().trim_matches(|c| c == '[' || c == ']' || c == ',' || c == ':') == target_pkg
+    candidate
+        .trim()
+        .trim_matches(|c| c == '[' || c == ']' || c == ',' || c == ':')
+        == target_pkg
 }
 
 fn parse_normalized_downscale_field(val: &str) -> Result<Option<String>, String> {
@@ -512,8 +777,25 @@ fn parse_normalized_downscale_field(val: &str) -> Result<Option<String>, String>
     }
 }
 
-fn parse_dumpsys_kv_entry(
-    state: &mut DumpsysCustomGameState,
+fn set_checked<T: PartialEq + std::fmt::Debug>(
+    slot: &mut Option<T>,
+    seen: &mut HashSet<String>,
+    key: &str,
+    new_val: Option<T>,
+) -> Result<(), String> {
+    if !seen.insert(key.to_string()) && *slot != new_val {
+        return Err(format!(
+            "conflicting duplicate field '{}' (existing={:?}, new={:?})",
+            key, slot, new_val
+        ));
+    }
+    *slot = new_val;
+    Ok(())
+}
+
+fn parse_dumpsys_kv_into_mode(
+    entry: &mut DumpsysModeEntry,
+    seen: &mut HashSet<String>,
     raw_key: &str,
     raw_val: &str,
 ) -> Result<(), String> {
@@ -525,16 +807,21 @@ fn parse_dumpsys_kv_entry(
             if norm.is_empty() {
                 return Err("malformed empty mode field".to_string());
             }
-            if state.active_mode.is_none() || norm == "custom" {
-                state.active_mode = Some(norm);
-            }
+            let mut opt = if entry.mode.is_empty() {
+                None
+            } else {
+                Some(entry.mode.clone())
+            };
+            set_checked(&mut opt, seen, "mode", Some(norm.clone()))?;
+            entry.mode = norm;
         }
         "scaling" | "downscale" | "downscalefactor" => {
-            state.downscale = parse_normalized_downscale_field(v)?;
+            let parsed = parse_normalized_downscale_field(v)?;
+            set_checked(&mut entry.downscale, seen, "scaling", parsed)?;
         }
         "fps" => {
-            if v.is_empty() || v == "0" || v == "-1" || v.eq_ignore_ascii_case("none") {
-                state.fps = None;
+            let parsed = if v.is_empty() || v == "0" || v == "-1" || v.eq_ignore_ascii_case("none") {
+                None
             } else {
                 let n = v
                     .parse::<u32>()
@@ -542,40 +829,107 @@ fn parse_dumpsys_kv_entry(
                 if n == 0 || n > 240 {
                     return Err(format!("out-of-range fps field '{}'", v));
                 }
-                state.fps = Some(n.to_string());
-            }
+                Some(n.to_string())
+            };
+            set_checked(&mut entry.fps, seen, "fps", parsed)?;
         }
         "use angle" | "useangle" => {
-            if v.eq_ignore_ascii_case("true") {
-                state.use_angle = Some(true);
+            let parsed = if v.eq_ignore_ascii_case("true") {
+                Some(true)
             } else if v.eq_ignore_ascii_case("false") {
-                state.use_angle = Some(false);
+                Some(false)
             } else {
                 return Err(format!("malformed useAngle field '{}'", v));
-            }
+            };
+            set_checked(&mut entry.use_angle, seen, "use_angle", parsed)?;
         }
         "loading boost duration" | "loadingboostduration" => {
             let n = v
                 .parse::<i64>()
                 .map_err(|_| format!("malformed loadingBoostDuration '{}'", v))?;
-            if n > 0 {
-                state.loading_boost_duration = Some(n);
-            }
+            let parsed = (n > 0).then_some(n);
+            set_checked(
+                &mut entry.loading_boost_duration,
+                seen,
+                "loading_boost_duration",
+                parsed,
+            )?;
         }
         other => {
             if !other.is_empty() {
-                state
-                    .unpreservable_fields
-                    .push(format!("{}={}", raw_key.trim(), v));
+                let pair = format!("{}={}", raw_key.trim(), v);
+                if !entry.unpreservable_fields.contains(&pair) {
+                    entry.unpreservable_fields.push(pair);
+                }
             }
         }
     }
     Ok(())
 }
 
+/// Extracts the inner content of a strictly balanced `{...}` block starting at the first `{` in `s`.
+/// Rejects unclosed or unmatched braces.
+fn extract_balanced_brace_inner(s: &str) -> Result<&str, String> {
+    let Some(start) = s.find('{') else {
+        return Err("missing opening '{'".to_string());
+    };
+    let mut depth = 0usize;
+    for (idx, ch) in s[start..].char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    // Reject stray trailing '}' after the top-level block closes.
+                    if s[start + idx + 1..].contains('}') {
+                        return Err("unmatched extra '}'".to_string());
+                    }
+                    return Ok(&s[start + 1..start + idx]);
+                }
+            }
+            _ => {}
+        }
+    }
+    Err("truncated/unclosed '{' block".to_string())
+}
+
+/// Extracts top-level balanced `[...]` blocks from `s`, failing on any unclosed/unmatched bracket.
+fn extract_balanced_bracket_blocks(s: &str) -> Result<Vec<&str>, String> {
+    let mut blocks = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '[' => {
+                if depth == 0 {
+                    start = idx + 1;
+                }
+                depth += 1;
+            }
+            ']' => {
+                if depth == 0 {
+                    return Err("unmatched closing ']'".to_string());
+                }
+                depth -= 1;
+                if depth == 0 {
+                    blocks.push(&s[start..idx]);
+                }
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return Err("truncated/unclosed '[' block".to_string());
+    }
+    Ok(blocks)
+}
+
 /// Parses live `dumpsys game` output strictly for `package` into `KnownClean` / `KnownOverride` / `Unknown`.
-/// Supports Android 14–16 AOSP `[Name:<pkg> ... Modes: {4=[Game Mode:4,Scaling:0.9,Use Angle:false,Fps:60,Loading Boost Duration:-1]}]`
-/// and structured `pkg` sections with `key: value` / `key=value` fields.
+/// - Captures complete multiline indented package sections (`<pkg>:` followed by indented lines).
+/// - Never treats a bare header-only `<pkg>:` line as `KnownClean`.
+/// - Requires strictly balanced `{...}` and `[...]` delimiters.
+/// - Rejects duplicate/conflicting fields within the same entry.
+/// - Stores each `Modes` block independently keyed by mode ID so no mode hides another's downscale.
 pub fn parse_dumpsys_game_readback(package: &str, raw_output: &str) -> GameManagerReadback {
     let trimmed = raw_output.trim();
     if trimmed.is_empty() {
@@ -592,13 +946,15 @@ pub fn parse_dumpsys_game_readback(package: &str, raw_output: &str) -> GameManag
         ));
     }
 
-    // Collect exact package sections.
-    let mut matched_lines: Vec<&str> = Vec::new();
+    // Collect complete package sections (header line + any following indented continuation lines).
     let lines: Vec<&str> = raw_output.lines().collect();
+    let mut sections: Vec<String> = Vec::new();
     let mut i = 0;
     while i < lines.len() {
-        let line = lines[i].trim();
+        let raw_line = lines[i];
+        let line = raw_line.trim();
         let ll = line.to_ascii_lowercase();
+        let is_indented = raw_line.starts_with(' ') || raw_line.starts_with('\t');
         let is_aosp_name = if let Some(idx) = ll.find("name:") {
             let rest = &line[idx + 5..];
             let pkg_tok = rest
@@ -610,115 +966,193 @@ pub fn parse_dumpsys_game_readback(package: &str, raw_output: &str) -> GameManag
         } else {
             false
         };
-        let is_header = is_aosp_name
-            || (line.starts_with(package)
-                && line[package.len()..]
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c == ':' || c == ' ' || c == ']' || c == '\t'));
+        let is_header = !is_indented
+            && (is_aosp_name
+                || (line.starts_with(package)
+                    && line[package.len()..]
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c == ':' || c == ' ' || c == ']' || c == '\t')))
+            || (is_indented && is_aosp_name);
+
         if is_header {
-            matched_lines.push(line);
+            let base_indent = raw_line.len() - raw_line.trim_start().len();
+            let mut sec_lines = vec![line.to_string()];
+            let mut j = i + 1;
+            while j < lines.len() {
+                let next_raw = lines[j];
+                let next_trim = next_raw.trim();
+                if next_trim.is_empty() {
+                    break;
+                }
+                let next_indent = next_raw.len() - next_raw.trim_start().len();
+                if next_indent > base_indent {
+                    sec_lines.push(next_trim.to_string());
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            sections.push(sec_lines.join("\n"));
+            i = j;
+            continue;
         }
         i += 1;
     }
 
-    if matched_lines.is_empty() {
+    if sections.is_empty() {
         return GameManagerReadback::Unknown(format!(
             "missing package section for '{}' in dumpsys game output",
             package
         ));
     }
-    if matched_lines.len() > 1 {
+    if sections.len() > 1 {
         return GameManagerReadback::Unknown(format!(
             "ambiguous duplicate sections ({}) for '{}' in dumpsys game output",
-            matched_lines.len(),
+            sections.len(),
             package
         ));
     }
 
-    let section = matched_lines[0];
+    let section = &sections[0];
     let mut state = DumpsysCustomGameState::default();
 
-    // Parse active mode if present before Modes: {...}
+    // Check top-level balanced delimiters across the whole section first.
     let sl = section.to_ascii_lowercase();
     if let Some(cm_idx) = sl.find("current mode:") {
         let rest = &section[cm_idx + "current mode:".len()..];
         let tok = rest
-            .split([',', ' ', ']'])
+            .split([',', ' ', ']', '\n', '\r'])
             .find(|s| !s.is_empty())
             .unwrap_or("");
-        if !tok.is_empty() {
-            state.active_mode = Some(normalize_gamemanager_mode(tok));
+        if tok.is_empty() {
+            return GameManagerReadback::Unknown("malformed empty Current mode".to_string());
         }
+        state.active_mode = Some(normalize_gamemanager_mode(tok));
     }
 
-    // Extract inner mode config block if `Modes:` is present
-    let config_slice = if let Some(m_idx) = sl.find("modes:") {
-        let after = &section[m_idx + 6..].trim();
-        if let Some(b_start) = after.find('{') {
-            let b_end = after.rfind('}').unwrap_or(after.len());
-            after[b_start + 1..b_end].trim()
-        } else {
-            after
+    // Parse AOSP `Modes: { ... }` format if present.
+    if let Some(m_idx) = sl.find("modes:") {
+        let after = section[m_idx + 6..].trim();
+        if !after.contains('{') {
+            return GameManagerReadback::Unknown(format!(
+                "malformed Modes section missing '{{' for '{}'",
+                package
+            ));
         }
-    } else {
-        section
-    };
+        let inner = match extract_balanced_brace_inner(after) {
+            Ok(s) => s.trim(),
+            Err(e) => {
+                return GameManagerReadback::Unknown(format!(
+                    "malformed Modes block for '{}': {}",
+                    package, e
+                ))
+            }
+        };
+        if inner.is_empty() {
+            if matches!(state.active_mode.as_deref(), None | Some("standard")) {
+                return GameManagerReadback::KnownClean;
+            }
+            return GameManagerReadback::KnownOverride(state);
+        }
+        let blocks = match extract_balanced_bracket_blocks(inner) {
+            Ok(b) => b,
+            Err(e) => {
+                return GameManagerReadback::Unknown(format!(
+                    "malformed mode bracket block for '{}': {}",
+                    package, e
+                ))
+            }
+        };
+        if blocks.is_empty() {
+            return GameManagerReadback::Unknown(format!(
+                "unrecognized non-empty Modes block for '{}'",
+                package
+            ));
+        }
+        for block in blocks {
+            let mut mode_entry = DumpsysModeEntry::default();
+            let mut seen = HashSet::new();
+            for part in block.split(',') {
+                let p = part.trim();
+                if p.is_empty() {
+                    continue;
+                }
+                let Some((k, v)) = p.split_once(':').or_else(|| p.split_once('=')) else {
+                    return GameManagerReadback::Unknown(format!(
+                        "malformed field '{}' in dumpsys game output for '{}'",
+                        p, package
+                    ));
+                };
+                if let Err(e) = parse_dumpsys_kv_into_mode(&mut mode_entry, &mut seen, k, v) {
+                    return GameManagerReadback::Unknown(e);
+                }
+            }
+            if mode_entry.mode.is_empty() {
+                return GameManagerReadback::Unknown(format!(
+                    "mode entry missing Game Mode id for '{}'",
+                    package
+                ));
+            }
+            let key = mode_entry.mode.clone();
+            if let Some(existing) = state.modes.get(&key) {
+                if existing != &mode_entry {
+                    return GameManagerReadback::Unknown(format!(
+                        "conflicting duplicate mode entry '{}' for '{}'",
+                        key, package
+                    ));
+                }
+            } else {
+                state.modes.insert(key, mode_entry);
+            }
+        }
 
-    // If `Modes: {}` (empty) or explicit `no override` / `none`, it is KnownClean.
-    let cl = config_slice.to_ascii_lowercase();
-    if config_slice.is_empty() || cl == "none" || cl == "no overrides" || cl == "default" {
+        // Mirror custom/single-mode convenience fields cleanly (without hiding other modes!).
+        if let Some(custom) = state.modes.get("custom") {
+            state.downscale = custom.downscale.clone();
+            state.fps = custom.fps.clone();
+            state.use_angle = custom.use_angle;
+            state.loading_boost_duration = custom.loading_boost_duration;
+            state.unpreservable_fields = custom.unpreservable_fields.clone();
+        }
+        return if state.has_any_non_clean_content() {
+            GameManagerReadback::KnownOverride(state)
+        } else {
+            GameManagerReadback::KnownClean
+        };
+    }
+
+    // Multiline or flat `<pkg>: ...` format (reject bare header-only `<pkg>:`!).
+    if section.contains('{') || section.contains('}') {
+        return GameManagerReadback::Unknown(format!(
+            "unrecognized braced dumpsys game format for '{}'",
+            package
+        ));
+    }
+    let body_raw = if let Some(after_colon) = section
+        .strip_prefix(package)
+        .and_then(|s| s.strip_prefix(':'))
+    {
+        after_colon.trim()
+    } else {
+        section.trim()
+    };
+    if body_raw.is_empty() {
+        return GameManagerReadback::Unknown(format!(
+            "header-only incomplete package section for '{}'",
+            package
+        ));
+    }
+    let bl = body_raw.to_ascii_lowercase();
+    if bl == "none" || bl == "no overrides" || bl == "default" || bl == "clean" {
         return GameManagerReadback::KnownClean;
     }
 
-    // Parse any `[...]` mode entry blocks (AOSP format) or flat comma-separated key:val / key=val.
-    let mut parsed_any_field = false;
-    let mut rest = config_slice;
-    let mut saw_bracket_blocks = false;
-    while let Some(open) = rest.find('[') {
-        let Some(close) = rest[open..].find(']') else {
-            return GameManagerReadback::Unknown(format!(
-                "malformed unclosed '[' in dumpsys game output for '{}'",
-                package
-            ));
-        };
-        saw_bracket_blocks = true;
-        let inner = &rest[open + 1..open + close];
-        for part in inner.split(',') {
-            let p = part.trim();
-            if p.is_empty() {
-                continue;
-            }
-            let kv = p.split_once(':').or_else(|| p.split_once('='));
-            let Some((k, v)) = kv else {
-                return GameManagerReadback::Unknown(format!(
-                    "malformed field '{}' in dumpsys game output for '{}'",
-                    p, package
-                ));
-            };
-            if let Err(e) = parse_dumpsys_kv_entry(&mut state, k, v) {
-                return GameManagerReadback::Unknown(e);
-            }
-            parsed_any_field = true;
-        }
-        rest = &rest[open + close + 1..];
-    }
-
-    if !saw_bracket_blocks {
-        // Strip leading `[Name:<pkg>` / `<pkg>:` prefix when parsing flat format
-        let flat = if let Some(after_colon) = config_slice
-            .strip_prefix(package)
-            .and_then(|s| s.strip_prefix(':'))
-        {
-            after_colon.trim()
-        } else {
-            config_slice.trim()
-        };
-        let fl = flat.to_ascii_lowercase();
-        if flat.is_empty() || fl == "none" || fl == "clean" || fl == "default" {
-            return GameManagerReadback::KnownClean;
-        }
-        for part in flat.split(',') {
+    let mut flat_entry = DumpsysModeEntry::default();
+    let mut seen = HashSet::new();
+    let mut parsed_any = false;
+    for raw_line in body_raw.lines() {
+        for part in raw_line.split(',') {
             let p = part.trim().trim_matches(|c| c == '[' || c == ']');
             if p.is_empty() {
                 continue;
@@ -727,37 +1161,40 @@ pub fn parse_dumpsys_game_readback(package: &str, raw_output: &str) -> GameManag
             if pl.starts_with("name:") || pl.starts_with("current mode:") {
                 continue;
             }
-            let kv = p.split_once('=').or_else(|| p.split_once(':'));
-            let Some((k, v)) = kv else {
+            let Some((k, v)) = p.split_once('=').or_else(|| p.split_once(':')) else {
                 return GameManagerReadback::Unknown(format!(
                     "unsupported or malformed field '{}' in dumpsys game output for '{}'",
                     p, package
                 ));
             };
-            if let Err(e) = parse_dumpsys_kv_entry(&mut state, k, v) {
+            if let Err(e) = parse_dumpsys_kv_into_mode(&mut flat_entry, &mut seen, k, v) {
                 return GameManagerReadback::Unknown(e);
             }
-            parsed_any_field = true;
+            parsed_any = true;
         }
     }
-
-    if !parsed_any_field && state.active_mode.is_none() {
+    if !parsed_any && state.active_mode.is_none() {
         return GameManagerReadback::Unknown(format!(
             "unrecognized dumpsys game format for '{}'",
             package
         ));
     }
+    if !flat_entry.mode.is_empty() {
+        if state.active_mode.is_none() {
+            state.active_mode = Some(flat_entry.mode.clone());
+        }
+        state.modes.insert(flat_entry.mode.clone(), flat_entry.clone());
+    }
+    state.downscale = flat_entry.downscale;
+    state.fps = flat_entry.fps;
+    state.use_angle = flat_entry.use_angle;
+    state.loading_boost_duration = flat_entry.loading_boost_duration;
+    state.unpreservable_fields = flat_entry.unpreservable_fields;
 
-    if state.downscale.is_none()
-        && state.fps.is_none()
-        && state.use_angle != Some(true)
-        && state.loading_boost_duration.is_none()
-        && state.unpreservable_fields.is_empty()
-        && matches!(state.active_mode.as_deref(), None | Some("standard"))
-    {
-        GameManagerReadback::KnownClean
-    } else {
+    if state.has_any_non_clean_content() {
         GameManagerReadback::KnownOverride(state)
+    } else {
+        GameManagerReadback::KnownClean
     }
 }
 
@@ -783,33 +1220,79 @@ pub fn build_gamemanager_disable_downscale_args(
     Ok(args)
 }
 
-fn verify_preserved_after_disable(
+/// Builds `cmd game set --fps <fps> <pkg>` args (WITHOUT `--downscale disable`) for fallback reapply.
+pub fn build_gamemanager_reapply_fps_args(package: &str, fps: &str) -> Result<Vec<String>, String> {
+    let pkg = sanitize_package_name(package)?;
+    if fps.trim().is_empty() {
+        return Err("empty preserved fps value".to_string());
+    }
+    Ok(vec![
+        "game".to_string(),
+        "set".to_string(),
+        "--fps".to_string(),
+        fps.trim().to_string(),
+        pkg.to_string(),
+    ])
+}
+
+/// Checks whether `post` confirms native downscale (`None`) AND preserves EVERY field from `orig`
+/// (including `active_mode` for `standard`, `performance`, `battery`, and `custom` across BOTH
+/// `KnownClean` and `KnownOverride` branches).
+pub fn verify_preserved_after_disable(
     orig: &DumpsysCustomGameState,
     post: &GameManagerReadback,
 ) -> Result<(), String> {
+    let check_mode = |post_mode: Option<&str>| -> Result<(), String> {
+        if let Some(ref exp_m) = orig.active_mode {
+            match post_mode {
+                Some(got) if got == exp_m.as_str() => Ok(()),
+                Some(got) => Err(format!(
+                    "preserved active_mode mismatch (expected '{}', live '{}')",
+                    exp_m, got
+                )),
+                None if exp_m == "standard" => Ok(()),
+                None => Err(format!(
+                    "preserved active_mode '{}' missing after reset",
+                    exp_m
+                )),
+            }
+        } else {
+            Ok(())
+        }
+    };
+
     match post {
         GameManagerReadback::KnownClean => {
-            if orig.fps.is_some()
+            if orig.effective_fps().is_some()
                 || orig.use_angle == Some(true)
                 || orig.loading_boost_duration.is_some()
                 || !orig.unpreservable_fields.is_empty()
+                || orig.modes.values().any(|m| {
+                    m.fps.is_some()
+                        || m.use_angle == Some(true)
+                        || m.loading_boost_duration.is_some()
+                        || !m.unpreservable_fields.is_empty()
+                })
             {
-                Err("preserved unrelated GameManager setting vanished after reset".to_string())
-            } else {
-                Ok(())
+                return Err("preserved unrelated GameManager setting vanished after reset".to_string());
             }
+            check_mode(Some("standard"))
         }
         GameManagerReadback::KnownOverride(p) => {
             if p.has_active_downscale() {
                 return Err(format!(
                     "downscaleFactor still active after reset ({:?})",
                     p.downscale
+                        .as_deref()
+                        .or_else(|| p.modes.values().find_map(|m| m.downscale.as_deref()))
                 ));
             }
-            if p.fps != orig.fps {
+            check_mode(p.active_mode.as_deref())?;
+            if p.effective_fps() != orig.effective_fps() {
                 return Err(format!(
                     "preserved fps mismatch (expected {:?}, live {:?})",
-                    orig.fps, p.fps
+                    orig.effective_fps(),
+                    p.effective_fps()
                 ));
             }
             if orig.use_angle == Some(true) && p.use_angle != Some(true) {
@@ -825,13 +1308,29 @@ fn verify_preserved_after_disable(
             {
                 return Err("preserved custom field mismatch after reset".to_string());
             }
-            if let Some(ref m) = orig.active_mode {
-                if m != "standard" && m != "custom" && p.active_mode.as_deref() != Some(m.as_str())
+            // Verify every unrelated mode entry with non-downscale settings survived intact.
+            for (mode_id, exp_entry) in &orig.modes {
+                if exp_entry.fps.is_some()
+                    || exp_entry.use_angle == Some(true)
+                    || exp_entry.loading_boost_duration.is_some()
+                    || !exp_entry.unpreservable_fields.is_empty()
                 {
-                    return Err(format!(
-                        "preserved game mode mismatch (expected '{}', live {:?})",
-                        m, p.active_mode
-                    ));
+                    let Some(got_entry) = p.modes.get(mode_id) else {
+                        return Err(format!(
+                            "preserved mode entry '{}' missing after reset",
+                            mode_id
+                        ));
+                    };
+                    if got_entry.fps != exp_entry.fps
+                        || got_entry.use_angle != exp_entry.use_angle
+                        || got_entry.loading_boost_duration != exp_entry.loading_boost_duration
+                        || got_entry.unpreservable_fields != exp_entry.unpreservable_fields
+                    {
+                        return Err(format!(
+                            "preserved mode '{}' fields mismatch after reset",
+                            mode_id
+                        ));
+                    }
                 }
             }
             Ok(())
@@ -840,14 +1339,50 @@ fn verify_preserved_after_disable(
     }
 }
 
-/// Safely reverts `package` downscale back to `100%` native:
-/// - `KnownClean` -> `CleanVerified` (zero writes).
-/// - `Unknown` -> `PendingRetry` (never treated as clean!).
-/// - Narrow `cmd game set --downscale disable [--fps <fps>] <pkg>` tried first with readback verify.
-/// - Fallback `cmd game reset <pkg>` ONLY runs if all unrelated custom settings can be safely
-///   reapplied and verified via readback; otherwise returns `BlockedUnpreservable` without resetting.
-pub fn revert_gamemanager_downscale_to_native_with_ops<FDump, FExec>(
+fn preserved_fields_still_intact(
+    orig: &DumpsysCustomGameState,
+    post: &GameManagerReadback,
+) -> bool {
+    let GameManagerReadback::KnownOverride(p) = post else {
+        return false;
+    };
+    if p.effective_fps() != orig.effective_fps() {
+        return false;
+    }
+    if orig.active_mode.is_some() && p.active_mode != orig.active_mode {
+        return false;
+    }
+    if orig.use_angle == Some(true) && p.use_angle != Some(true) {
+        return false;
+    }
+    if orig.loading_boost_duration.is_some()
+        && p.loading_boost_duration != orig.loading_boost_duration
+    {
+        return false;
+    }
+    if !orig.unpreservable_fields.is_empty() && p.unpreservable_fields != orig.unpreservable_fields
+    {
+        return false;
+    }
+    true
+}
+
+/// Crash-durable, preservation-checked GameManager `100%` revert procedure:
+/// - **Invariant:** NO GameManager mutation command executes until the durable transaction record
+///   containing `expected_snapshot` is atomically written + synced to `tx_dir`.
+/// - Retries with an existing `expected_snapshot` NEVER short-circuit to `CleanVerified` merely
+///   because downscale is gone — every preserved field (`fps`, `active_mode`, etc.) is verified.
+/// - If narrow `cmd game set --downscale disable` exits `0` but readback still shows active
+///   downscale (with preserved fields intact), falls through to Safe Fallback Preconditions +
+///   `cmd game reset <pkg>` + `cmd game set --fps <fps>` (no `--downscale disable`) + mode reapply.
+/// - Removes the transaction record ONLY after full readback verification succeeds; if removal
+///   fails, returns `PendingRetry` so the record is safely re-verified next startup.
+#[allow(clippy::too_many_arguments)]
+pub fn revert_gamemanager_downscale_to_native_with_tx<FDump, FExec>(
     package: &str,
+    tx_dir: &Path,
+    tx_ops: &mut dyn GmTxOps,
+    in_memory_expected: Option<&DumpsysCustomGameState>,
     mut dump_game_fn: FDump,
     mut exec_cmd_fn: FExec,
 ) -> DownscaleRevertOutcome
@@ -857,89 +1392,262 @@ where
 {
     let pkg = match sanitize_package_name(package) {
         Ok(p) => p,
-        Err(e) => return DownscaleRevertOutcome::PendingRetry { reason: e },
-    };
-
-    let raw = match dump_game_fn(pkg) {
-        Ok(s) => s,
         Err(e) => {
             return DownscaleRevertOutcome::PendingRetry {
-                reason: format!("dumpsys game failed for {}: {}", pkg, e),
+                reason: e,
+                expected: in_memory_expected.cloned(),
             }
         }
     };
 
-    let orig = match parse_dumpsys_game_readback(pkg, &raw) {
-        GameManagerReadback::KnownClean => return DownscaleRevertOutcome::CleanVerified,
-        GameManagerReadback::Unknown(reason) => {
-            return DownscaleRevertOutcome::PendingRetry { reason }
-        }
-        GameManagerReadback::KnownOverride(st) => {
-            if !st.has_active_downscale() {
-                return DownscaleRevertOutcome::CleanVerified;
-            }
-            st
+    // 0. Load any persisted crash-recovery transaction record BEFORE inspecting/mutating live state.
+    let durable_tx = match tx_ops.load_tx(tx_dir, pkg) {
+        Ok(opt) => opt,
+        Err(e) => {
+            // Corrupt / unsupported schema / mismatched package -> Unknown, NO reset, NO clean cache.
+            return DownscaleRevertOutcome::PendingRetry {
+                reason: format!("Unknown/corrupt GameManager tx for {}: {}", pkg, e),
+                expected: None,
+            };
         }
     };
+
+    let live_raw = match dump_game_fn(pkg) {
+        Ok(s) => s,
+        Err(e) => {
+            let exp = durable_tx
+                .and_then(|t| t.expected_snapshot)
+                .or_else(|| in_memory_expected.cloned());
+            return DownscaleRevertOutcome::PendingRetry {
+                reason: format!("dumpsys game failed for {}: {}", pkg, e),
+                expected: exp,
+            };
+        }
+    };
+    let live_rb = parse_dumpsys_game_readback(pkg, &live_raw);
+
+    let finish_verified = |tx_ops: &mut dyn GmTxOps, exp: DumpsysCustomGameState| {
+        if let Err(e) = tx_ops.remove_tx(tx_dir, pkg) {
+            return DownscaleRevertOutcome::PendingRetry {
+                reason: format!("tx removal failed after verification on {}: {}", pkg, e),
+                expected: Some(exp),
+            };
+        }
+        DownscaleRevertOutcome::CleanVerified
+    };
+
+    // Resolve authoritative expected snapshot: durable tx -> in-memory expected -> live readback.
+    let had_prior_expected = durable_tx.is_some() || in_memory_expected.is_some();
+    let orig = if let Some(tx) = durable_tx {
+        match tx.expected_snapshot {
+            Some(s) => s,
+            None => {
+                return DownscaleRevertOutcome::PendingRetry {
+                    reason: format!("durable tx missing expected_snapshot for {}", pkg),
+                    expected: None,
+                }
+            }
+        }
+    } else if let Some(mem) = in_memory_expected {
+        mem.clone()
+    } else {
+        match &live_rb {
+            GameManagerReadback::KnownClean => return DownscaleRevertOutcome::CleanVerified,
+            GameManagerReadback::Unknown(reason) => {
+                return DownscaleRevertOutcome::PendingRetry {
+                    reason: reason.clone(),
+                    expected: None,
+                }
+            }
+            GameManagerReadback::KnownOverride(st) => {
+                if !st.has_active_downscale() {
+                    return DownscaleRevertOutcome::CleanVerified;
+                }
+                st.clone()
+            }
+        }
+    };
+
+    // If resuming a pending transaction and live already shows no active downscale:
+    // NEVER short-circuit to CleanVerified — verify EVERY preserved field first!
+    if had_prior_expected {
+        match &live_rb {
+            GameManagerReadback::Unknown(r) => {
+                return DownscaleRevertOutcome::PendingRetry {
+                    reason: format!("live readback Unknown while verifying tx: {}", r),
+                    expected: Some(orig),
+                }
+            }
+            GameManagerReadback::KnownClean => {
+                if verify_preserved_after_disable(&orig, &live_rb).is_ok() {
+                    return finish_verified(tx_ops, orig);
+                }
+                // Try restoring missing preservable fields only (no downscale disable needed).
+                let can_reapply = !orig.has_unpreservable_settings();
+                if can_reapply {
+                    if let Some(fps) = orig.effective_fps() {
+                        if let Ok(args) = build_gamemanager_reapply_fps_args(pkg, fps) {
+                            let _ = exec_cmd_fn(&args);
+                        }
+                    }
+                    if let Some(ref mode) = orig.active_mode {
+                        if mode != "standard" {
+                            let _ = exec_cmd_fn(&[
+                                "game".to_string(),
+                                "mode".to_string(),
+                                mode.clone(),
+                                pkg.to_string(),
+                            ]);
+                        }
+                    }
+                    if let Ok(post_raw) = dump_game_fn(pkg) {
+                        let post_rb = parse_dumpsys_game_readback(pkg, &post_raw);
+                        if verify_preserved_after_disable(&orig, &post_rb).is_ok() {
+                            return finish_verified(tx_ops, orig);
+                        }
+                    }
+                }
+                return DownscaleRevertOutcome::PendingRetry {
+                    reason: "preserved GameManager setting missing after prior reset".to_string(),
+                    expected: Some(orig),
+                };
+            }
+            GameManagerReadback::KnownOverride(st) if !st.has_active_downscale() => {
+                if verify_preserved_after_disable(&orig, &live_rb).is_ok() {
+                    return finish_verified(tx_ops, orig);
+                }
+                let reason = verify_preserved_after_disable(&orig, &live_rb)
+                    .err()
+                    .unwrap_or_else(|| "preservation mismatch".to_string());
+                return DownscaleRevertOutcome::PendingRetry {
+                    reason,
+                    expected: Some(orig),
+                };
+            }
+            GameManagerReadback::KnownOverride(_) => {
+                // Downscale still active; proceed to durable narrow/fallback flow below.
+            }
+        }
+    }
+
+    // Core invariant: persist durable transaction record BEFORE ANY GameManager mutation command!
+    let pre_tx = GameManagerTxRecord {
+        schema_version: GM_TX_SCHEMA_VERSION,
+        package: pkg.to_string(),
+        phase: GmTxPhase::NarrowDisabling,
+        expected_snapshot: Some(orig.clone()),
+        last_reason: None,
+    };
+    if let Err(e) = tx_ops.write_atomic_tx(tx_dir, pkg, &pre_tx) {
+        return DownscaleRevertOutcome::PendingRetry {
+            reason: format!(
+                "durable tx persist failed before mutation on {}: {}",
+                pkg, e
+            ),
+            expected: Some(orig),
+        };
+    }
 
     // 1. Narrow reset first (preserves unrelated settings).
-    let narrow_args = match build_gamemanager_disable_downscale_args(pkg, orig.fps.as_deref()) {
+    let narrow_args = match build_gamemanager_disable_downscale_args(pkg, orig.effective_fps()) {
         Ok(a) => a,
-        Err(e) => return DownscaleRevertOutcome::PendingRetry { reason: e },
+        Err(e) => {
+            return DownscaleRevertOutcome::PendingRetry {
+                reason: e,
+                expected: Some(orig),
+            }
+        }
     };
-    match exec_cmd_fn(&narrow_args) {
+    let fallback_trigger_reason = match exec_cmd_fn(&narrow_args) {
         Ok(()) => {
             let post_raw = match dump_game_fn(pkg) {
                 Ok(s) => s,
                 Err(e) => {
                     return DownscaleRevertOutcome::PendingRetry {
                         reason: format!("post-disable dumpsys game failed: {}", e),
+                        expected: Some(orig),
                     }
                 }
             };
             let post = parse_dumpsys_game_readback(pkg, &post_raw);
-            return match verify_preserved_after_disable(&orig, &post) {
-                Ok(()) => DownscaleRevertOutcome::CleanVerified,
-                Err(reason) => DownscaleRevertOutcome::PendingRetry { reason },
-            };
-        }
-        Err(narrow_err) => {
-            // 2. Safe Fallback Preconditions before broad `cmd game reset <pkg>`.
-            if orig.has_unpreservable_settings() {
-                return DownscaleRevertOutcome::BlockedUnpreservable {
-                    reason: format!(
-                        "narrow disable failed ({}); broad reset blocked to preserve unrelated settings on {}",
-                        narrow_err, pkg
-                    ),
-                    fields: orig.unpreservable_summary(),
-                };
+            match verify_preserved_after_disable(&orig, &post) {
+                Ok(()) => return finish_verified(tx_ops, orig),
+                Err(reason) => {
+                    // Only fall through to broad fallback if stale downscale remained active AND
+                    // all preserved fields are still intact. Never blindly reset on Unknown or lost fields.
+                    let stale_downscale_intact = matches!(&post, GameManagerReadback::KnownOverride(p) if p.has_active_downscale())
+                        && preserved_fields_still_intact(&orig, &post);
+                    if stale_downscale_intact {
+                        reason
+                    } else {
+                        return DownscaleRevertOutcome::PendingRetry {
+                            reason,
+                            expected: Some(orig),
+                        };
+                    }
+                }
             }
         }
+        Err(narrow_err) => narrow_err,
+    };
+
+    // 2. Safe Fallback Preconditions before broad `cmd game reset <pkg>`.
+    if orig.has_unpreservable_settings() {
+        return DownscaleRevertOutcome::BlockedUnpreservable {
+            reason: format!(
+                "narrow disable ineffective ({}); broad reset blocked to preserve unrelated settings on {}",
+                fallback_trigger_reason, pkg
+            ),
+            fields: orig.unpreservable_summary(),
+            expected: Some(orig),
+        };
     }
 
-    // 3. Broad fallback reset (only reachable when every unrelated setting is safely reapplyable).
+    // Persist FallbackResetting phase before broad reset.
+    let fb_tx = GameManagerTxRecord {
+        schema_version: GM_TX_SCHEMA_VERSION,
+        package: pkg.to_string(),
+        phase: GmTxPhase::FallbackResetting,
+        expected_snapshot: Some(orig.clone()),
+        last_reason: Some(fallback_trigger_reason),
+    };
+    if let Err(e) = tx_ops.write_atomic_tx(tx_dir, pkg, &fb_tx) {
+        return DownscaleRevertOutcome::PendingRetry {
+            reason: format!("durable tx persist failed before broad reset on {}: {}", pkg, e),
+            expected: Some(orig),
+        };
+    }
+
+    // 3. Broad fallback reset (only reachable when every unrelated setting can be safely reapplied).
     let reset_args = vec!["game".to_string(), "reset".to_string(), pkg.to_string()];
     if let Err(e) = exec_cmd_fn(&reset_args) {
         return DownscaleRevertOutcome::PendingRetry {
             reason: format!("cmd game reset {} failed: {}", pkg, e),
+            expected: Some(orig),
         };
     }
 
-    // Reapply preserved FPS override if present.
-    if orig.fps.is_some() {
-        let reapply_fps = match build_gamemanager_disable_downscale_args(pkg, orig.fps.as_deref()) {
+    // Reapply preserved FPS override using `cmd game set --fps <fps> <pkg>` (NO `--downscale disable`).
+    if let Some(fps) = orig.effective_fps() {
+        let reapply_fps = match build_gamemanager_reapply_fps_args(pkg, fps) {
             Ok(a) => a,
-            Err(e) => return DownscaleRevertOutcome::PendingRetry { reason: e },
+            Err(e) => {
+                return DownscaleRevertOutcome::PendingRetry {
+                    reason: e,
+                    expected: Some(orig),
+                }
+            }
         };
         if let Err(e) = exec_cmd_fn(&reapply_fps) {
             return DownscaleRevertOutcome::PendingRetry {
                 reason: format!("failed reapplying preserved fps on {}: {}", pkg, e),
+                expected: Some(orig),
             };
         }
     }
-    // Reapply preserved non-standard active mode if present.
+    // Explicitly reapply preserved non-standard active mode (including `custom`!).
     if let Some(ref mode) = orig.active_mode {
-        if mode != "standard" && !(mode == "custom" && orig.fps.is_some()) {
+        if mode != "standard" {
             let mode_args = vec![
                 "game".to_string(),
                 "mode".to_string(),
@@ -948,26 +1656,76 @@ where
             ];
             if let Err(e) = exec_cmd_fn(&mode_args) {
                 return DownscaleRevertOutcome::PendingRetry {
-                    reason: format!("failed reapplying preserved mode '{}' on {}: {}", mode, pkg, e),
+                    reason: format!(
+                        "failed reapplying preserved mode '{}' on {}: {}",
+                        mode, pkg, e
+                    ),
+                    expected: Some(orig),
                 };
             }
         }
     }
 
-    // 4. Full readback verification of clean downscale AND every preserved setting.
+    // Persist VerifyingPreservation phase before readback.
+    let ver_tx = GameManagerTxRecord {
+        schema_version: GM_TX_SCHEMA_VERSION,
+        package: pkg.to_string(),
+        phase: GmTxPhase::VerifyingPreservation,
+        expected_snapshot: Some(orig.clone()),
+        last_reason: None,
+    };
+    let _ = tx_ops.write_atomic_tx(tx_dir, pkg, &ver_tx);
+
+    // 4. Full readback verification of clean downscale AND every preserved setting (including active_mode).
     let post_raw = match dump_game_fn(pkg) {
         Ok(s) => s,
         Err(e) => {
             return DownscaleRevertOutcome::PendingRetry {
                 reason: format!("post-reset dumpsys game failed: {}", e),
+                expected: Some(orig),
             }
         }
     };
     let post = parse_dumpsys_game_readback(pkg, &post_raw);
     match verify_preserved_after_disable(&orig, &post) {
-        Ok(()) => DownscaleRevertOutcome::CleanVerified,
-        Err(reason) => DownscaleRevertOutcome::PendingRetry { reason },
+        Ok(()) => finish_verified(tx_ops, orig),
+        Err(reason) => DownscaleRevertOutcome::PendingRetry {
+            reason,
+            expected: Some(orig),
+        },
     }
+}
+
+/// Convenience wrapper for pure unit tests using a temporary transaction directory.
+pub fn revert_gamemanager_downscale_to_native_with_ops<FDump, FExec>(
+    package: &str,
+    dump_game_fn: FDump,
+    exec_cmd_fn: FExec,
+) -> DownscaleRevertOutcome
+where
+    FDump: FnMut(&str) -> Result<String, String>,
+    FExec: FnMut(&[String]) -> Result<(), String>,
+{
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "garnet_gm_tx_helper_{}_{}_{}",
+        std::process::id(),
+        seq,
+        package.replace('.', "_")
+    ));
+    let mut tx_ops = RealGmTxOps;
+    let out = revert_gamemanager_downscale_to_native_with_tx(
+        package,
+        &tmp_dir,
+        &mut tx_ops,
+        None,
+        dump_game_fn,
+        exec_cmd_fn,
+    );
+    let _ = fs::remove_dir_all(&tmp_dir);
+    out
 }
 
 /// Restores a previously snapshotted GameManager mode/config via `cmd game` calls.

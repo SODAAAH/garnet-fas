@@ -465,6 +465,16 @@ fn main() {
                     logger.log("WARN", "macro", &r_errs.join("; "));
                 }
             }
+        } else if macro_orch.has_pending_downscale_resets()
+            && !cur_cfg.general.disable_all_tweaks
+            && !journal_mgr.journal.error_safe_mode
+        {
+            // Retry pending native downscale resets (e.g., from early-boot dumpsys failure or
+            // reloaded durable transactions) during idle ticks before the game launches.
+            let r_errs = macro_orch.reconcile_native_downscale_games(&cur_games.games, &mut macro_ops);
+            if !r_errs.is_empty() {
+                logger.log("WARN", "macro", &r_errs.join("; "));
+            }
         }
 
         if force_restore {

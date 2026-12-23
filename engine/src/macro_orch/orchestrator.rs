@@ -11,9 +11,11 @@ use crate::macro_orch::graphics_api::{
 use crate::macro_orch::per_app::{
     apply_display_refresh_override_with_ops, apply_dnd_during_game_with_ops,
     apply_gamemanager_downscale_with_ops, gm_dump_real, restore_gamemanager_snapshot_real,
-    revert_gamemanager_downscale_to_native_with_ops, DownscaleRevertOutcome,
-    GameModeConfigSnapshot, REFRESH_PAIR_GROUP_KEY,
+    revert_gamemanager_downscale_to_native_with_tx, DownscaleRevertOutcome,
+    DumpsysCustomGameState, GameModeConfigSnapshot, GmTxOps, RealGmTxOps, DEFAULT_GM_TX_DIR,
+    REFRESH_PAIR_GROUP_KEY,
 };
+use std::path::PathBuf;
 use crate::macro_orch::preload::PreloadHandle;
 use crate::macro_orch::walt_io::{apply_ufs_read_ahead_with_ops, apply_walt_tunable_with_ops};
 use crate::types::{
@@ -203,8 +205,11 @@ pub struct MacroOrchestrator {
     active_downscale: HashMap<String, GameModeConfigSnapshot>,
     /// Verified `KnownClean` packages (no active `downscaleFactor`); avoids per-tick `dumpsys game`.
     downscale_clean_cache: HashSet<String>,
-    /// Packages awaiting verified `100%` native downscale reconciliation.
-    downscale_pending_resets: HashSet<String>,
+    /// Packages awaiting verified `100%` native downscale reconciliation, retaining the
+    /// original expected settings snapshot across retries.
+    downscale_pending_resets: HashMap<String, Option<DumpsysCustomGameState>>,
+    /// Directory for crash-durable per-package GameManager transaction records.
+    gm_tx_dir: PathBuf,
     /// Cached relinquished `ExternalOverride` targets: suppresses per-tick subprocess retries.
     relinquished_targets: HashSet<String>,
     /// Bounded retry/backoff per `Unresolved` target: `(attempts, cooldown_ticks_remaining)`.
@@ -216,7 +221,22 @@ pub struct MacroOrchestrator {
 
 impl MacroOrchestrator {
     pub fn new() -> Self {
-        Self::default()
+        Self::with_tx_dir(PathBuf::from(DEFAULT_GM_TX_DIR))
+    }
+
+    pub fn with_tx_dir(gm_tx_dir: PathBuf) -> Self {
+        Self {
+            gm_tx_dir,
+            ..Self::default()
+        }
+    }
+
+    pub fn gm_tx_dir(&self) -> &Path {
+        &self.gm_tx_dir
+    }
+
+    pub fn has_pending_downscale_resets(&self) -> bool {
+        !self.downscale_pending_resets.is_empty()
     }
 
     fn record_ownership_transition(
@@ -272,7 +292,9 @@ impl MacroOrchestrator {
         self.relinquished_targets.remove(&gm_key);
         self.unresolved_backoff.remove(&gm_key);
         self.logged_ownership_states.remove(&gm_key);
-        self.downscale_pending_resets.insert(package.to_string());
+        self.downscale_pending_resets
+            .entry(package.to_string())
+            .or_insert(None);
     }
 
     pub fn is_downscale_clean_cached(&self, package: &str) -> bool {
@@ -280,15 +302,112 @@ impl MacroOrchestrator {
     }
 
     pub fn is_downscale_reset_pending(&self, package: &str) -> bool {
-        self.downscale_pending_resets.contains(package)
+        self.downscale_pending_resets.contains_key(package)
+    }
+
+    pub fn pending_downscale_expected(&self, package: &str) -> Option<&DumpsysCustomGameState> {
+        self.downscale_pending_resets
+            .get(package)
+            .and_then(|o| o.as_ref())
+    }
+
+    /// Loads any unresolved durable GameManager transaction records from `gm_tx_dir` before
+    /// processing startup pending resets. Corrupt/mismatched/unsupported records are tracked as
+    /// pending `Unknown` (never clean, never broad-reset).
+    pub fn load_pending_downscale_transactions_with_ops(
+        &mut self,
+        tx_ops: &mut dyn GmTxOps,
+    ) -> Vec<String> {
+        let mut errs = Vec::new();
+        let pkgs = match tx_ops.list_tx_packages(&self.gm_tx_dir) {
+            Ok(p) => p,
+            Err(e) => {
+                errs.push(format!("Failed listing GameManager tx dir: {}", e));
+                return errs;
+            }
+        };
+        for pkg in pkgs {
+            self.downscale_clean_cache.remove(&pkg);
+            match tx_ops.load_tx(&self.gm_tx_dir, &pkg) {
+                Ok(Some(rec)) => {
+                    self.downscale_pending_resets
+                        .insert(pkg, rec.expected_snapshot);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    // Corrupt / mismatched / unsupported schema -> retain pending Unknown, never clean.
+                    self.downscale_pending_resets.insert(pkg.clone(), None);
+                    errs.push(format!(
+                        "Unknown/corrupt GameManager transaction for {}: {}",
+                        pkg, e
+                    ));
+                }
+            }
+        }
+        errs
+    }
+
+    /// Retries any currently pending native downscale resets (e.g. from early-boot `dumpsys game`
+    /// failure or reloaded durable transactions) under bounded backoff — usable during idle ticks
+    /// before the game enters foreground.
+    pub fn retry_pending_downscale_resets(&mut self, ops: &mut dyn MacroOps) -> Vec<String> {
+        let mut tx_ops = RealGmTxOps;
+        self.retry_pending_downscale_resets_with_tx(ops, &mut tx_ops)
+    }
+
+    pub fn retry_pending_downscale_resets_with_tx(
+        &mut self,
+        ops: &mut dyn MacroOps,
+        tx_ops: &mut dyn GmTxOps,
+    ) -> Vec<String> {
+        if self.downscale_pending_resets.is_empty() {
+            return Vec::new();
+        }
+        let pkgs: Vec<String> = {
+            let mut v: Vec<String> = self.downscale_pending_resets.keys().cloned().collect();
+            v.sort();
+            v
+        };
+        let stub_games: Vec<GameProfileEntry> = pkgs
+            .into_iter()
+            .map(|package| GameProfileEntry {
+                package,
+                display_name: String::new(),
+                enabled: true,
+                target_fps: 120,
+                profile: crate::types::FasProfile::Gaming,
+                monitoring_only: false,
+                renderer_hint: String::new(),
+                critical_threads: Vec::new(),
+                last_benchmark_avg_fps: 0.0,
+                last_benchmark_1pct_low: 0.0,
+                gl_driver: crate::types::GlDriverMode::Default,
+                lite_mode: false,
+                dnd_during_game: false,
+                display_refresh_override_hz: None,
+                gamemanager_downscale: None,
+            })
+            .collect();
+        self.reconcile_native_downscale_games_with_tx(&stub_games, ops, tx_ops)
     }
 
     /// Reconciles configured games whose desired downscale is `None` (`100%` native) via live
-    /// `dumpsys game` inspection, narrow reset, and readback-verified clean-state caching.
+    /// `dumpsys game` inspection, crash-durable transaction records, narrow reset, and
+    /// readback-verified clean-state caching.
     pub fn reconcile_native_downscale_games(
         &mut self,
         games: &[GameProfileEntry],
         ops: &mut dyn MacroOps,
+    ) -> Vec<String> {
+        let mut tx_ops = RealGmTxOps;
+        self.reconcile_native_downscale_games_with_tx(games, ops, &mut tx_ops)
+    }
+
+    pub fn reconcile_native_downscale_games_with_tx(
+        &mut self,
+        games: &[GameProfileEntry],
+        ops: &mut dyn MacroOps,
+        tx_ops: &mut dyn GmTxOps,
     ) -> Vec<String> {
         let mut errs = Vec::new();
         let ops_cell = std::cell::RefCell::new(ops);
@@ -303,8 +422,15 @@ impl MacroOrchestrator {
             if !self.unresolved_allows_attempt(&gm_key) {
                 continue;
             }
-            match revert_gamemanager_downscale_to_native_with_ops(
+            let existing_exp = self
+                .downscale_pending_resets
+                .get(&game.package)
+                .and_then(|o| o.clone());
+            match revert_gamemanager_downscale_to_native_with_tx(
                 &game.package,
+                &self.gm_tx_dir,
+                tx_ops,
+                existing_exp.as_ref(),
                 |p| ops_cell.borrow_mut().gm_dump(p),
                 |args| ops_cell.borrow_mut().gm_exec(args),
             ) {
@@ -314,8 +440,14 @@ impl MacroOrchestrator {
                     self.downscale_clean_cache.insert(game.package.clone());
                     self.clear_ownership_tracking(&gm_key);
                 }
-                DownscaleRevertOutcome::BlockedUnpreservable { reason, fields } => {
-                    self.downscale_pending_resets.insert(game.package.clone());
+                DownscaleRevertOutcome::BlockedUnpreservable {
+                    reason,
+                    fields,
+                    expected,
+                } => {
+                    let keep = expected.or(existing_exp);
+                    self.downscale_pending_resets
+                        .insert(game.package.clone(), keep);
                     self.record_unresolved_attempt(&gm_key);
                     let msg = format!(
                         "GameManager 100% revert blocked on {} (fields={:?}): {}",
@@ -329,8 +461,10 @@ impl MacroOrchestrator {
                         errs.push(m);
                     }
                 }
-                DownscaleRevertOutcome::PendingRetry { reason } => {
-                    self.downscale_pending_resets.insert(game.package.clone());
+                DownscaleRevertOutcome::PendingRetry { reason, expected } => {
+                    let keep = expected.or(existing_exp);
+                    self.downscale_pending_resets
+                        .insert(game.package.clone(), keep);
                     self.record_unresolved_attempt(&gm_key);
                     if let Some(m) = self.record_ownership_transition(
                         &gm_key,
@@ -345,15 +479,28 @@ impl MacroOrchestrator {
         errs
     }
 
-    /// Reconciles persisted `gamemanager:*` entries on startup plus all configured native-`100%` games.
+    /// Reconciles persisted `gamemanager:*` entries on startup plus durable tx records and all
+    /// configured native-`100%` games.
     pub fn reconcile_persistent_on_startup_with_games(
         &mut self,
         journal: &mut JournalManager,
         games: &[GameProfileEntry],
         ops: &mut dyn MacroOps,
     ) -> Vec<String> {
-        let mut errs = self.reconcile_persistent_on_startup(journal, ops);
-        let native_errs = self.reconcile_native_downscale_games(games, ops);
+        let mut tx_ops = RealGmTxOps;
+        self.reconcile_persistent_on_startup_with_games_and_tx(journal, games, ops, &mut tx_ops)
+    }
+
+    pub fn reconcile_persistent_on_startup_with_games_and_tx(
+        &mut self,
+        journal: &mut JournalManager,
+        games: &[GameProfileEntry],
+        ops: &mut dyn MacroOps,
+        tx_ops: &mut dyn GmTxOps,
+    ) -> Vec<String> {
+        let mut errs = self.load_pending_downscale_transactions_with_ops(tx_ops);
+        errs.extend(self.reconcile_persistent_on_startup(journal, ops));
+        let native_errs = self.reconcile_native_downscale_games_with_tx(games, ops, tx_ops);
         // If a native-100% game was verified KnownClean (clearing any stale ExternalOverride
         // suppression from an earlier session), drop its stale "already relinquished" notice.
         errs.retain(|msg| {
@@ -910,7 +1057,7 @@ impl MacroOrchestrator {
                     }
                 } else if !self.downscale_clean_cache.contains(&game.package)
                     && (self.active_downscale.contains_key(&game.package)
-                        || self.downscale_pending_resets.contains(&game.package))
+                        || self.downscale_pending_resets.contains_key(&game.package))
                 {
                     errs.extend(self.reconcile_native_downscale_games(
                         std::slice::from_ref(game),
@@ -925,6 +1072,12 @@ impl MacroOrchestrator {
             }
             if self.active_refresh_hz.is_some() {
                 errs.extend(self.restore_refresh(journal, *ops_cell.borrow_mut()));
+            }
+            // Retry pending native downscale resets pre-launch during idle reconciliation.
+            if ctx.macro_caps.gamemanager_downscale_available
+                && !self.downscale_pending_resets.is_empty()
+            {
+                errs.extend(self.retry_pending_downscale_resets(*ops_cell.borrow_mut()));
             }
         }
 

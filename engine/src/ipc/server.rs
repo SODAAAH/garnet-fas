@@ -820,24 +820,27 @@ pub fn dispatch_request(
             } else {
                 None
             };
-            if let Some(existing) = guard
-                .games
+            // Persist candidate copy to disk FIRST so a write failure never mutates in-memory
+            // state or queues a GameManager reset.
+            let mut candidate_games = guard.games.clone();
+            if let Some(existing) = candidate_games
                 .games
                 .iter_mut()
                 .find(|g| g.package == game.package)
             {
                 *existing = game;
             } else {
-                guard.games.games.push(game);
+                candidate_games.games.push(game);
             }
+            if let Err(e) = save_games_atomic(&guard.games_path, &candidate_games) {
+                return IpcResponse::err("persist_failed", &e);
+            }
+            guard.games = candidate_games;
+            guard.config_dirty = true;
             if let Some(pkg) = reset_pkg {
                 if !guard.pending_downscale_resets.contains(&pkg) {
                     guard.pending_downscale_resets.push(pkg);
                 }
-            }
-            guard.config_dirty = true;
-            if let Err(e) = save_games_atomic(&guard.games_path, &guard.games) {
-                return IpcResponse::err("persist_failed", &e);
             }
             logger.log("INFO", "ipc", "Game profile updated");
             IpcResponse::empty_ok("game_updated")

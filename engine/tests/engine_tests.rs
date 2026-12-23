@@ -8162,7 +8162,8 @@ fn test_stage1b_preserves_unrelated_settings_on_narrow_and_fallback_reset() {
         vec![
             vec!["game", "set", "--downscale", "disable", "--fps", "60", "com.mobile.legends"],
             vec!["game", "reset", "com.mobile.legends"],
-            vec!["game", "set", "--downscale", "disable", "--fps", "60", "com.mobile.legends"],
+            vec!["game", "set", "--fps", "60", "com.mobile.legends"],
+            vec!["game", "mode", "custom", "com.mobile.legends"],
         ]
     );
 }
@@ -8276,7 +8277,9 @@ fn test_stage1b_readback_classification_unknown_never_cached_and_backoff() {
         gamemanager_downscale: None,
     };
 
-    let mut orch = MacroOrchestrator::new();
+    let tmp_s1b1 = std::env::temp_dir().join(format!("garnet_s1b_backoff_tx_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_s1b1);
+    let mut orch = MacroOrchestrator::with_tx_dir(tmp_s1b1.clone());
     let mut ops = SeqDumpOps {
         seq: std::collections::VecDeque::from([
             Err("dumpsys error".to_string()),
@@ -8298,4 +8301,577 @@ fn test_stage1b_readback_classification_unknown_never_cached_and_backoff() {
     assert_eq!(ops.calls, 2);
     assert!(orch.is_downscale_clean_cached("com.mobile.legends"));
     assert!(!orch.is_downscale_reset_pending("com.mobile.legends"));
+    let _ = std::fs::remove_dir_all(&tmp_s1b1);
+}
+
+#[test]
+fn test_stage1b1_parser_multiline_delimiters_conflicts_and_multi_modes() {
+    use garnet_fas::macro_orch::per_app::{parse_dumpsys_game_readback, GameManagerReadback};
+
+    // 1. Multiline indented package section parses as KnownOverride (not KnownClean)
+    let multiline = "com.mobile.legends:\n  downscaleFactor: 0.90\n  fps: 60\ncom.other.app:\n  downscaleFactor: 0.60\n";
+    match parse_dumpsys_game_readback("com.mobile.legends", multiline) {
+        GameManagerReadback::KnownOverride(st) => {
+            assert_eq!(st.downscale.as_deref(), Some("0.90"));
+            assert_eq!(st.effective_fps(), Some("60"));
+        }
+        other => panic!("expected KnownOverride for multiline section, got {:?}", other),
+    }
+
+    // Bare header-only line MUST return Unknown (never KnownClean!)
+    assert!(matches!(
+        parse_dumpsys_game_readback("com.mobile.legends", "com.mobile.legends:\n"),
+        GameManagerReadback::Unknown(_)
+    ));
+
+    // 2. Truncated / unbalanced delimiters MUST return Unknown
+    assert!(matches!(
+        parse_dumpsys_game_readback(
+            "com.mobile.legends",
+            "[Name:com.mobile.legends Modes: {4=[Game Mode:4,Scaling:0.9]"
+        ),
+        GameManagerReadback::Unknown(_)
+    ));
+    assert!(matches!(
+        parse_dumpsys_game_readback(
+            "com.mobile.legends",
+            "[Name:com.mobile.legends Modes: {4=[Game Mode:4,Scaling:0.9}"
+        ),
+        GameManagerReadback::Unknown(_)
+    ));
+
+    // 3. Conflicting duplicate Scaling fields MUST return Unknown
+    assert!(matches!(
+        parse_dumpsys_game_readback(
+            "com.mobile.legends",
+            "[Name:com.mobile.legends Modes: {4=[Game Mode:4,Scaling:0.9,Scaling:1.0]}]"
+        ),
+        GameManagerReadback::Unknown(_)
+    ));
+
+    // 4. Multiple Modes entries stored separately so clean mode 2 does NOT hide mode 4 downscale
+    let multi = "[Name:com.mobile.legends Modes: {4=[Game Mode:4,Scaling:0.9,Fps:60], 2=[Game Mode:2,Scaling:1.0]}]";
+    match parse_dumpsys_game_readback("com.mobile.legends", multi) {
+        GameManagerReadback::KnownOverride(st) => {
+            assert!(st.has_active_downscale(), "mode 4 downscale must NOT be hidden by mode 2");
+            assert_eq!(st.modes.len(), 2);
+            assert_eq!(st.modes["custom"].downscale.as_deref(), Some("0.90"));
+            assert_eq!(st.modes["custom"].fps.as_deref(), Some("60"));
+            assert_eq!(st.modes["performance"].downscale, None);
+        }
+        other => panic!("expected KnownOverride for multi-mode, got {:?}", other),
+    }
+    let multi_rev = "[Name:com.mobile.legends Modes: {2=[Game Mode:2,Scaling:1.0], 4=[Game Mode:4,Scaling:0.9]}]";
+    match parse_dumpsys_game_readback("com.mobile.legends", multi_rev) {
+        GameManagerReadback::KnownOverride(st) => {
+            assert!(st.has_active_downscale());
+            assert_eq!(st.modes["custom"].downscale.as_deref(), Some("0.90"));
+        }
+        other => panic!("expected KnownOverride for reversed multi-mode, got {:?}", other),
+    }
+}
+
+#[test]
+fn test_stage1b1_preservation_mismatch_retained_across_retries() {
+    use garnet_fas::macro_orch::per_app::{
+        revert_gamemanager_downscale_to_native_with_tx, DownscaleRevertOutcome, RealGmTxOps,
+    };
+    use std::cell::RefCell;
+
+    let tmp_dir = std::env::temp_dir().join(format!("garnet_s1b1_retain_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let mut tx_ops = RealGmTxOps;
+
+    // Attempt 1: narrow clears downscale but drops fps=60 -> PendingRetry retaining expected snapshot
+    let dumps1 = RefCell::new(std::collections::VecDeque::from([
+        Ok("[Name:com.mobile.legends Current mode: custom Modes: {4=[Game Mode:4,Scaling:0.9,Fps:60]}]".to_string()),
+        Ok("[Name:com.mobile.legends Current mode: custom Modes: {4=[Game Mode:4,Scaling:1.0,Fps:-1]}]".to_string()),
+    ]));
+    let out1 = revert_gamemanager_downscale_to_native_with_tx(
+        "com.mobile.legends",
+        &tmp_dir,
+        &mut tx_ops,
+        None,
+        |_| dumps1.borrow_mut().pop_front().unwrap(),
+        |_| Ok(()),
+    );
+    let saved_exp = match out1 {
+        DownscaleRevertOutcome::PendingRetry { expected: Some(e), .. } => e,
+        other => panic!("expected PendingRetry with saved snapshot, got {:?}", other),
+    };
+    assert_eq!(saved_exp.effective_fps(), Some("60"));
+
+    // Attempt 2: live still shows NO downscale AND missing fps=60 (and reapply fails to restore it)
+    // MUST NOT short-circuit to CleanVerified!
+    let out2 = revert_gamemanager_downscale_to_native_with_tx(
+        "com.mobile.legends",
+        &tmp_dir,
+        &mut tx_ops,
+        Some(&saved_exp),
+        |_| Ok("[Name:com.mobile.legends Current mode: custom Modes: {4=[Game Mode:4,Scaling:1.0,Fps:-1]}]".to_string()),
+        |_| Err("reapply failed".to_string()),
+    );
+    assert!(
+        matches!(out2, DownscaleRevertOutcome::PendingRetry { expected: Some(_), .. }),
+        "retry with missing preserved fps MUST stay PendingRetry, got {:?}",
+        out2
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_stage1b1_durable_tx_fail_before_write_crash_recovery_corrupt_and_delete_fail() {
+    use garnet_fas::macro_orch::per_app::{
+        gm_tx_file_path, revert_gamemanager_downscale_to_native_with_tx, DownscaleRevertOutcome,
+        GameManagerTxRecord, GmTxOps, RealGmTxOps, GM_TX_SCHEMA_VERSION,
+    };
+    use garnet_fas::macro_orch::{MacroOps, MacroOrchestrator};
+    use garnet_fas::macro_orch::per_app::GameModeConfigSnapshot;
+    use garnet_fas::types::GlDriverMode;
+    use std::cell::RefCell;
+
+    let tmp_dir = std::env::temp_dir().join(format!("garnet_s1b1_tx_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    // A. Transaction write failure BEFORE mutation -> ZERO GameManager commands execute!
+    struct FailWriteTxOps;
+    impl GmTxOps for FailWriteTxOps {
+        fn write_atomic_tx(&mut self, _: &std::path::Path, _: &str, _: &GameManagerTxRecord) -> Result<(), String> {
+            Err("simulated fsync/rename failure".to_string())
+        }
+        fn load_tx(&mut self, _: &std::path::Path, _: &str) -> Result<Option<GameManagerTxRecord>, String> {
+            Ok(None)
+        }
+        fn list_tx_packages(&mut self, _: &std::path::Path) -> Result<Vec<String>, String> { Ok(vec![]) }
+        fn remove_tx(&mut self, _: &std::path::Path, _: &str) -> Result<(), String> { Ok(()) }
+    }
+    let cmds = RefCell::new(Vec::<Vec<String>>::new());
+    let mut fail_tx = FailWriteTxOps;
+    let out_fail = revert_gamemanager_downscale_to_native_with_tx(
+        "com.mobile.legends",
+        &tmp_dir,
+        &mut fail_tx,
+        None,
+        |_| Ok("[Name:com.mobile.legends Current mode: custom Modes: {4=[Game Mode:4,Scaling:0.9,Fps:60]}]".to_string()),
+        |args| {
+            cmds.borrow_mut().push(args.to_vec());
+            Ok(())
+        },
+    );
+    assert!(matches!(out_fail, DownscaleRevertOutcome::PendingRetry { .. }));
+    assert!(cmds.borrow().is_empty(), "NO GameManager command may execute if durable tx write fails!");
+
+    // B. Crash/restart recovery: persist tx during attempt 1 (fps lost), then fresh MacroOrchestrator
+    //    reloads tx from disk and refuses CleanVerified until fps=60 + mode=custom verify clean.
+    let mut real_tx = RealGmTxOps;
+    let dumps_crash = RefCell::new(std::collections::VecDeque::from([
+        Ok("[Name:com.mobile.legends Current mode: custom Modes: {4=[Game Mode:4,Scaling:0.9,Fps:60]}]".to_string()),
+        Ok("[Name:com.mobile.legends Current mode: custom Modes: {4=[Game Mode:4,Scaling:1.0,Fps:-1]}]".to_string()),
+    ]));
+    let out_pre_crash = revert_gamemanager_downscale_to_native_with_tx(
+        "com.mobile.legends",
+        &tmp_dir,
+        &mut real_tx,
+        None,
+        |_| dumps_crash.borrow_mut().pop_front().unwrap(),
+        |_| Ok(()),
+    );
+    assert!(matches!(out_pre_crash, DownscaleRevertOutcome::PendingRetry { .. }));
+    assert!(gm_tx_file_path(&tmp_dir, "com.mobile.legends").exists());
+
+    struct RecoveryOps {
+        dumps: std::collections::VecDeque<Result<String, String>>,
+        cmds: Vec<Vec<String>>,
+    }
+    impl MacroOps for RecoveryOps {
+        fn read_sysfs(&mut self, _: &str) -> Result<String, String> { Err("unused".into()) }
+        fn write_sysfs(&mut self, _: &str, _: &str) -> Result<(), String> { Err("unused".into()) }
+        fn read_setting(&mut self, _: &str) -> Result<String, String> { Err("unused".into()) }
+        fn write_setting(&mut self, _: &str, _: &str) -> Result<(), String> { Err("unused".into()) }
+        fn read_prop(&mut self, _: &str) -> Result<Option<String>, String> { Ok(None) }
+        fn write_prop(&mut self, _: &str, _: Option<&str>) -> Result<(), String> { Ok(()) }
+        fn gm_list(&mut self, _: &str) -> Result<(String, String), String> { Err("unused".into()) }
+        fn gm_dump(&mut self, _: &str) -> Result<String, String> {
+            self.dumps.pop_front().unwrap_or_else(|| Ok("[Name:com.mobile.legends Current mode: custom Modes: {4=[Game Mode:4,Scaling:1.0,Fps:60]}]".to_string()))
+        }
+        fn gm_exec(&mut self, args: &[String]) -> Result<(), String> {
+            self.cmds.push(args.to_vec());
+            Ok(())
+        }
+        fn gm_restore(&mut self, _: &str, _: &GameModeConfigSnapshot) -> Result<(), String> { Ok(()) }
+        fn get_nice_ioprio(&mut self, _: i32) -> Result<(i32, i32), String> { Ok((0, 0)) }
+        fn set_nice_ioprio(&mut self, _: i32, _: i32, _: i32) -> Result<(), String> { Ok(()) }
+        fn verify_thread_ticks(&mut self, _: u32, _: i32, _: u64, _: u64) -> bool { true }
+    }
+
+    let game = GameProfileEntry {
+        package: "com.mobile.legends".to_string(),
+        display_name: "MLBB".to_string(),
+        enabled: true,
+        target_fps: 120,
+        profile: FasProfile::Gaming,
+        monitoring_only: false,
+        renderer_hint: "unity".to_string(),
+        critical_threads: vec![],
+        last_benchmark_avg_fps: 0.0,
+        last_benchmark_1pct_low: 0.0,
+        gl_driver: GlDriverMode::Default,
+        lite_mode: false,
+        dnd_during_game: false,
+        display_refresh_override_hz: None,
+        gamemanager_downscale: None,
+    };
+
+    let mut restarted = MacroOrchestrator::with_tx_dir(tmp_dir.clone());
+    let mut jm = garnet_fas::journal::JournalManager::open_or_safe_mode(&tmp_dir.join("j.json"));
+    let mut rec_ops = RecoveryOps {
+        dumps: std::collections::VecDeque::from([
+            Ok("[Name:com.mobile.legends Current mode: custom Modes: {4=[Game Mode:4,Scaling:1.0,Fps:-1]}]".to_string()),
+        ]),
+        cmds: vec![],
+    };
+    let errs = restarted.reconcile_persistent_on_startup_with_games(&mut jm, &[game.clone()], &mut rec_ops);
+    assert!(!errs.is_empty());
+    assert!(!restarted.is_downscale_clean_cached("com.mobile.legends"));
+    assert!(gm_tx_file_path(&tmp_dir, "com.mobile.legends").exists());
+
+    // Now post-restart live readback restores fps=60 + mode=custom -> tx deleted & cached clean!
+    let mut rec_ops_ok = RecoveryOps {
+        dumps: std::collections::VecDeque::from([
+            Ok("[Name:com.mobile.legends Current mode: custom Modes: {4=[Game Mode:4,Scaling:1.0,Fps:60]}]".to_string()),
+        ]),
+        cmds: vec![],
+    };
+    let _ = restarted.reconcile_native_downscale_games(&[game.clone()], &mut rec_ops_ok); // backoff tick
+    let errs_ok = restarted.reconcile_native_downscale_games(&[game.clone()], &mut rec_ops_ok);
+    assert!(errs_ok.is_empty(), "got {:?}", errs_ok);
+    assert!(restarted.is_downscale_clean_cached("com.mobile.legends"));
+    assert!(!gm_tx_file_path(&tmp_dir, "com.mobile.legends").exists());
+
+    // C. Corrupt / unsupported schema / mismatched package tx -> Unknown, NO clean cache, NO broad reset
+    let bad_dir = tmp_dir.join("bad_tx");
+    std::fs::create_dir_all(&bad_dir).unwrap();
+    for (name, content) in [
+        ("com.corrupt.game.tx.json", "{not valid json"),
+        (
+            "com.badver.game.tx.json",
+            r#"{"schema_version":99,"package":"com.badver.game","phase":"narrow_disabling","expected_snapshot":null}"#,
+        ),
+        (
+            "com.mismatch.game.tx.json",
+            &format!(
+                r#"{{"schema_version":{},"package":"com.other.game","phase":"narrow_disabling","expected_snapshot":null}}"#,
+                GM_TX_SCHEMA_VERSION
+            ),
+        ),
+    ] {
+        std::fs::write(bad_dir.join(name), content).unwrap();
+    }
+    let mut bad_orch = MacroOrchestrator::with_tx_dir(bad_dir.clone());
+    let mut bad_ops = RecoveryOps { dumps: Default::default(), cmds: vec![] };
+    let bad_errs = bad_orch.load_pending_downscale_transactions_with_ops(&mut real_tx);
+    assert_eq!(bad_errs.len(), 3);
+    for pkg in ["com.corrupt.game", "com.badver.game", "com.mismatch.game"] {
+        let g = GameProfileEntry { package: pkg.to_string(), ..game.clone() };
+        let _ = bad_orch.reconcile_native_downscale_games(&[g], &mut bad_ops);
+        assert!(!bad_orch.is_downscale_clean_cached(pkg));
+    }
+    assert!(bad_ops.cmds.iter().all(|c| !c.iter().any(|a| a == "reset")));
+
+    // D. Delete failure after verification -> returns PendingRetry and retains record
+    struct FailRemoveTxOps(RealGmTxOps);
+    impl GmTxOps for FailRemoveTxOps {
+        fn write_atomic_tx(&mut self, d: &std::path::Path, p: &str, r: &GameManagerTxRecord) -> Result<(), String> {
+            self.0.write_atomic_tx(d, p, r)
+        }
+        fn load_tx(&mut self, d: &std::path::Path, p: &str) -> Result<Option<GameManagerTxRecord>, String> {
+            self.0.load_tx(d, p)
+        }
+        fn list_tx_packages(&mut self, d: &std::path::Path) -> Result<Vec<String>, String> {
+            self.0.list_tx_packages(d)
+        }
+        fn remove_tx(&mut self, _: &std::path::Path, _: &str) -> Result<(), String> {
+            Err("simulated unlink EPERM".to_string())
+        }
+    }
+    let del_dir = tmp_dir.join("del_fail");
+    let mut del_tx = FailRemoveTxOps(RealGmTxOps);
+    let dumps_del = RefCell::new(std::collections::VecDeque::from([
+        Ok("[Name:com.mobile.legends Current mode: custom Modes: {4=[Game Mode:4,Scaling:0.9,Fps:60]}]".to_string()),
+        Ok("[Name:com.mobile.legends Current mode: custom Modes: {4=[Game Mode:4,Scaling:1.0,Fps:60]}]".to_string()),
+    ]));
+    let out_del = revert_gamemanager_downscale_to_native_with_tx(
+        "com.mobile.legends",
+        &del_dir,
+        &mut del_tx,
+        None,
+        |_| dumps_del.borrow_mut().pop_front().unwrap(),
+        |_| Ok(()),
+    );
+    assert!(matches!(out_del, DownscaleRevertOutcome::PendingRetry { .. }));
+    assert!(gm_tx_file_path(&del_dir, "com.mobile.legends").exists());
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_stage1b1_active_mode_verification_and_stale_narrow_fallback_reapply() {
+    use garnet_fas::macro_orch::per_app::{
+        revert_gamemanager_downscale_to_native_with_tx, DownscaleRevertOutcome, RealGmTxOps,
+    };
+    use std::cell::RefCell;
+
+    let tmp_dir = std::env::temp_dir().join(format!("garnet_s1b1_mode_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let mut tx_ops = RealGmTxOps;
+
+    // 1. Losing `custom` mode (KnownClean or mode=standard) after narrow reset MUST NOT return CleanVerified
+    let dumps_lost_mode = RefCell::new(std::collections::VecDeque::from([
+        Ok("[Name:com.mobile.legends Current mode: custom Modes: {4=[Game Mode:4,Scaling:0.9,Fps:-1]}]".to_string()),
+        Ok("[Name:com.mobile.legends Modes: {}]".to_string()),
+    ]));
+    let out_lost = revert_gamemanager_downscale_to_native_with_tx(
+        "com.mobile.legends",
+        &tmp_dir,
+        &mut tx_ops,
+        None,
+        |_| dumps_lost_mode.borrow_mut().pop_front().unwrap(),
+        |_| Ok(()),
+    );
+    assert!(matches!(out_lost, DownscaleRevertOutcome::PendingRetry { .. }));
+
+    // 2. Narrow exit-0 leaves stale Scaling:0.9 (with preserved fields intact) -> falls through
+    //    to `cmd game reset`, reapplies `cmd game set --fps 60` (NO `--downscale disable`),
+    //    reapplies `cmd game mode custom`, and verifies full readback!
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let dumps_stale = RefCell::new(std::collections::VecDeque::from([
+        Ok("[Name:com.mobile.legends Current mode: custom Modes: {4=[Game Mode:4,Scaling:0.9,Fps:60]}]".to_string()),
+        Ok("[Name:com.mobile.legends Current mode: custom Modes: {4=[Game Mode:4,Scaling:0.9,Fps:60]}]".to_string()),
+        Ok("[Name:com.mobile.legends Current mode: custom Modes: {4=[Game Mode:4,Scaling:1.0,Fps:60]}]".to_string()),
+    ]));
+    let cmds = RefCell::new(Vec::<Vec<String>>::new());
+    let out_fb = revert_gamemanager_downscale_to_native_with_tx(
+        "com.mobile.legends",
+        &tmp_dir,
+        &mut tx_ops,
+        None,
+        |_| dumps_stale.borrow_mut().pop_front().unwrap(),
+        |args| {
+            let idx = cmds.borrow().len();
+            cmds.borrow_mut().push(args.to_vec());
+            // Reject `--downscale disable` on the FPS reapply step (cmd index >= 2)!
+            if idx >= 2 && args.iter().any(|a| a == "disable") {
+                return Err("reapply must NOT re-send --downscale disable".to_string());
+            }
+            Ok(())
+        },
+    );
+    assert_eq!(out_fb, DownscaleRevertOutcome::CleanVerified);
+    assert_eq!(
+        *cmds.borrow(),
+        vec![
+            vec!["game", "set", "--downscale", "disable", "--fps", "60", "com.mobile.legends"],
+            vec!["game", "reset", "com.mobile.legends"],
+            vec!["game", "set", "--fps", "60", "com.mobile.legends"],
+            vec!["game", "mode", "custom", "com.mobile.legends"],
+        ]
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_stage1b1_ipc_upsert_persist_failure_rolls_back_and_queues_no_reset() {
+    let tmp_dir = std::env::temp_dir().join(format!("garnet_s1b1_ipc_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    // Point games_path to an existing directory so atomic write/rename fails cleanly on all OSes.
+    let bad_games_path = tmp_dir.join("games_is_dir");
+    std::fs::create_dir_all(&bad_games_path).unwrap();
+
+    let orig_game = GameProfileEntry {
+        package: "com.mobile.legends".to_string(),
+        display_name: "MLBB".to_string(),
+        enabled: true,
+        target_fps: 120,
+        profile: FasProfile::Gaming,
+        monitoring_only: false,
+        renderer_hint: "unity".to_string(),
+        critical_threads: vec![],
+        last_benchmark_avg_fps: 0.0,
+        last_benchmark_1pct_low: 0.0,
+        gl_driver: Default::default(),
+        lite_mode: false,
+        dnd_during_game: false,
+        display_refresh_override_hz: None,
+        gamemanager_downscale: Some(0.90),
+    };
+    let shared = Arc::new(Mutex::new(SharedDaemonState {
+        config: FasConfig::default(),
+        games: GamesConfig {
+            games: vec![orig_game.clone()],
+        },
+        config_path: tmp_dir.join("cfg.toml"),
+        games_path: bad_games_path,
+        snapshot: DaemonSnapshot {
+            engine_version: "3.2.3".to_string(),
+            protocol_version: PROTOCOL_VERSION,
+            timestamp_ms: 0,
+            elapsed_realtime_ms: 0,
+            device_codename: "garnet".to_string(),
+            device_model: "23122PCD1G".to_string(),
+            operating_mode: OperatingMode::MonitoringOnly,
+            profile: FasProfile::Gaming,
+            controller_state: ControllerState::Idle,
+            bottleneck: BottleneckClass::Unknown,
+            bottleneck_signals: BottleneckSignals::default(),
+            active_game: None,
+            frame: FrameMetrics::default(),
+            cpu: CpuTelemetry::default(),
+            gpu: GpuTelemetry::default(),
+            thermal: ThermalTelemetry::default(),
+            actuation: ActuationPlan::default(),
+            resource_ownership: vec![],
+            observer_status: String::new(),
+            ebpf_status: String::new(),
+            daemon_rss_kb: 0,
+            daemon_cpu_pct: 0.0,
+            daemon_affinity: None,
+            session_recording: false,
+            last_error: None,
+            observer_backend: String::new(),
+            ebpf_fallback_reason: None,
+            activation_tier: Default::default(),
+            system_profile_mode: Default::default(),
+            active_system_profile: Default::default(),
+            disable_all_tweaks: false,
+            screen_state: Default::default(),
+            journal_summary: Default::default(),
+            macro_caps: Default::default(),
+            thermal_zone: Default::default(),
+        },
+        hardware: HardwareCapabilitiesReport {
+            codename: "garnet".to_string(),
+            model: "23122PCD1G".to_string(),
+            android_version: "16".to_string(),
+            kernel_version: "5.10.272".to_string(),
+            is_garnet_verified: true,
+            policy0_available: false,
+            policy4_available: false,
+            uclamp_supported: false,
+            core_ctl_supported: false,
+            kgsl_available: false,
+            surfaceflinger_available: false,
+            ebpf_uprobe_prereqs: false,
+            btf_available: false,
+            selinux_mode: "Enforcing".to_string(),
+            cpu_topology: CpuTopologyInfo::default(),
+        },
+        sessions: Vec::new(),
+        scorecards: Vec::new(),
+        config_dirty: false,
+        pending_downscale_resets: Vec::new(),
+        force_restore_overrides: false,
+    }));
+    let logger = RingLogger::new(None, 20);
+    let updated = GameProfileEntry {
+        gamemanager_downscale: None,
+        ..orig_game.clone()
+    };
+    let resp = dispatch_request(IpcRequest::UpsertGame { game: updated }, &shared, &logger);
+    assert!(matches!(resp, IpcResponse::Err { code, .. } if code == "persist_failed"));
+
+    let st = shared.lock().unwrap();
+    assert_eq!(st.games.games[0].gamemanager_downscale, Some(0.90));
+    assert!(!st.config_dirty);
+    assert!(st.pending_downscale_resets.is_empty());
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_stage1b1_pre_launch_idle_retry_under_backoff() {
+    use garnet_fas::macro_orch::{MacroOps, MacroOrchestrator, MacroReconcileContext};
+    use garnet_fas::macro_orch::per_app::GameModeConfigSnapshot;
+    use garnet_fas::types::{ActivationTier, GlDriverMode, MacroCapabilities, SystemProfileMode};
+
+    struct IdleOps {
+        dumps: std::collections::VecDeque<Result<String, String>>,
+        calls: usize,
+    }
+    impl MacroOps for IdleOps {
+        fn read_sysfs(&mut self, _: &str) -> Result<String, String> { Err("unused".into()) }
+        fn write_sysfs(&mut self, _: &str, _: &str) -> Result<(), String> { Err("unused".into()) }
+        fn read_setting(&mut self, _: &str) -> Result<String, String> { Err("unused".into()) }
+        fn write_setting(&mut self, _: &str, _: &str) -> Result<(), String> { Err("unused".into()) }
+        fn read_prop(&mut self, _: &str) -> Result<Option<String>, String> { Ok(None) }
+        fn write_prop(&mut self, _: &str, _: Option<&str>) -> Result<(), String> { Ok(()) }
+        fn gm_list(&mut self, _: &str) -> Result<(String, String), String> { Err("unused".into()) }
+        fn gm_dump(&mut self, _: &str) -> Result<String, String> {
+            self.calls += 1;
+            self.dumps.pop_front().unwrap_or_else(|| Ok("[Name:com.mobile.legends Modes: {}]".to_string()))
+        }
+        fn gm_exec(&mut self, _: &[String]) -> Result<(), String> { Ok(()) }
+        fn gm_restore(&mut self, _: &str, _: &GameModeConfigSnapshot) -> Result<(), String> { Ok(()) }
+        fn get_nice_ioprio(&mut self, _: i32) -> Result<(i32, i32), String> { Ok((0, 0)) }
+        fn set_nice_ioprio(&mut self, _: i32, _: i32, _: i32) -> Result<(), String> { Ok(()) }
+        fn verify_thread_ticks(&mut self, _: u32, _: i32, _: u64, _: u64) -> bool { true }
+    }
+
+    let tmp_dir = std::env::temp_dir().join(format!("garnet_s1b1_idle_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let mut jm = garnet_fas::journal::JournalManager::open_or_safe_mode(&tmp_dir.join("j.json"));
+    let mut orch = MacroOrchestrator::with_tx_dir(tmp_dir.join("tx"));
+    let game = GameProfileEntry {
+        package: "com.mobile.legends".to_string(),
+        display_name: "MLBB".to_string(),
+        enabled: true,
+        target_fps: 120,
+        profile: FasProfile::Gaming,
+        monitoring_only: false,
+        renderer_hint: "unity".to_string(),
+        critical_threads: vec![],
+        last_benchmark_avg_fps: 0.0,
+        last_benchmark_1pct_low: 0.0,
+        gl_driver: GlDriverMode::Default,
+        lite_mode: false,
+        dnd_during_game: false,
+        display_refresh_override_hz: None,
+        gamemanager_downscale: None,
+    };
+    let mut ops = IdleOps {
+        dumps: std::collections::VecDeque::from([
+            Err("early-boot dumpsys unavailable".to_string()),
+            Ok("[Name:com.mobile.legends Modes: {}]".to_string()),
+        ]),
+        calls: 0,
+    };
+    let _ = orch.reconcile_persistent_on_startup_with_games(&mut jm, &[game], &mut ops);
+    assert_eq!(ops.calls, 1);
+    assert!(orch.is_downscale_reset_pending("com.mobile.legends"));
+
+    // Idle reconcile (active_game = None): first tick suppressed by backoff, second tick retries & clears!
+    let mcfg = garnet_fas::config::MacroConfig::default();
+    let mut caps = MacroCapabilities { gamemanager_downscale_available: true, ..Default::default() };
+    let mut ctx = MacroReconcileContext {
+        disable_all_tweaks: false,
+        tier: ActivationTier::Autonomous,
+        error_safe_mode: false,
+        active_system_profile: SystemProfileMode::Balanced,
+        thermal_limited: false,
+        active_game: None,
+        tier1_tids: vec![],
+        macro_cfg: &mcfg,
+        macro_caps: &mut caps,
+    };
+    let _ = orch.reconcile(&mut jm, &mut ops, &mut ctx);
+    assert_eq!(ops.calls, 1, "backoff must apply during idle retry");
+    let _ = orch.reconcile(&mut jm, &mut ops, &mut ctx);
+    assert_eq!(ops.calls, 2, "pre-launch idle reconcile must retry pending reset");
+    assert!(orch.is_downscale_clean_cached("com.mobile.legends"));
+    assert!(!orch.is_downscale_reset_pending("com.mobile.legends"));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }
