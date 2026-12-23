@@ -29,7 +29,7 @@ Most Android "gaming boosters" blindly lock CPU and GPU clocks to maximum. That 
 3. **Keeps built-in safety intact:** Respects `mi_thermald` and SELinux (`Enforcing`), eases off early when temps rise, uses an immediate Emergency Brake on real thermal throttling or missing safety sensors, and automatically restores settings on exit, crash, or reboot.
 4. **Starts safe by default:** Fresh installs and upgrades from `v3.x` start in **Monitor Only** mode with optional tweaks off until you turn them on yourself.
 
-> **Compatible Device:** POCO X6 5G (`23122PCD1G`, codename `garnet`, Snapdragon 7s Gen 2, Adreno 710, Linux `5.10`, Android 16) with **KernelSU Next**. **100% standalone** — all AZenith integration was removed in `v4.0.0`.
+> **Compatible Device:** POCO X6 5G (`23122PCD1G`, codename `garnet`, Snapdragon 7s Gen 2, Adreno 710, Linux `5.10`, Android 16) with **KernelSU Next**. **100% standalone** — no companion performance module required.
 
 ---
 
@@ -37,7 +37,7 @@ Most Android "gaming boosters" blindly lock CPU and GPU clocks to maximum. That 
 
 | Area | Status | What It Does |
 | :--- | :---: | :--- |
-| **100% Standalone Engine** | Device-verified | Runs independently with zero AZenith dependencies, adapters, or config fields. |
+| **100% Standalone Engine** | Device-verified | Runs completely on its own with no companion performance modules or external dependencies. |
 | **Live Frame Tracking (eBPF)** | Device-verified | Dual-plane eBPF uprobe with producer isolation and automatic SurfaceFlinger fallback. |
 | **Thermal Supervisor & Emergency Brake** | Implemented & tested | Separates warning telemetry from real throttling; undebounced brake on verified cooling, GPU thermal throttling, critical temps, or unavailable safety sensors. |
 | **CPU-Bound Pressure Gate** | Implemented & tested | Uses real `/proc/<pid>/task/<tid>/schedstat` and `/proc/pressure/cpu` deltas; fails closed when pressure data is missing or stale. |
@@ -112,8 +112,8 @@ Emergency recovery: **System** → **Safe Disable & Restore Controls**, or disab
 ## FAQ
 
 <details>
-<summary><strong>Do I need AZenith installed?</strong></summary>
-No. As of <code>v4.0.0</code>, Garnet FAS is 100% standalone. All AZenith coexistence code, config sections, and UI cards have been removed.
+<summary><strong>Do I need any other performance module installed?</strong></summary>
+No. Garnet FAS is 100% standalone and designed to run on its own. Avoid running competing root performance modules at the same time.
 </details>
 
 <details>
@@ -167,7 +167,6 @@ Remove <strong>Garnet FAS</strong> in KernelSU Next Manager and reboot. The unin
 - [Architecture Overview](ARCHITECTURE.md) — standalone engine, eBPF observer, IPC, and 5-tab Manager
 - [Development & Build Guide](DEVELOPMENT.md) — build, test, and offline packaging commands
 - [Benchmarks](BENCHMARKS.md) — historical `v1.0.0` baselines (unchanged)
-- [Historical AZenith Notes](AZENITH_INTEGRATION.md) — archived pre-`v4.0.0` coexistence reference
 
 ---
 

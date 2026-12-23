@@ -30,3 +30,7 @@ Never claim a successful release until the remote repository is verified.
 - Avoid heavy technical jargon, code terms, and complicated wording so the rules are easy to read and understand.
 - Keep each rule short and direct—just say what to do clearly.
 - When confirming the change, summarize what was updated in simple, non-technical words.
+
+## Standalone Positioning
+- Garnet FAS is a **100% standalone** project.
+- Never mention old companion apps or coexistence tools anywhere in the README, FAQ, docs, release notes, or app screens.

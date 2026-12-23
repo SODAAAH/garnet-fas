@@ -39,7 +39,7 @@
 ```
 
 ## 3. Non-Negotiable Boundaries
-- **100% Standalone:** Zero AZenith runtime integration, `OwnershipMode`, adapters, or UI cards.
+- **100% Standalone:** Runs independently with zero companion-module runtime integration, coexistence modes, or external adapters.
 - **Zero `scaling_max_freq` writes** anywhere (`stage2_supported = false`).
 - **Fail-closed CPU-bound gate:** No `CpuBound` escalation when verified pressure evidence is missing, stale, or incomplete.
 - **Distinct Emergency Brake:** Immediate undebounced brake on verified cooling throttling, `gpu.thermal_pwrlevel > 0`, critical temps, or unavailable mandatory sensors.

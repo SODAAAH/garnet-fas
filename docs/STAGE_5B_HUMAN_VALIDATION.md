@@ -4,7 +4,7 @@ This guide covers the **human-operated** POCO X6 5G (`garnet`) validation sequen
 
 ## Prerequisites
 - Install the verified `v4.0.0` module ZIP and Manager APK manually (only after final independent review of Stage 5A).
-- Confirm daemon version reports `4.0.0` (`versionCode = 400`) and standalone mode (no AZenith dependency).
+- Confirm daemon version reports `4.0.0` (`versionCode = 400`) and standalone mode.
 - Verify config migration disabled optional D+ controls (`allow_core_ctl_min_cpus = false`, `allow_gpu_min_freq = false`, `enable_walt_tuning = false`, `enable_ufs_tuning = false`, `enable_thread_priority = false`).
 
 ## Counterbalanced A/B/C/D Test Sequence

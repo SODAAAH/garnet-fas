@@ -32,7 +32,7 @@ Standalone release for Engine (`garnet-fasd` `v4.1.0`), Manager (`v4.1.0`, `vers
 Major standalone architecture milestone for Engine (`garnet-fasd` `v4.0.0`), Manager (`v4.0.0`, `versionCode = 400`), and KernelSU module (`v4.0.0`).
 
 ### What Changed
-- **100% Standalone (AZenith Removed):** Removed all AZenith runtime integration, `OwnershipMode`, adapters, config/IPC fields, shell probes, and Manager UI cards.
+- **100% Standalone Engine:** Runs completely independently with no companion-module integration, coexistence modes, or external adapters.
 - **Safe Legacy Migration (`v3.x → v4.x`):** Upgrades from pre-v4 configs force `operating_mode = "monitoring_only"`, `activation_tier = "monitor_only"`, and disable all optional performance/D+ flags before the new daemon starts.
 - **Thermal Supervisor & Emergency Brake:** Separated warning thresholds (CPU `78.0 °C`, GPU `74.0 °C`, skin `45.5 °C`, battery `42.5 °C`) from undebounced Emergency Brake triggers (verified cooling throttling, `gpu.thermal_pwrlevel > 0`, critical temps, or unavailable mandatory sensors).
 - **Runtime CPU Pressure & Multi-PID Tracking:** Added slow-poll `/proc/<pid>/task/<tid>/schedstat` and `/proc/pressure/cpu` delta collection (fail-closed: coarse utilization fallback removed) and retained verified colon-suffix game family PIDs.

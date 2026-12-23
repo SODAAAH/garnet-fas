@@ -13,7 +13,7 @@ Garnet FAS **never**:
 
 ## 2. Standalone Architecture & Scoped Opt-In Controls
 
-- **100% Standalone (`v4.0.0+`):** All AZenith coexistence hooks, `OwnershipMode`, and config/UI fields were removed.
+- **100% Standalone (`v4.0.0+`):** Runs completely independently with no companion-module coexistence hooks or external control adapters.
 - **Safe Defaults & Legacy Migration:** Fresh installs and upgrades from pre-`v4` configs enforce `operating_mode = "monitoring_only"`, `activation_tier = "monitor_only"`, and disable all optional performance/D+ flags before daemon launch.
 - **Emergency Brake (Undebounced):** Immediately halts boost escalation and restores baseline `uclamp.min` on verified CPU/GPU cooling throttling, `gpu.thermal_pwrlevel > 0`, critical temperatures, or unavailable mandatory safety sensors. Warning thresholds never trigger `ThermalLimited`.
 - **Fail-Closed CPU Pressure Gate:** Coarse utilization heuristics cannot produce CPU-bound escalation; verified `schedstat` and `/proc/pressure/cpu` delta evidence is required.
