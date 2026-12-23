@@ -1,11 +1,16 @@
 use crate::config::{save_config_atomic, save_games_atomic, FasConfig, GamesConfig};
 use crate::diagnostics::hardware_audit::HardwareCapabilitiesReport;
 use crate::diagnostics::logger::RingLogger;
-use crate::diagnostics::recorder::{SessionScorecard, SessionSummary};
-use crate::ipc::protocol::{IpcRequest, IpcResponse, PROTOCOL_VERSION};
-use crate::types::{DaemonSnapshot, OperatingMode};
+use crate::diagnostics::recorder::{
+    check_storage_status, parse_csv_header_schema, validate_session_id, SessionRecorder,
+    SessionScorecard, SessionSummary, MAX_SESSION_STORAGE_BYTES, MIN_FREE_STORAGE_BYTES,
+};
+use crate::ipc::protocol::{
+    ActiveSessionStatus, IpcRequest, IpcResponse, SessionChunkPayload, PROTOCOL_VERSION,
+};
+use crate::types::{DaemonSnapshot, OperatingMode, SessionRecordingMode};
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -94,6 +99,94 @@ pub struct SharedDaemonState {
     pub config_dirty: bool,
     pub pending_downscale_resets: Vec<String>,
     pub force_restore_overrides: bool,
+    pub active_session: ActiveSessionStatus,
+    pub pending_manual_start_pkg: Option<String>,
+    pub pending_manual_stop_id: Option<Option<String>>,
+}
+
+const MAX_IPC_PAGE_LIMIT: usize = 50;
+const MAX_IPC_CHUNK_BYTES: usize = 24 * 1024;
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as usize;
+        let b1 = if chunk.len() > 1 { chunk[1] as usize } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as usize } else { 0 };
+        out.push(TABLE[b0 >> 2] as char);
+        out.push(TABLE[((b0 & 0x03) << 4) | (b1 >> 4)] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((b1 & 0x0f) << 2) | (b2 >> 6)] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[b2 & 0x3f] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn read_file_chunk_bounded(
+    path: &Path,
+    offset: u64,
+    max_bytes: usize,
+) -> Result<(u64, bool, Vec<u8>, Option<String>), (&'static str, String)> {
+    let mut f = fs::File::open(path).map_err(|_| ("not_found", "Requested file not found".to_string()))?;
+    let total = f
+        .metadata()
+        .map_err(|e| ("io_error", e.to_string()))?
+        .len();
+    if offset > total {
+        return Err(("invalid_offset", "Offset exceeds file length".to_string()));
+    }
+    let csv_schema = if offset == 0 && path.extension().and_then(|e| e.to_str()) == Some("csv") {
+        let mut rdr = BufReader::new(&f);
+        let mut hdr = String::new();
+        let _ = rdr.read_line(&mut hdr);
+        let (label, cols) = parse_csv_header_schema(&hdr);
+        Some(format!("{}:{}", label, cols))
+    } else {
+        None
+    };
+    f.seek(SeekFrom::Start(offset))
+        .map_err(|e| ("io_error", e.to_string()))?;
+    let want = max_bytes.clamp(1, MAX_IPC_CHUNK_BYTES);
+    let mut buf = vec![0u8; want];
+    let n = f.read(&mut buf).map_err(|e| ("io_error", e.to_string()))?;
+    buf.truncate(n);
+    let eof = offset.saturating_add(n as u64) >= total;
+    Ok((total, eof, buf, csv_schema))
+}
+
+fn ok_response() -> IpcResponse {
+    IpcResponse::Ok {
+        protocol_version: PROTOCOL_VERSION,
+        message: None,
+        snapshot: None,
+        config: None,
+        games: None,
+        logs: None,
+        sessions: None,
+        scorecards: None,
+        hardware: None,
+        journal_summary: None,
+        macro_caps: None,
+        exported_path: None,
+        exported_json: None,
+        total_sessions: None,
+        session_detail: None,
+        active_session: None,
+        chunk: None,
+        storage_status: None,
+        has_more: None,
+        snapshot_max_started_ms: None,
+        snapshot_max_session_id: None,
+    }
 }
 
 pub fn generate_or_load_token(token_path: &Path) -> Result<String, String> {
@@ -723,6 +816,14 @@ pub fn dispatch_request(
             macro_caps: None,
             exported_path: None,
             exported_json: None,
+            total_sessions: None,
+            session_detail: None,
+            active_session: None,
+            chunk: None,
+            storage_status: None,
+            has_more: None,
+            snapshot_max_started_ms: None,
+            snapshot_max_session_id: None,
         },
         IpcRequest::GetConfig => IpcResponse::Ok {
             protocol_version: PROTOCOL_VERSION,
@@ -738,6 +839,14 @@ pub fn dispatch_request(
             macro_caps: None,
             exported_path: None,
             exported_json: None,
+            total_sessions: None,
+            session_detail: None,
+            active_session: None,
+            chunk: None,
+            storage_status: None,
+            has_more: None,
+            snapshot_max_started_ms: None,
+            snapshot_max_session_id: None,
         },
         IpcRequest::SetOperatingMode { mode } => {
             guard.config.general.operating_mode = mode;
@@ -794,6 +903,14 @@ pub fn dispatch_request(
             macro_caps: None,
             exported_path: None,
             exported_json: None,
+            total_sessions: None,
+            session_detail: None,
+            active_session: None,
+            chunk: None,
+            storage_status: None,
+            has_more: None,
+            snapshot_max_started_ms: None,
+            snapshot_max_session_id: None,
         },
         IpcRequest::UpsertGame { game } => {
             if let Err(e) = validate_package_name(&game.package) {
@@ -859,6 +976,14 @@ pub fn dispatch_request(
             macro_caps: None,
             exported_path: None,
             exported_json: None,
+            total_sessions: None,
+            session_detail: None,
+            active_session: None,
+            chunk: None,
+            storage_status: None,
+            has_more: None,
+            snapshot_max_started_ms: None,
+            snapshot_max_session_id: None,
         },
         IpcRequest::GetSessions { limit } => IpcResponse::Ok {
             protocol_version: PROTOCOL_VERSION,
@@ -874,6 +999,14 @@ pub fn dispatch_request(
             macro_caps: None,
             exported_path: None,
             exported_json: None,
+            total_sessions: None,
+            session_detail: None,
+            active_session: None,
+            chunk: None,
+            storage_status: None,
+            has_more: None,
+            snapshot_max_started_ms: None,
+            snapshot_max_session_id: None,
         },
         IpcRequest::GetSessionScorecards => IpcResponse::Ok {
             protocol_version: PROTOCOL_VERSION,
@@ -889,6 +1022,14 @@ pub fn dispatch_request(
             macro_caps: None,
             exported_path: None,
             exported_json: None,
+            total_sessions: None,
+            session_detail: None,
+            active_session: None,
+            chunk: None,
+            storage_status: None,
+            has_more: None,
+            snapshot_max_started_ms: None,
+            snapshot_max_session_id: None,
         },
         IpcRequest::SetControlMode { mode } => {
             guard.config.general.control_mode = mode;
@@ -1001,6 +1142,14 @@ pub fn dispatch_request(
             macro_caps: None,
             exported_path: None,
             exported_json: None,
+            total_sessions: None,
+            session_detail: None,
+            active_session: None,
+            chunk: None,
+            storage_status: None,
+            has_more: None,
+            snapshot_max_started_ms: None,
+            snapshot_max_session_id: None,
         },
         IpcRequest::GetMacroCapabilities => IpcResponse::Ok {
             protocol_version: PROTOCOL_VERSION,
@@ -1016,6 +1165,14 @@ pub fn dispatch_request(
             macro_caps: Some(guard.snapshot.macro_caps.clone()),
             exported_path: None,
             exported_json: None,
+            total_sessions: None,
+            session_detail: None,
+            active_session: None,
+            chunk: None,
+            storage_status: None,
+            has_more: None,
+            snapshot_max_started_ms: None,
+            snapshot_max_session_id: None,
         },
         IpcRequest::GetHardwareReport => IpcResponse::Ok {
             protocol_version: PROTOCOL_VERSION,
@@ -1031,6 +1188,14 @@ pub fn dispatch_request(
             macro_caps: None,
             exported_path: None,
             exported_json: None,
+            total_sessions: None,
+            session_detail: None,
+            active_session: None,
+            chunk: None,
+            storage_status: None,
+            has_more: None,
+            snapshot_max_started_ms: None,
+            snapshot_max_session_id: None,
         },
         IpcRequest::ExportDiagnosticReport => {
             let report = serde_json::json!({
@@ -1040,13 +1205,12 @@ pub fn dispatch_request(
                 "scorecards": guard.scorecards,
                 "recent_logs": logger.tail(150),
             });
-            let json = serde_json::to_string_pretty(&report).unwrap_or_default();
             let dir = PathBuf::from(&guard.config.general.diagnostics_dir);
+            let ts = guard.snapshot.timestamp_ms;
+            drop(guard);
+            let json = serde_json::to_string_pretty(&report).unwrap_or_default();
             let _ = fs::create_dir_all(&dir);
-            let out_path = dir.join(format!(
-                "garnet_fas_report_{}.json",
-                guard.snapshot.timestamp_ms
-            ));
+            let out_path = dir.join(format!("garnet_fas_report_{}.json", ts));
             match fs::write(&out_path, &json) {
                 Ok(_) => IpcResponse::Ok {
                     protocol_version: PROTOCOL_VERSION,
@@ -1062,6 +1226,14 @@ pub fn dispatch_request(
                     macro_caps: None,
                     exported_path: Some(out_path.to_string_lossy().to_string()),
                     exported_json: Some(json),
+                    total_sessions: None,
+                    session_detail: None,
+                    active_session: None,
+                    chunk: None,
+                    storage_status: None,
+                    has_more: None,
+                    snapshot_max_started_ms: None,
+                    snapshot_max_session_id: None,
                 },
                 Err(e) => IpcResponse::err("export_failed", &e.to_string()),
             }
@@ -1078,6 +1250,279 @@ pub fn dispatch_request(
                 "SafeDisable requested via IPC; releasing all overrides",
             );
             IpcResponse::empty_ok("safe_disabled")
+        }
+        IpcRequest::ListSessionsPaged {
+            offset,
+            limit,
+            before_started_ms,
+            before_session_id,
+            snapshot_max_started_ms,
+            snapshot_max_session_id,
+        } => {
+            if let Some(ref sid) = before_session_id {
+                if !validate_session_id(sid) {
+                    return IpcResponse::err("invalid_cursor", "Invalid before_session_id");
+                }
+            }
+            if let Some(ref sid) = snapshot_max_session_id {
+                if !validate_session_id(sid) {
+                    return IpcResponse::err("invalid_cursor", "Invalid snapshot_max_session_id");
+                }
+            }
+            let sessions_dir = PathBuf::from(&guard.config.general.diagnostics_dir).join("sessions");
+            drop(guard);
+            let before = match (before_started_ms, before_session_id.as_deref()) {
+                (Some(ts), Some(sid)) => Some((ts, sid)),
+                (None, None) => None,
+                _ => {
+                    return IpcResponse::err(
+                        "invalid_cursor",
+                        "before_started_ms and before_session_id must be provided together",
+                    );
+                }
+            };
+            let snap_max = match (snapshot_max_started_ms, snapshot_max_session_id.as_deref()) {
+                (Some(ts), Some(sid)) => Some((ts, sid)),
+                (None, None) => None,
+                _ => {
+                    return IpcResponse::err(
+                        "invalid_cursor",
+                        "snapshot_max_started_ms and snapshot_max_session_id must be provided together",
+                    );
+                }
+            };
+            let rec = SessionRecorder::new(sessions_dir);
+            let (page, total, has_more_val, max_ts, max_sid) = rec.list_sessions_cursor(
+                offset,
+                limit.clamp(1, MAX_IPC_PAGE_LIMIT),
+                snap_max,
+                before,
+            );
+            let mut resp = ok_response();
+            if let IpcResponse::Ok {
+                ref mut sessions,
+                ref mut total_sessions,
+                ref mut has_more,
+                ref mut snapshot_max_started_ms,
+                ref mut snapshot_max_session_id,
+                ..
+            } = resp
+            {
+                *sessions = Some(page);
+                *total_sessions = Some(total);
+                *has_more = Some(has_more_val);
+                *snapshot_max_started_ms = max_ts;
+                *snapshot_max_session_id = max_sid;
+            }
+            resp
+        }
+        IpcRequest::GetActiveSession => {
+            let mut resp = ok_response();
+            if let IpcResponse::Ok {
+                ref mut active_session,
+                ..
+            } = resp
+            {
+                *active_session = Some(guard.active_session.clone());
+            }
+            resp
+        }
+        IpcRequest::StartManualSession { package } => {
+            if let Err(msg) = validate_package_name(&package) {
+                return IpcResponse::err("invalid_package", &msg);
+            }
+            if !guard.games.games.iter().any(|g| g.enabled && g.package == package) {
+                return IpcResponse::err(
+                    "game_not_configured",
+                    "Package is not an enabled configured game",
+                );
+            }
+            if !guard.config.general.record_sessions
+                || guard.config.general.session_recording_mode == SessionRecordingMode::Disabled
+            {
+                return IpcResponse::err(
+                    "recording_disabled",
+                    "Session recording is disabled in settings",
+                );
+            }
+            if guard.active_session.session_id.is_some() {
+                return IpcResponse::err(
+                    "session_already_active",
+                    "A recording session is already active",
+                );
+            }
+            if guard.pending_manual_start_pkg.is_some() {
+                return IpcResponse::err(
+                    "start_already_pending",
+                    "A manual recording start request is already pending",
+                );
+            }
+            guard.pending_manual_start_pkg = Some(package.clone());
+            guard.active_session.last_recording_error = None;
+            logger.log(
+                "INFO",
+                "recorder",
+                &format!("Manual match recording requested (pending) for {}", package),
+            );
+            IpcResponse::empty_ok("manual_start_pending")
+        }
+        IpcRequest::StopManualSession { session_id } => {
+            if let Some(ref sid) = session_id {
+                if !validate_session_id(sid) {
+                    return IpcResponse::err("invalid_session_id", "Invalid session_id");
+                }
+            }
+            if guard.pending_manual_stop_id.is_some() {
+                return IpcResponse::empty_ok("already_stopping");
+            }
+            if guard.active_session.session_id.is_none() {
+                return IpcResponse::empty_ok("already_stopped");
+            }
+            if guard.active_session.qualification_source.as_deref() != Some("user_declared_match")
+            {
+                return IpcResponse::err(
+                    "not_manual_session",
+                    "Active session is automatic; cannot stop with manual-only stop command",
+                );
+            }
+            if let Some(ref req_sid) = session_id {
+                if guard.active_session.session_id.as_deref() != Some(req_sid.as_str()) {
+                    return IpcResponse::err(
+                        "session_id_mismatch",
+                        "Requested session_id does not match active manual session",
+                    );
+                }
+            }
+            guard.pending_manual_stop_id = Some(session_id);
+            logger.log("INFO", "recorder", "Manual match recording stop pending");
+            IpcResponse::empty_ok("manual_stop_pending")
+        }
+        IpcRequest::SetSessionRecordingMode {
+            record_sessions,
+            mode,
+        } => {
+            // Strictly independent: NEVER modifies operating_mode, activation_tier, or hardware permissions.
+            guard.config.general.record_sessions = record_sessions;
+            guard.config.general.session_recording_mode = mode;
+            guard.config_dirty = true;
+            if let Err(e) = save_config_atomic(&guard.config_path, &guard.config) {
+                return IpcResponse::err("persist_failed", &e);
+            }
+            guard.snapshot.session_recording_mode = mode;
+            guard.active_session.record_sessions = record_sessions;
+            guard.active_session.recording_mode = mode;
+            logger.log(
+                "INFO",
+                "recorder",
+                &format!(
+                    "Session recording settings updated: enabled={}, mode={:?}",
+                    record_sessions, mode
+                ),
+            );
+            IpcResponse::empty_ok("recording_mode_updated")
+        }
+        IpcRequest::GetSessionDetail { session_id } => {
+            if !validate_session_id(&session_id) {
+                return IpcResponse::err("invalid_session_id", "Invalid session_id");
+            }
+            let sessions_dir = PathBuf::from(&guard.config.general.diagnostics_dir).join("sessions");
+            drop(guard);
+            let rec = SessionRecorder::new(sessions_dir);
+            let Some(detail) = rec.get_session_detail(&session_id) else {
+                return IpcResponse::err("not_found", "Session not found");
+            };
+            let mut resp = ok_response();
+            if let IpcResponse::Ok {
+                ref mut session_detail,
+                ..
+            } = resp
+            {
+                *session_detail = Some(detail);
+            }
+            resp
+        }
+        IpcRequest::ReadSessionChunk {
+            session_id,
+            file_kind,
+            offset,
+            max_bytes,
+        } => {
+            if !validate_session_id(&session_id) {
+                return IpcResponse::err("invalid_session_id", "Invalid session_id");
+            }
+            let sessions_dir = PathBuf::from(&guard.config.general.diagnostics_dir).join("sessions");
+            drop(guard);
+            let file_name = match file_kind.as_str() {
+                "csv" => format!("{}.csv", session_id),
+                "intervals" => format!("{}_intervals.csv", session_id),
+                "json" => format!("{}.json", session_id),
+                _ => {
+                    return IpcResponse::err(
+                        "invalid_file_kind",
+                        "file_kind must be csv, intervals, or json",
+                    );
+                }
+            };
+            let target = sessions_dir.join(file_name);
+            let (total_bytes, eof, data, csv_schema) =
+                match read_file_chunk_bounded(&target, offset, max_bytes) {
+                    Ok(v) => v,
+                    Err((code, msg)) => return IpcResponse::err(code, &msg),
+                };
+            let mut resp = ok_response();
+            if let IpcResponse::Ok { ref mut chunk, .. } = resp {
+                *chunk = Some(SessionChunkPayload {
+                    session_id,
+                    file_kind,
+                    offset,
+                    total_bytes,
+                    eof,
+                    data_base64: base64_encode(&data),
+                    csv_schema,
+                });
+            }
+            resp
+        }
+        IpcRequest::ReadLogChunk { offset, max_bytes } => {
+            let log_path = PathBuf::from(&guard.config.general.diagnostics_dir).join("garnet-fasd.log");
+            drop(guard);
+            let (total_bytes, eof, data, _) =
+                match read_file_chunk_bounded(&log_path, offset, max_bytes) {
+                    Ok(v) => v,
+                    Err((code, msg)) => return IpcResponse::err(code, &msg),
+                };
+            let mut resp = ok_response();
+            if let IpcResponse::Ok { ref mut chunk, .. } = resp {
+                *chunk = Some(SessionChunkPayload {
+                    session_id: "diagnostics".to_string(),
+                    file_kind: "log".to_string(),
+                    offset,
+                    total_bytes,
+                    eof,
+                    data_base64: base64_encode(&data),
+                    csv_schema: None,
+                });
+            }
+            resp
+        }
+        IpcRequest::GetRecordingStorageStatus => {
+            let sessions_dir = PathBuf::from(&guard.config.general.diagnostics_dir).join("sessions");
+            drop(guard);
+            let st = check_storage_status(
+                &sessions_dir,
+                MAX_SESSION_STORAGE_BYTES,
+                MIN_FREE_STORAGE_BYTES,
+                None,
+            );
+            let mut resp = ok_response();
+            if let IpcResponse::Ok {
+                ref mut storage_status,
+                ..
+            } = resp
+            {
+                *storage_status = Some(st);
+            }
+            resp
         }
     }
 }

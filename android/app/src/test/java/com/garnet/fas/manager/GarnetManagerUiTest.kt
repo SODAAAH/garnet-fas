@@ -55,7 +55,7 @@ class GarnetManagerUiTest {
         gameDraft: GameDraftState? = null
     ): FasUiState {
         val snap = DaemonSnapshot(
-            engine_version = "3.2.3",
+            engine_version = "4.0.0",
             protocol_version = 1,
             device_codename = "garnet",
             operating_mode = OperatingMode.ADAPTIVE,
@@ -141,7 +141,7 @@ class GarnetManagerUiTest {
                 GarnetManagerShell(state = testState(connected = true, paused = true), darkTheme = true)
             }
         }
-        composeRule.onNodeWithText("Manager 3.2.3 · Engine 3.2.3 · garnet").assertIsDisplayed()
+        composeRule.onNodeWithText("Manager 4.1.0 · Engine 4.0.0 · garnet").assertIsDisplayed()
         composeRule.onNodeWithTag("header_conn_badge").assertIsDisplayed()
         composeRule.onNodeWithTag("header_paused_badge").assertIsDisplayed()
     }
@@ -250,7 +250,7 @@ class GarnetManagerUiTest {
     fun systemShowsReadOnlyLockedCapabilities() {
         composeRule.setContent {
             GarnetFasTheme(darkTheme = false) {
-                GarnetManagerShell(state = testState(), darkTheme = false, initialTab = 3)
+                GarnetManagerShell(state = testState(), darkTheme = false, initialTab = 4)
             }
         }
         composeRule.onNodeWithText("Hardware Capabilities").assertIsDisplayed()
@@ -265,5 +265,43 @@ class GarnetManagerUiTest {
         composeRule.onNodeWithTag("system_screen")
             .performScrollToNode(hasTestTag("technical_diagnostics_content"))
         composeRule.onNodeWithTag("technical_diagnostics_content").assertIsDisplayed()
+    }
+
+    @Test
+    fun historyTabShowsLegacySessionAndRecordingMode() {
+        val legacy = com.garnet.fas.manager.data.SessionSummary(
+            session_id = "session_legacy_1",
+            pkg = "com.mobile.legends",
+            display_name = "Mobile Legends",
+            started_ms = 1_700_000_000_000L,
+            ended_ms = 1_700_000_060_000L,
+            samples = 60,
+            avg_fps = 119.0,
+            low_1pct_fps = 92.0,
+            p95_frame_time_ms = 9.1,
+            p99_frame_time_ms = 11.4,
+            max_cpu_c = 68.0,
+            max_gpu_c = 60.0,
+            mode = "monitoring_only",
+            profile = "competitive",
+            csv_path = "/tmp/legacy.csv",
+            status = "legacy",
+            qualification_source = "legacy_unverified"
+        )
+        composeRule.setContent {
+            GarnetFasTheme(darkTheme = false) {
+                GarnetManagerShell(
+                    state = testState().copy(
+                        historySessions = listOf(legacy),
+                        totalHistorySessions = 1
+                    ),
+                    darkTheme = false,
+                    initialTab = 3
+                )
+            }
+        }
+        composeRule.onNodeWithTag("history_screen").assertIsDisplayed()
+        composeRule.onNodeWithTag("btn_start_recording").assertIsDisplayed()
+        composeRule.onNodeWithText("Legacy — foreground-triggered; gameplay not verified").assertIsDisplayed()
     }
 }

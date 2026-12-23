@@ -1,5 +1,45 @@
 # Changelog — Garnet FAS
 
+## v4.1.0 (2026-12-23) — Session History, Export, Identification UX & Share Fix
+
+Standalone release for Engine (`garnet-fasd` `v4.1.0`), Manager (`v4.1.0`, `versionCode = 410`), and KernelSU module (`v4.1.0`). Builds on the `v4.0.0` standalone engine with local session recording, history browsing, header-aware identification, and on-device ZIP export/sharing (no ADB required).
+
+### User-Facing Changes
+- **New History Tab (5-Tab Manager):** Browse recorded sessions newest-first with stable cursor pagination (`50` per page), honest qualification badges (`Legacy — foreground-triggered; gameplay not verified`, `User-Declared Match`, `Active Game Use (Auto-Qualified)`), and a storage usage banner (`100 MiB` quota readout).
+- **Session Identification UX:** History cards show a compact unique ID suffix (`ID: …<last10>`) and actual CSV header-derived format (`Legacy · 20 data fields`, `Legacy (v3.2.2) · 38 data fields`, `v4.0.0 · 41 data fields`, `v4.1.0 · 53 data fields`, or `Unknown`). Session Detail adds an **Identification** header with the full ID and a **Copy Session ID** button (copies only the ID, with confirmation).
+- **10-Section Session Detail & Gap-Aware Charts:** Missing columns from older 20-col and 38-col recordings show `Unavailable` (never fabricated `0.0`). FPS and CPU temp timelines break on missing samples or gaps `> 3.5 s`.
+- **On-Phone Export & Share ZIP (Android 16 / HyperOS Fix):**
+  - Single-session **Share ZIP** validates the generated archive, sets `ClipData` and `FLAG_GRANT_READ_URI_PERMISSION` on both the `ACTION_SEND` and chooser intents, retains cached ZIPs for `24 h` (`.tmp` for `10 min`), and surfaces visible error banners on failure.
+  - **Save All** uses a stable cursor snapshot (`started_ms DESC, session_id DESC`) so concurrent recordings cannot shift pages or silently omit sessions.
+  - **Share Log** exports daemon-wide diagnostics with explicit global-log disclosure and defensive token redaction.
+- **Safety-Neutral Recording Modes (`config_schema_version = 5`):**
+  - Supports **Off**, **Manual** (`manual_match`, default for fresh installs), and **Auto (Opt-in)** (`auto_active_game_use` with disclosure dialog).
+  - Recording mode changes never alter `operating_mode`, `activation_tier`, or hardware actuation permissions.
+- **53-Column Telemetry (`CSV_HEADER_V410`):** Appends pressure, supervisor, Emergency Brake, `applied_uclamp_min`, `clamped_tids_count`, `battery_level_pct`, and `phase` columns while preserving `20`/`38`/`41`-column backward compatibility.
+
+### Technical & Safety Improvements
+- **Bounded Authenticated Header Reads:** History format labels come from existing `read_session_chunk(..., offset = 0, max_bytes = 1)` `csv_schema` metadata (no new endpoint, no full CSV downloads, no direct file reads).
+- **Interaction Observer Hardening:** Bounded subprocess execution (`2 s` timeout, `256 KiB` cap, `3 s` join timeout), private Unix process-group cleanup on normal exit and timeout, checked `fcntl(F_GETFL/F_SETFL)` nonblocking stdout setup, and Bionic AArch64 `SigInfo` `#[repr(C, align(8))]` ABI alignment verified against NDK `27.2.12479018`.
+- **Clock-Reset Recovery:** Safely resets interaction timestamp tracking on clock discontinuities without stalling recording.
+
+### Verification Status (`v4.1.0`)
+- **Host tests:** `121` Rust tests (`1` lib + `120` engine), `36` Android unit & Compose UI tests, `4` packaging tests.
+- **Live on POCO X6 5G (`garnet`, Android 16, Monitor Only):** Passed first boot & schema-5 migration, 69-session cursor pagination & legacy badges, Session A (20-col) and Session B (38-col) detail views, History ID/Format UX & Detail header screenshots, single-session **Share ZIP** (`6/6` manifest SHAs, `0` token hits), **Save All** (`69/69` sessions, `346` files), **Share Log**, storage banner, and `Manual` ↔ `Auto (Opt-in)` safety neutrality.
+- **Pending live gameplay checks:** Checklist items `#4–#8` (manual match recording lifecycle & 53-col live match detail) and `#12` (auto notification-shade / lock gates) in `docs/STAGE_V410_HUMAN_VALIDATION.md`.
+
+## v4.0.0 (2026-12-23) — Standalone Gaming Performance Engine
+
+Major standalone architecture milestone for Engine (`garnet-fasd` `v4.0.0`), Manager (`v4.0.0`, `versionCode = 400`), and KernelSU module (`v4.0.0`).
+
+### What Changed
+- **100% Standalone (AZenith Removed):** Removed all AZenith runtime integration, `OwnershipMode`, adapters, config/IPC fields, shell probes, and Manager UI cards.
+- **Safe Legacy Migration (`v3.x → v4.x`):** Upgrades from pre-v4 configs force `operating_mode = "monitoring_only"`, `activation_tier = "monitor_only"`, and disable all optional performance/D+ flags before the new daemon starts.
+- **Thermal Supervisor & Emergency Brake:** Separated warning thresholds (CPU `78.0 °C`, GPU `74.0 °C`, skin `45.5 °C`, battery `42.5 °C`) from undebounced Emergency Brake triggers (verified cooling throttling, `gpu.thermal_pwrlevel > 0`, critical temps, or unavailable mandatory sensors).
+- **Runtime CPU Pressure & Multi-PID Tracking:** Added slow-poll `/proc/<pid>/task/<tid>/schedstat` and `/proc/pressure/cpu` delta collection (fail-closed: coarse utilization fallback removed) and retained verified colon-suffix game family PIDs.
+- **Fail-Closed GameManager Restoration (`90% → 100%`):** Validates complete outer AOSP brackets, flat `Current mode`, strict `Modes` body parsing, explicit `Use Angle: false` preservation, unknown-active-mode broad-reset blocking, and crash-durable transaction directory sync.
+- **UI & Quick Settings Hardening:** `FasQuickTileService` fails closed on disabled, paused, Emergency Brake, `ErrorSafeMode`, or stale/missing snapshots. `UiStateLayers` distinguishes `Warning`, `Stale Hold`, `Observing`, `Sensors Unavailable`, and `Emergency Brake`.
+- **Release Packaging Checks:** Added ELF machine validation (`0xB7` AArch64, `0xF7` eBPF), version-parity enforcement, and Git provenance tracking in `tools/package_release.py`.
+
 ## v3.2.3 (2026-12-21) — 3-Zone Thermal Policy, Classifier Separation, Decoupled Taper & Vendor-Cap Telemetry
 
 Synchronized release for Engine (`garnet-fasd` `v3.2.3`), Manager (`v3.2.3`, `versionCode = 323`), and KernelSU module (`v3.2.3`). All threshold values below are **first-pass experimental validation targets** pending live 15-minute and 45–60-minute MLBB soak verification.

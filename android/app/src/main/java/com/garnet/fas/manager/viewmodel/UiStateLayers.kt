@@ -330,11 +330,18 @@ object MetricFormatter {
     }
 
     /**
-     * Resolves the effective 3-zone thermal state with backward-compatible fallback
-     * for older daemon payloads omitting `thermal_zone`.
+     * Resolves the effective 3-zone thermal state with fail-closed handling for unavailable
+     * sensors and observing startup grace (without falsely reporting Emergency Brake when
+     * sensors are merely unavailable).
      */
     fun resolveThermalZone(snapshot: DaemonSnapshot?): ThermalZone {
         val snap = snapshot ?: return ThermalZone.NORMAL
+        if (snap.thermal.emergency_brake_active ||
+            snap.actuation.emergency_brake_active ||
+            snap.thermal.supervisor_state == com.garnet.fas.manager.data.ThermalSupervisorState.EMERGENCY_BRAKE
+        ) {
+            return ThermalZone.THERMAL_LIMITED
+        }
         if (snap.thermal_zone != ThermalZone.NORMAL) return snap.thermal_zone
         if (snap.actuation.thermal_zone != ThermalZone.NORMAL) return snap.actuation.thermal_zone
         if (snap.controller_state == com.garnet.fas.manager.data.ControllerState.THERMAL_LIMITED ||
@@ -342,7 +349,54 @@ object MetricFormatter {
         ) {
             return ThermalZone.THERMAL_LIMITED
         }
+        val sensorsUnavailable = snap.thermal.sensor_confidence == MetricConfidence.UNAVAILABLE ||
+            snap.thermal.unavailable_domains.isNotEmpty()
+        if (snap.thermal.supervisor_state == com.garnet.fas.manager.data.ThermalSupervisorState.WARNING ||
+            snap.thermal.supervisor_state == com.garnet.fas.manager.data.ThermalSupervisorState.STALE_HOLD ||
+            snap.thermal.supervisor_state == com.garnet.fas.manager.data.ThermalSupervisorState.OBSERVING ||
+            snap.thermal.startup_grace_active ||
+            sensorsUnavailable
+        ) {
+            return ThermalZone.THERMAL_GUARD
+        }
         return ThermalZone.NORMAL
+    }
+
+    /**
+     * Distinct user-visible label separating Emergency Brake, Stale Hold, Observing (with/without
+     * unavailable sensors), Sensors Unavailable, diagnostic Warning, and healthy Normal.
+     */
+    fun resolveThermalDisplayLabel(
+        snapshot: DaemonSnapshot?,
+        displayedThermal: ThermalStage = ThermalStage.NOMINAL
+    ): String {
+        val snap = snapshot ?: return "Sensors Unavailable"
+        val isEmergency = snap.thermal.emergency_brake_active ||
+            snap.actuation.emergency_brake_active ||
+            snap.thermal.supervisor_state == com.garnet.fas.manager.data.ThermalSupervisorState.EMERGENCY_BRAKE ||
+            snap.controller_state == com.garnet.fas.manager.data.ControllerState.THERMAL_LIMITED ||
+            displayedThermal == ThermalStage.HARD_THERMAL_LIMITED ||
+            snap.thermal_zone == ThermalZone.THERMAL_LIMITED ||
+            snap.actuation.thermal_zone == ThermalZone.THERMAL_LIMITED
+        if (isEmergency) return "Emergency Brake"
+        if (snap.thermal.supervisor_state == com.garnet.fas.manager.data.ThermalSupervisorState.STALE_HOLD) {
+            return "Stale Hold"
+        }
+        val sensorsUnavailable = snap.thermal.sensor_confidence == MetricConfidence.UNAVAILABLE ||
+            snap.thermal.unavailable_domains.isNotEmpty()
+        val isObserving = snap.thermal.startup_grace_active ||
+            snap.thermal.supervisor_state == com.garnet.fas.manager.data.ThermalSupervisorState.OBSERVING
+        if (isObserving) {
+            return if (sensorsUnavailable) "Observing (unavailable)" else "Observing"
+        }
+        if (sensorsUnavailable) return "Sensors Unavailable"
+        if (snap.thermal.supervisor_state == com.garnet.fas.manager.data.ThermalSupervisorState.WARNING ||
+            snap.thermal_zone == ThermalZone.THERMAL_GUARD ||
+            snap.actuation.thermal_zone == ThermalZone.THERMAL_GUARD
+        ) {
+            return "Warning (diag)"
+        }
+        return "Normal"
     }
 
     fun formatPowerState(thermal: ThermalTelemetry?): String? {
@@ -438,4 +492,35 @@ interface FasRepository {
     suspend fun upsertGame(game: GameProfileEntry): Result<String>
     suspend fun exportDiagnosticReport(): Result<Pair<String, String>>
     suspend fun safeDisable(): Result<String>
+    // v4.1.0 session history & bounded export methods (safe defaults for older fakes/tests).
+    suspend fun listSessionsPaged(
+        offset: Int = 0,
+        limit: Int = 20,
+        beforeStartedMs: Long? = null,
+        beforeSessionId: String? = null,
+        snapshotMaxStartedMs: Long? = null,
+        snapshotMaxSessionId: String? = null
+    ): Result<com.garnet.fas.manager.data.SessionPageResult> =
+        Result.success(com.garnet.fas.manager.data.SessionPageResult(emptyList(), 0))
+    suspend fun getActiveSession(): Result<com.garnet.fas.manager.data.ActiveSessionStatus> =
+        Result.success(com.garnet.fas.manager.data.ActiveSessionStatus())
+    suspend fun startManualSession(pkg: String): Result<String> = Result.failure(UnsupportedOperationException())
+    suspend fun stopManualSession(sessionId: String? = null): Result<String> = Result.failure(UnsupportedOperationException())
+    suspend fun setSessionRecordingMode(
+        recordSessions: Boolean,
+        mode: com.garnet.fas.manager.data.SessionRecordingMode
+    ): Result<String> = Result.failure(UnsupportedOperationException())
+    suspend fun getSessionDetail(sessionId: String): Result<SessionSummary> = Result.failure(UnsupportedOperationException())
+    suspend fun readSessionChunk(
+        sessionId: String,
+        fileKind: String,
+        offset: Long,
+        maxBytes: Int = 24 * 1024
+    ): Result<com.garnet.fas.manager.data.SessionChunkPayload> = Result.failure(UnsupportedOperationException())
+    suspend fun readLogChunk(
+        offset: Long,
+        maxBytes: Int = 24 * 1024
+    ): Result<com.garnet.fas.manager.data.SessionChunkPayload> = Result.failure(UnsupportedOperationException())
+    suspend fun getRecordingStorageStatus(): Result<com.garnet.fas.manager.data.RecordingStorageStatus> =
+        Result.success(com.garnet.fas.manager.data.RecordingStorageStatus())
 }

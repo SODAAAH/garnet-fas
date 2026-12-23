@@ -58,6 +58,43 @@ pub enum ThermalStage {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum SensorFreshnessState {
+    #[default]
+    Observing,
+    Fresh,
+    Estimated,
+    Stale,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThermalSupervisorState {
+    #[default]
+    Observing,
+    Normal,
+    Warning,
+    StaleHold,
+    EmergencyBrake,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DomainFreshnessTelemetry {
+    pub domain: String,
+    #[serde(default)]
+    pub last_valid_ms: Option<u64>,
+    #[serde(default)]
+    pub age_ms: Option<u64>,
+    #[serde(default)]
+    pub consecutive_failures: u32,
+    #[serde(default)]
+    pub state: SensorFreshnessState,
+    #[serde(default)]
+    pub unchanged_120s_diagnostic: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ThermalZone {
     #[default]
     Normal,
@@ -278,6 +315,26 @@ pub enum FrameSourceKind {
     Unavailable,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SceneState {
+    #[default]
+    Unknown,
+    Transitioning,
+    ActiveGameplay,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CpuBoundEvidenceKind {
+    #[default]
+    None,
+    TierASchedstat,
+    TierAPsiWithDemand,
+    TierBLittleCoreSustained,
+    TierBBigClusterUnsaturatedGpu,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MetricConfidence {
@@ -344,6 +401,18 @@ pub struct FrameMetrics {
     pub observer_backend: String,
     #[serde(default)]
     pub ebpf_fallback_reason: Option<String>,
+    #[serde(default)]
+    pub scene_state: SceneState,
+    #[serde(default)]
+    pub dropped_events_cumulative: u64,
+    #[serde(default)]
+    pub dropped_events_interval_delta: u64,
+    #[serde(default)]
+    pub batch_incomplete: bool,
+    #[serde(default)]
+    pub excluded_gap_count: u64,
+    #[serde(default)]
+    pub excluded_gap_total_ms: f64,
 }
 
 impl Default for FrameMetrics {
@@ -383,6 +452,12 @@ impl Default for FrameMetrics {
             static_screen: false,
             observer_backend: String::new(),
             ebpf_fallback_reason: None,
+            scene_state: SceneState::Unknown,
+            dropped_events_cumulative: 0,
+            dropped_events_interval_delta: 0,
+            batch_incomplete: false,
+            excluded_gap_count: 0,
+            excluded_gap_total_ms: 0.0,
         }
     }
 }
@@ -450,6 +525,24 @@ pub struct CpuTelemetry {
     pub big_governor: String,
     #[serde(default)]
     pub topology: CpuTopologyInfo,
+    #[serde(default)]
+    pub verified_game_thread_runtime_delta_ticks: u64,
+    #[serde(default)]
+    pub schedstat_available: bool,
+    #[serde(default)]
+    pub schedstat_wait_delta_ns: u64,
+    #[serde(default)]
+    pub schedstat_run_delta_ns: u64,
+    #[serde(default)]
+    pub psi_available: bool,
+    #[serde(default)]
+    pub psi_cpu_some_delta_us: u64,
+    #[serde(default)]
+    pub tier1_little_core_streak: u32,
+    #[serde(default)]
+    pub tier1_little_core_sustained: bool,
+    #[serde(default)]
+    pub pressure_evidence_populated: bool,
 }
 
 impl Default for CpuTelemetry {
@@ -472,6 +565,15 @@ impl Default for CpuTelemetry {
             little_governor: String::new(),
             big_governor: String::new(),
             topology: CpuTopologyInfo::default(),
+            verified_game_thread_runtime_delta_ticks: 0,
+            schedstat_available: false,
+            schedstat_wait_delta_ns: 0,
+            schedstat_run_delta_ns: 0,
+            psi_available: false,
+            psi_cpu_some_delta_us: 0,
+            tier1_little_core_streak: 0,
+            tier1_little_core_sustained: false,
+            pressure_evidence_populated: false,
         }
     }
 }
@@ -554,6 +656,28 @@ pub struct ThermalTelemetry {
     pub stage2_supported: bool,
     #[serde(default)]
     pub stale_sensor_count: u32,
+    #[serde(default)]
+    pub supervisor_state: ThermalSupervisorState,
+    #[serde(default)]
+    pub startup_grace_active: bool,
+    #[serde(default)]
+    pub emergency_brake_active: bool,
+    #[serde(default)]
+    pub emergency_reasons: Vec<String>,
+    #[serde(default)]
+    pub warning_domains: Vec<String>,
+    #[serde(default)]
+    pub stale_domains: Vec<String>,
+    #[serde(default)]
+    pub unavailable_domains: Vec<String>,
+    #[serde(default)]
+    pub release_blockers: Vec<String>,
+    #[serde(default)]
+    pub domain_freshness: Vec<DomainFreshnessTelemetry>,
+    #[serde(default)]
+    pub optional_dplus_blocked: bool,
+    #[serde(default)]
+    pub boost_escalation_frozen: bool,
 }
 
 fn default_measured_confidence() -> MetricConfidence {
@@ -591,6 +715,17 @@ impl Default for ThermalTelemetry {
             thermal_stage: ThermalStage::Nominal,
             stage2_supported: false,
             stale_sensor_count: 0,
+            supervisor_state: ThermalSupervisorState::Observing,
+            startup_grace_active: false,
+            emergency_brake_active: false,
+            emergency_reasons: Vec::new(),
+            warning_domains: Vec::new(),
+            stale_domains: Vec::new(),
+            unavailable_domains: Vec::new(),
+            release_blockers: Vec::new(),
+            domain_freshness: Vec::new(),
+            optional_dplus_blocked: false,
+            boost_escalation_frozen: false,
         }
     }
 }
@@ -686,6 +821,14 @@ pub struct ActuationPlan {
     pub tier2_uclamp_cap: Option<u32>,
     #[serde(default)]
     pub tier3_uclamp_cap: Option<u32>,
+    #[serde(default)]
+    pub thermal_supervisor_state: ThermalSupervisorState,
+    #[serde(default)]
+    pub emergency_brake_active: bool,
+    #[serde(default)]
+    pub optional_dplus_blocked: bool,
+    #[serde(default)]
+    pub boost_escalation_frozen: bool,
 }
 
 fn default_mode_monitoring() -> OperatingMode {
@@ -742,6 +885,10 @@ impl Default for ActuationPlan {
             control_mode: ControlLawMode::AdpfPid,
             tier2_uclamp_cap: None,
             tier3_uclamp_cap: None,
+            thermal_supervisor_state: ThermalSupervisorState::Observing,
+            emergency_brake_active: false,
+            optional_dplus_blocked: false,
+            boost_escalation_frozen: false,
         }
     }
 }
@@ -807,4 +954,15 @@ pub struct DaemonSnapshot {
     pub macro_caps: MacroCapabilities,
     #[serde(default)]
     pub thermal_zone: ThermalZone,
+    #[serde(default)]
+    pub session_recording_mode: SessionRecordingMode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionRecordingMode {
+    Disabled,
+    #[default]
+    ManualMatch,
+    AutoActiveGameUse,
 }

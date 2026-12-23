@@ -2,8 +2,13 @@ package com.garnet.fas.manager
 
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.tween
@@ -65,10 +70,15 @@ import com.garnet.fas.manager.data.FasProfile
 import com.garnet.fas.manager.data.GameProfileEntry
 import com.garnet.fas.manager.data.MacroConfig
 import com.garnet.fas.manager.data.ProfileTuning
+import com.garnet.fas.manager.data.SessionRecordingMode
+import com.garnet.fas.manager.data.SessionSummary
+import com.garnet.fas.manager.export.SessionExporter
 import com.garnet.fas.manager.ui.components.StatusBadge
 import com.garnet.fas.manager.ui.screens.DashboardScreen
 import com.garnet.fas.manager.ui.screens.GamesScreen
+import com.garnet.fas.manager.ui.screens.HistoryScreen
 import com.garnet.fas.manager.ui.screens.PerformanceScreen
+import com.garnet.fas.manager.ui.screens.SessionDetailScreen
 import com.garnet.fas.manager.ui.screens.SystemScreen
 import com.garnet.fas.manager.ui.theme.GarnetFasTheme
 import com.garnet.fas.manager.ui.theme.GarnetPrimitives
@@ -131,7 +141,20 @@ class MainActivity : ComponentActivity() {
                     onExport = vm::exportDiagnostics,
                     onSafeDisable = vm::safeDisableDaemon,
                     onClearBanners = vm::clearBanners,
-                    onRefreshSecondary = vm::refreshSecondaryData
+                    onRefreshSecondary = vm::refreshSecondaryData,
+                    onRefreshHistory = { reset -> vm.refreshHistory(reset) },
+                    onStartManualSession = vm::startManualSession,
+                    onStopManualSession = vm::stopManualSession,
+                    onSetSessionRecordingMode = vm::setSessionRecordingMode,
+                    onOpenSessionDetail = vm::openSessionDetail,
+                    onCloseSessionDetail = vm::closeSessionDetail,
+                    onExportSessions = { list, forShare -> vm.exportSessions(list, includeLogs = true, forShare = forShare) },
+                    onExportAllSessions = { forShare -> vm.exportAllSessions(forShare = forShare) },
+                    onExportLogsOnly = { forShare -> vm.exportLogsOnly(forShare = forShare) },
+                    onCancelExport = vm::cancelExport,
+                    onCopyZipToUri = vm::copyZipToUri,
+                    onClearExportTargets = vm::clearExportTargets,
+                    onReportExportError = vm::reportExportError
                 )
             }
         }
@@ -182,6 +205,15 @@ internal object NavIcons {
                 moveTo(7.7f, 10f); lineTo(7.7f, 13f)
                 moveTo(15.2f, 10.8f); lineTo(15.3f, 10.8f)
                 moveTo(17.3f, 12.4f); lineTo(17.4f, 12.4f)
+            }
+        }
+    }
+    val History: ImageVector by lazy {
+        vectorIcon("History") {
+            path(stroke = SolidColor(Color.White), strokeLineWidth = 1.9f, strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round) {
+                moveTo(3f, 12f)
+                arcTo(9f, 9f, 0f, isMoreThanHalf = true, isPositiveArc = true, 6f, 18.7f)
+                moveTo(12f, 7f); lineTo(12f, 12f); lineTo(15.5f, 14f)
             }
         }
     }
@@ -242,6 +274,7 @@ private enum class NavDest(val label: String, val icon: ImageVector, val testTag
     MONITOR("Monitor", NavIcons.Monitor, "nav_monitor"),
     TUNE("Tune", NavIcons.Tune, "nav_tune"),
     GAMES("Games", NavIcons.Games, "nav_games"),
+    HISTORY("History", NavIcons.History, "nav_history"),
     SYSTEM("System", NavIcons.System, "nav_system")
 }
 
@@ -269,9 +302,64 @@ fun GarnetManagerShell(
     onExport: () -> Unit = {},
     onSafeDisable: () -> Unit = {},
     onClearBanners: () -> Unit = {},
-    onRefreshSecondary: () -> Unit = {}
+    onRefreshSecondary: () -> Unit = {},
+    onRefreshHistory: (Boolean) -> Unit = {},
+    onStartManualSession: (String) -> Unit = {},
+    onStopManualSession: (String?) -> Unit = {},
+    onSetSessionRecordingMode: (Boolean, SessionRecordingMode) -> Unit = { _, _ -> },
+    onOpenSessionDetail: (SessionSummary) -> Unit = {},
+    onCloseSessionDetail: () -> Unit = {},
+    onExportSessions: (List<SessionSummary>, Boolean) -> Unit = { _, _ -> },
+    onExportAllSessions: (Boolean) -> Unit = {},
+    onExportLogsOnly: (Boolean) -> Unit = {},
+    onCancelExport: () -> Unit = {},
+    onCopyZipToUri: (java.io.File, android.net.Uri) -> Unit = { _, _ -> },
+    onClearExportTargets: () -> Unit = {},
+    onReportExportError: (String) -> Unit = {}
 ) {
     val c = GarnetTheme.colors
+    val context = LocalContext.current
+    val saveLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/zip")
+    ) { uri ->
+        val f = state.readySaveZip
+        if (uri != null && f != null) {
+            onCopyZipToUri(f, uri)
+        } else {
+            onClearExportTargets()
+        }
+    }
+
+    LaunchedEffect(state.readyShareZip) {
+        val f = state.readyShareZip ?: return@LaunchedEffect
+        val chooserRes = SessionExporter.buildShareChooserIntent(
+            context = context,
+            zipFile = f,
+            subject = "GARNET FAS Session Export",
+            chooserTitle = "Share session export"
+        )
+        chooserRes.fold(
+            onSuccess = { chooser ->
+                val launchRes = runCatching { context.startActivity(chooser) }
+                launchRes.onFailure { err ->
+                    onReportExportError("Unable to open Android share sheet: ${err.message ?: "unknown error"}")
+                }
+            },
+            onFailure = { err ->
+                onReportExportError("Unable to prepare shared ZIP: ${err.message ?: "file unavailable"}")
+            }
+        )
+        onClearExportTargets()
+    }
+
+    LaunchedEffect(state.readySaveZip) {
+        val f = state.readySaveZip ?: return@LaunchedEffect
+        saveLauncher.launch(f.name)
+    }
+
+    BackHandler(enabled = state.selectedSession != null) {
+        onCloseSessionDetail()
+    }
     var selectedTab by rememberSaveable { mutableIntStateOf(initialTab.coerceIn(0, NavDest.entries.lastIndex)) }
     var systemTarget by remember { mutableStateOf(SystemSection.TOP) }
     var systemNavNonce by remember { mutableIntStateOf(0) }
@@ -412,6 +500,9 @@ fun GarnetManagerShell(
                                 if (idx == NavDest.SYSTEM.ordinal || idx == NavDest.GAMES.ordinal) {
                                     onRefreshSecondary()
                                 }
+                                if (idx == NavDest.HISTORY.ordinal) {
+                                    onRefreshHistory(true)
+                                }
                             },
                             icon = { Icon(dest.icon, contentDescription = null, modifier = Modifier.size(20.dp)) },
                             label = { Text(dest.label, fontSize = 11.sp, maxLines = 1) },
@@ -472,6 +563,34 @@ fun GarnetManagerShell(
                         onUpsertGame = onUpsertGame,
                         onLoadGameIcon = onLoadGameIcon
                     )
+                    NavDest.HISTORY -> {
+                        val sel = state.selectedSession
+                        if (sel != null) {
+                            SessionDetailScreen(
+                                session = sel,
+                                parsedCsv = state.selectedSessionCsv,
+                                isLoading = state.selectedSessionLoading,
+                                errorText = state.selectedSessionError,
+                                onBack = onCloseSessionDetail,
+                                onShare = { s -> onExportSessions(listOf(s), true) },
+                                onSave = { s -> onExportSessions(listOf(s), false) },
+                                formatHint = state.sessionFormats[sel.session_id]
+                            )
+                        } else {
+                            HistoryScreen(
+                                state = state,
+                                onRefreshHistory = onRefreshHistory,
+                                onStartManual = onStartManualSession,
+                                onStopManual = onStopManualSession,
+                                onSetRecordingMode = onSetSessionRecordingMode,
+                                onOpenDetail = onOpenSessionDetail,
+                                onExportSessions = onExportSessions,
+                                onExportAll = onExportAllSessions,
+                                onExportLogs = onExportLogsOnly,
+                                onCancelExport = onCancelExport
+                            )
+                        }
+                    }
                     NavDest.SYSTEM -> SystemScreen(
                         state = state,
                         targetSection = systemTarget,

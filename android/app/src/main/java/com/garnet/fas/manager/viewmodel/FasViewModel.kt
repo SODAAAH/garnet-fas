@@ -13,6 +13,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.garnet.fas.manager.data.ActivationTier
+import com.garnet.fas.manager.data.ActiveSessionStatus
 import com.garnet.fas.manager.data.ConnectionState
 import com.garnet.fas.manager.data.ControlLawMode
 import com.garnet.fas.manager.data.DaemonSnapshot
@@ -25,9 +26,14 @@ import com.garnet.fas.manager.data.IpcFasRepository
 import com.garnet.fas.manager.data.MacroConfig
 import com.garnet.fas.manager.data.OperatingMode
 import com.garnet.fas.manager.data.ProfileTuning
+import com.garnet.fas.manager.data.RecordingStorageStatus
+import com.garnet.fas.manager.data.SessionRecordingMode
 import com.garnet.fas.manager.data.SessionScorecard
 import com.garnet.fas.manager.data.SessionSummary
 import com.garnet.fas.manager.data.SystemProfileMode
+import com.garnet.fas.manager.export.ParsedSessionCsv
+import com.garnet.fas.manager.export.SessionCsvParser
+import com.garnet.fas.manager.export.SessionExporter
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -64,7 +70,21 @@ data class FasUiState(
     val hardwareReport: HardwareCapabilitiesReport? = null,
     val statusBanner: String? = null,
     val errorBanner: String? = null,
-    val exportedReportPath: String? = null
+    val exportedReportPath: String? = null,
+    // v4.1.0 Session History, Recording & Export state
+    val historySessions: List<SessionSummary> = emptyList(),
+    val totalHistorySessions: Int = 0,
+    val historyLoading: Boolean = false,
+    val sessionFormats: Map<String, String> = emptyMap(),
+    val activeSession: ActiveSessionStatus = ActiveSessionStatus(),
+    val storageStatus: RecordingStorageStatus? = null,
+    val selectedSession: SessionSummary? = null,
+    val selectedSessionCsv: ParsedSessionCsv? = null,
+    val selectedSessionLoading: Boolean = false,
+    val selectedSessionError: String? = null,
+    val exportProgress: String? = null,
+    val readyShareZip: File? = null,
+    val readySaveZip: File? = null
 ) {
     val connection: ConnectionState get() = liveTelemetry.connection
     val snapshot: DaemonSnapshot? get() = liveTelemetry.snapshot
@@ -369,6 +389,315 @@ class FasStateController(
         _uiState.update { it.copy(statusBanner = null, errorBanner = null) }
     }
 
+    fun clearExportTargets() {
+        _uiState.update { it.copy(readyShareZip = null, readySaveZip = null, exportProgress = null) }
+    }
+
+    suspend fun refreshHistory(reset: Boolean = true, pageSize: Int = 20) {
+        val curOffset = if (reset) 0 else _uiState.value.historySessions.size
+        _uiState.update { it.copy(historyLoading = true) }
+        val activeRes = repository.getActiveSession()
+        val storageRes = repository.getRecordingStorageStatus()
+        val pageRes = repository.listSessionsPaged(curOffset, pageSize)
+        val mergedSessions = if (pageRes.isSuccess) {
+            val p = pageRes.getOrThrow()
+            if (reset) p.sessions else (_uiState.value.historySessions + p.sessions).distinctBy { it.session_id }
+        } else {
+            _uiState.value.historySessions
+        }
+        _uiState.update { cur ->
+            cur.copy(
+                historySessions = mergedSessions,
+                totalHistorySessions = pageRes.getOrNull()?.totalSessions ?: cur.totalHistorySessions,
+                historyLoading = false,
+                activeSession = activeRes.getOrNull() ?: cur.activeSession,
+                storageStatus = storageRes.getOrNull() ?: cur.storageStatus,
+                errorBanner = pageRes.exceptionOrNull()?.message ?: cur.errorBanner
+            )
+        }
+        // Populate CSV header schema metadata lazily via bounded 1-byte authenticated IPC reads
+        // so History cards display honest format labels without reading entire CSV files.
+        val missingFormatIds = mergedSessions
+            .map { it.session_id }
+            .filterNot { it in _uiState.value.sessionFormats }
+        if (missingFormatIds.isNotEmpty()) {
+            val resolved = withContext(ioDispatcher) {
+                buildMap<String, String> {
+                    for (sid in missingFormatIds) {
+                        val schema = runCatching {
+                            repository.readSessionChunk(sid, "csv", 0L, 1).getOrNull()?.csv_schema
+                        }.getOrNull()
+                        put(sid, schema?.takeIf { it.isNotBlank() } ?: "unknown:0")
+                    }
+                }
+            }
+            _uiState.update { cur ->
+                cur.copy(sessionFormats = cur.sessionFormats + resolved)
+            }
+        }
+    }
+
+    suspend fun refreshActiveSession() {
+        repository.getActiveSession().onSuccess { active ->
+            _uiState.update { it.copy(activeSession = active) }
+        }
+    }
+
+    suspend fun startManualSession(pkg: String): Boolean {
+        _uiState.update {
+            it.copy(
+                statusBanner = "Request pending daemon confirmation...",
+                errorBanner = null
+            )
+        }
+        val reqRes = repository.startManualSession(pkg)
+        if (reqRes.isFailure) {
+            val msg = reqRes.exceptionOrNull()?.message ?: "Start request rejected"
+            _uiState.update { it.copy(statusBanner = null, errorBanner = msg) }
+            return false
+        }
+        // Poll authoritative daemon state briefly (up to ~3 s) until confirmed or rejected.
+        var confirmed = false
+        var rejectedError: String? = null
+        for (attempt in 0..9) {
+            val active = repository.getActiveSession().getOrNull()
+            if (active != null) {
+                _uiState.update { it.copy(activeSession = active) }
+                if (active.isRecording && active.isManual) {
+                    confirmed = true
+                    break
+                }
+                if (!active.last_recording_error.isNullOrBlank()) {
+                    rejectedError = active.last_recording_error
+                    break
+                }
+            }
+            if (attempt < 9) delay(300L)
+        }
+        refreshHistory(reset = true)
+        return when {
+            confirmed -> {
+                _uiState.update { it.copy(statusBanner = "Manual match recording started", errorBanner = null) }
+                true
+            }
+            rejectedError != null -> {
+                _uiState.update { it.copy(statusBanner = null, errorBanner = "Recording rejected: $rejectedError") }
+                false
+            }
+            else -> {
+                _uiState.update {
+                    it.copy(
+                        statusBanner = "Start request sent — awaiting daemon confirmation",
+                        errorBanner = null
+                    )
+                }
+                false
+            }
+        }
+    }
+
+    suspend fun stopManualSession(sessionId: String? = null): Boolean {
+        val stopRes = repository.stopManualSession(sessionId)
+        if (stopRes.isFailure) {
+            val msg = stopRes.exceptionOrNull()?.message ?: "Stop request rejected"
+            _uiState.update { it.copy(statusBanner = null, errorBanner = msg) }
+            return false
+        }
+        val reply = stopRes.getOrNull().orEmpty()
+        val msg = when (reply) {
+            "already_stopped" -> "No active manual session (already stopped)"
+            "already_stopping" -> "Stop already in progress"
+            else -> "Stop requested — finalizing session"
+        }
+        _uiState.update { it.copy(statusBanner = msg, errorBanner = null) }
+        refreshActiveSession()
+        refreshHistory(reset = true)
+        return true
+    }
+
+    fun reportExportError(message: String) {
+        _uiState.update { it.copy(exportProgress = null, statusBanner = null, errorBanner = message) }
+    }
+
+    fun reportExportSuccess(message: String) {
+        _uiState.update { it.copy(exportProgress = null, statusBanner = message, errorBanner = null) }
+    }
+
+    suspend fun setSessionRecordingMode(recordSessions: Boolean, mode: SessionRecordingMode): Boolean {
+        val label = when {
+            !recordSessions || mode == SessionRecordingMode.DISABLED -> "Recording disabled"
+            mode == SessionRecordingMode.AUTO_ACTIVE_GAME_USE -> "Auto Active Game Use enabled (opt-in)"
+            else -> "Manual Match Recording selected"
+        }
+        val ok = executeSingleCommand(label) {
+            repository.setSessionRecordingMode(recordSessions, mode)
+        }
+        refreshActiveSession()
+        return ok
+    }
+
+    suspend fun openSessionDetail(summary: SessionSummary) {
+        _uiState.update {
+            it.copy(
+                selectedSession = summary,
+                selectedSessionCsv = null,
+                selectedSessionLoading = true,
+                selectedSessionError = null
+            )
+        }
+        val freshSummary = repository.getSessionDetail(summary.session_id).getOrDefault(summary)
+        val csvRes = withContext(ioDispatcher) {
+            val baos = java.io.ByteArrayOutputStream()
+            var offset = 0L
+            while (true) {
+                val chunk = repository.readSessionChunk(
+                    summary.session_id,
+                    "csv",
+                    offset,
+                    SessionExporter.CHUNK_RAW_BYTES
+                ).getOrElse { return@withContext Result.failure(it) }
+                val bytes = if (chunk.data_base64.isNotEmpty()) {
+                    java.util.Base64.getDecoder().decode(chunk.data_base64)
+                } else {
+                    ByteArray(0)
+                }
+                if (bytes.isEmpty() && !chunk.eof) {
+                    return@withContext Result.failure(IllegalStateException("Empty CSV chunk"))
+                }
+                baos.write(bytes)
+                offset += bytes.size
+                if (chunk.eof || offset >= chunk.total_bytes) break
+            }
+            Result.success(SessionCsvParser.parse(baos.toString(Charsets.UTF_8.name())))
+        }
+        _uiState.update { cur ->
+            if (cur.selectedSession?.session_id != summary.session_id) return@update cur
+            val parsed = csvRes.getOrNull()
+            val updatedFormats = if (parsed != null && SessionCsvParser.hasValidHeaderColumns(parsed.columns)) {
+                cur.sessionFormats + (summary.session_id to "${parsed.schema}:${parsed.columns.size}")
+            } else {
+                cur.sessionFormats
+            }
+            cur.copy(
+                selectedSession = freshSummary,
+                selectedSessionCsv = parsed,
+                sessionFormats = updatedFormats,
+                selectedSessionLoading = false,
+                selectedSessionError = csvRes.exceptionOrNull()?.message
+            )
+        }
+    }
+
+    fun closeSessionDetail() {
+        _uiState.update {
+            it.copy(
+                selectedSession = null,
+                selectedSessionCsv = null,
+                selectedSessionLoading = false,
+                selectedSessionError = null
+            )
+        }
+    }
+
+    suspend fun exportSessionsToCache(
+        cacheDir: File,
+        sessions: List<SessionSummary>,
+        includeLogs: Boolean,
+        forShare: Boolean
+    ) {
+        _uiState.update {
+            it.copy(exportProgress = "Preparing export...", readyShareZip = null, readySaveZip = null, errorBanner = null)
+        }
+        val res = SessionExporter.exportSessionsToZip(
+            repository = repository,
+            cacheDir = cacheDir,
+            sessions = sessions,
+            includeLogs = includeLogs,
+            nowMs = clockMs(),
+            onProgress = { msg -> _uiState.update { it.copy(exportProgress = msg) } }
+        )
+        res.fold(
+            onSuccess = { exported ->
+                _uiState.update {
+                    it.copy(
+                        exportProgress = null,
+                        readyShareZip = if (forShare) exported.zipFile else null,
+                        readySaveZip = if (!forShare) exported.zipFile else null,
+                        statusBanner = "Export ready: ${sessions.size} session(s) (${exported.totalBytes / 1024} KiB)"
+                    )
+                }
+            },
+            onFailure = { err ->
+                _uiState.update {
+                    it.copy(
+                        exportProgress = null,
+                        errorBanner = err.message ?: "Export failed"
+                    )
+                }
+            }
+        )
+    }
+
+    suspend fun exportAllSessionsFromDaemon(cacheDir: File, forShare: Boolean) {
+        _uiState.update {
+            it.copy(
+                exportProgress = "Loading full session index...",
+                readyShareZip = null,
+                readySaveZip = null,
+                errorBanner = null
+            )
+        }
+        val allRes = SessionExporter.fetchAllSessionsPaged(repository)
+        val all = allRes.getOrElse { err ->
+            _uiState.update {
+                it.copy(
+                    exportProgress = null,
+                    errorBanner = "Export failed while loading session list: ${err.message}"
+                )
+            }
+            return
+        }
+        if (all.isEmpty()) {
+            _uiState.update {
+                it.copy(exportProgress = null, errorBanner = "No sessions available to export.")
+            }
+            return
+        }
+        exportSessionsToCache(
+            cacheDir = cacheDir,
+            sessions = all,
+            includeLogs = true,
+            forShare = forShare
+        )
+    }
+
+    suspend fun exportLogsOnlyToCache(cacheDir: File, forShare: Boolean) {
+        _uiState.update {
+            it.copy(exportProgress = "Exporting diagnostic log...", readyShareZip = null, readySaveZip = null, errorBanner = null)
+        }
+        val res = SessionExporter.exportLogsOnlyToZip(repository, cacheDir, nowMs = clockMs())
+        res.fold(
+            onSuccess = { exported ->
+                _uiState.update {
+                    it.copy(
+                        exportProgress = null,
+                        readyShareZip = if (forShare) exported.zipFile else null,
+                        readySaveZip = if (!forShare) exported.zipFile else null,
+                        statusBanner = "Log export ready (${exported.totalBytes / 1024} KiB)"
+                    )
+                }
+            },
+            onFailure = { err ->
+                _uiState.update {
+                    it.copy(
+                        exportProgress = null,
+                        errorBanner = err.message ?: "Log export failed"
+                    )
+                }
+            }
+        )
+    }
+
     fun setInstalledMetadata(
         candidates: List<InstalledGameCandidate>,
         labels: Map<String, String>,
@@ -530,11 +859,13 @@ class FasViewModel(application: Application) : AndroidViewModel(application) {
     val uiState: StateFlow<FasUiState> = controller.uiState
 
     private var pollingJob: Job? = null
+    private var exportJob: Job? = null
     private var metadataLoaded = false
     private val iconCache = mutableMapOf<String, ImageBitmap>()
     private val labelCache = mutableMapOf<String, String>()
 
     init {
+        SessionExporter.pruneOldExports(application.cacheDir)
         loadInstalledAppsOnce()
     }
 
@@ -644,6 +975,97 @@ class FasViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun clearBanners() = controller.clearBanners()
+
+    fun refreshHistory(reset: Boolean = true) {
+        viewModelScope.launch { controller.refreshHistory(reset = reset) }
+    }
+
+    fun startManualSession(pkg: String) {
+        viewModelScope.launch { controller.startManualSession(pkg) }
+    }
+
+    fun stopManualSession(sessionId: String? = null) {
+        viewModelScope.launch { controller.stopManualSession(sessionId) }
+    }
+
+    fun setSessionRecordingMode(recordSessions: Boolean, mode: SessionRecordingMode) {
+        viewModelScope.launch { controller.setSessionRecordingMode(recordSessions, mode) }
+    }
+
+    fun openSessionDetail(summary: SessionSummary) {
+        viewModelScope.launch { controller.openSessionDetail(summary) }
+    }
+
+    fun closeSessionDetail() = controller.closeSessionDetail()
+
+    fun exportSessions(sessions: List<SessionSummary>, includeLogs: Boolean = true, forShare: Boolean = true) {
+        exportJob?.cancel()
+        exportJob = viewModelScope.launch {
+            controller.exportSessionsToCache(
+                cacheDir = getApplication<Application>().cacheDir,
+                sessions = sessions,
+                includeLogs = includeLogs,
+                forShare = forShare
+            )
+        }
+    }
+
+    fun exportAllSessions(forShare: Boolean = false) {
+        exportJob?.cancel()
+        exportJob = viewModelScope.launch {
+            controller.exportAllSessionsFromDaemon(
+                cacheDir = getApplication<Application>().cacheDir,
+                forShare = forShare
+            )
+        }
+    }
+
+    fun exportLogsOnly(forShare: Boolean = true) {
+        exportJob?.cancel()
+        exportJob = viewModelScope.launch {
+            controller.exportLogsOnlyToCache(
+                cacheDir = getApplication<Application>().cacheDir,
+                forShare = forShare
+            )
+        }
+    }
+
+    fun cancelExport() {
+        exportJob?.cancel()
+        exportJob = null
+        controller.clearExportTargets()
+    }
+
+    fun clearExportTargets() = controller.clearExportTargets()
+
+    fun reportExportError(message: String) = controller.reportExportError(message)
+
+    fun copyZipToUri(zipFile: File, uri: android.net.Uri) {
+        viewModelScope.launch {
+            val out = try {
+                getApplication<Application>().contentResolver.openOutputStream(uri)
+            } catch (e: Exception) {
+                controller.clearExportTargets()
+                controller.reportExportError("Destination unavailable: ${e.message ?: "permission denied"}")
+                return@launch
+            }
+            if (out == null) {
+                controller.clearExportTargets()
+                controller.reportExportError("Destination unavailable: could not open output file.")
+                return@launch
+            }
+            val res = SessionExporter.copyZipToUri(zipFile, out)
+            controller.clearExportTargets()
+            res.fold(
+                onSuccess = {
+                    controller.reportExportSuccess("Saved ZIP export (${zipFile.length() / 1024} KiB)")
+                },
+                onFailure = { e ->
+                    controller.reportExportError("Failed saving export: ${e.message ?: "write error"}")
+                }
+            )
+        }
+    }
 
     fun loadIconForPackage(pkg: String) {
         if (iconCache.containsKey(pkg)) return

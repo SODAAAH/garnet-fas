@@ -1,6 +1,6 @@
 id=garnet_fas
 name=Garnet FAS
-version=v3.2.3
-versionCode=323
+version=v4.1.0
+versionCode=410
 author=Garnet FAS Project
-description=Standalone crash-consistent AIO Universal ADPF Frame-Aware Scheduling engine for POCO X6 5G (garnet).
+description=Standalone v4.1.0 Frame-Aware Scheduling engine for POCO X6 5G (garnet) with gameplay-qualified session recording, Manager history, export/share, Thermal Supervisor, and per-task uclamp.min control.

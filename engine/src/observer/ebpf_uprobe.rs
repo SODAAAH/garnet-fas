@@ -759,6 +759,55 @@ pub fn patch_bpf_lddw_reloc(
     Ok(())
 }
 
+/// Validates the `dropped_events` BPF array map layout (`BPF_MAP_TYPE_ARRAY=2`, 4B key, 8B u64 val, 1 entry).
+pub fn validate_dropped_events_map_spec(map: &BpfMapSpec) -> Result<(), String> {
+    const BPF_MAP_TYPE_ARRAY: u32 = 2;
+    if map.map_type != BPF_MAP_TYPE_ARRAY
+        || map.key_size != 4
+        || map.value_size != 8
+        || map.max_entries != 1
+    {
+        return Err(format!(
+            "Invalid dropped_events layout (type={}, key={}, value={}, max_entries={}); expected ARRAY(2), 4, 8, 1",
+            map.map_type, map.key_size, map.value_size, map.max_entries
+        ));
+    }
+    Ok(())
+}
+
+/// Tracks cumulative ring-buffer drop counts from BPF without resetting the underlying counter.
+#[derive(Debug, Clone, Default)]
+pub struct DroppedEventsTracker {
+    pub cumulative: u64,
+    pub interval_delta: u64,
+    pub batch_incomplete: bool,
+}
+
+impl DroppedEventsTracker {
+    pub fn record_cumulative(&mut self, latest_cumulative: u64) -> (u64, u64, bool) {
+        let delta = latest_cumulative.saturating_sub(self.cumulative);
+        self.cumulative = latest_cumulative.max(self.cumulative);
+        self.interval_delta = delta;
+        self.batch_incomplete = delta > 0;
+        (self.cumulative, self.interval_delta, self.batch_incomplete)
+    }
+
+    pub fn reset(&mut self) {
+        self.cumulative = 0;
+        self.interval_delta = 0;
+        self.batch_incomplete = false;
+    }
+}
+
+/// Builds a compact 32-byte `union bpf_attr` payload for `BPF_MAP_LOOKUP_ELEM` (`cmd=1`).
+pub fn build_bpf_map_lookup_attr(map_fd: i32, key_ptr: u64, value_ptr: u64) -> [u8; 32] {
+    let mut attr = [0u8; 32];
+    attr[0..4].copy_from_slice(&(map_fd as u32).to_le_bytes());
+    attr[8..16].copy_from_slice(&key_ptr.to_le_bytes());
+    attr[16..24].copy_from_slice(&value_ptr.to_le_bytes());
+    attr
+}
+
 /// Watchdog tracking whether an attached eBPF uprobe is emitting events during corroborated
 /// active rendering (`SurfaceFlinger` truth-anchor prevents cold-launch/loading false positives).
 #[derive(Debug, Clone, Default)]
@@ -886,6 +935,8 @@ pub struct EbpfFrameObserver {
     events_ns: Arc<Mutex<VecDeque<u64>>>,
     stop_flag: Arc<AtomicBool>,
     pub watchdog: EbpfWatchdog,
+    pub dropped: DroppedEventsTracker,
+    last_drained_ts_ns: Option<u64>,
     #[cfg(any(target_os = "linux", target_os = "android"))]
     runtime: Option<LinuxEbpfHandle>,
 }
@@ -919,6 +970,8 @@ impl EbpfFrameObserver {
             events_ns: Arc::new(Mutex::new(VecDeque::with_capacity(256))),
             stop_flag: Arc::new(AtomicBool::new(false)),
             watchdog: EbpfWatchdog::default(),
+            dropped: DroppedEventsTracker::default(),
+            last_drained_ts_ns: None,
             #[cfg(any(target_os = "linux", target_os = "android"))]
             runtime: None,
         }
@@ -974,6 +1027,8 @@ impl EbpfFrameObserver {
                         events_ns,
                         stop_flag,
                         watchdog: EbpfWatchdog::default(),
+                        dropped: DroppedEventsTracker::default(),
+                        last_drained_ts_ns: None,
                         runtime: Some(handle),
                     };
                 }
@@ -1149,12 +1204,24 @@ impl EbpfFrameObserver {
         Ok(None)
     }
 
-    /// Drains timestamps received from the ringbuf and converts them to inter-frame intervals (ms).
-    pub fn drain_timestamps_and_intervals(
-        &mut self,
-        idle_gap_threshold_ms: f64,
-        now_ms: u64,
-    ) -> (Vec<u64>, Vec<f64>) {
+    /// Reads the cumulative `dropped_events` BPF array map counter and updates per-interval delta.
+    /// Never resets the kernel counter.
+    pub fn poll_dropped_events(&mut self) -> (u64, u64, bool) {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if let Some(ref rt) = self.runtime {
+            if let Some(cum) = rt.read_dropped_events() {
+                return self.dropped.record_cumulative(cum);
+            }
+        }
+        self.dropped.interval_delta = 0;
+        self.dropped.batch_incomplete = false;
+        (self.dropped.cumulative, 0, false)
+    }
+
+    /// Drains timestamps received from the ringbuf and converts them to raw inter-frame intervals (ms),
+    /// including the cross-batch interval from the previous drained timestamp without pre-filtering
+    /// gaps above `idle_gap_threshold_ms`.
+    pub fn drain_timestamps_and_raw_intervals(&mut self) -> (Vec<u64>, Vec<f64>) {
         if !self.active {
             return (Vec::new(), Vec::new());
         }
@@ -1162,18 +1229,39 @@ impl EbpfFrameObserver {
             Ok(mut q) => q.drain(..).collect(),
             Err(_) => Vec::new(),
         };
+        let mut intervals = Vec::with_capacity(drained.len());
+        let mut prev = self.last_drained_ts_ns;
+        for &ts in &drained {
+            if let Some(p) = prev {
+                if ts > p {
+                    let dt_ms = (ts - p) as f64 / 1_000_000.0;
+                    if dt_ms > 0.1 {
+                        intervals.push(dt_ms);
+                    }
+                }
+            }
+            if ts > 0 {
+                prev = Some(ts);
+            }
+        }
+        self.last_drained_ts_ns = prev;
+        (drained, intervals)
+    }
+
+    /// Drains timestamps received from the ringbuf and converts them to inter-frame intervals (ms).
+    pub fn drain_timestamps_and_intervals(
+        &mut self,
+        idle_gap_threshold_ms: f64,
+        now_ms: u64,
+    ) -> (Vec<u64>, Vec<f64>) {
+        let (drained, raw) = self.drain_timestamps_and_raw_intervals();
         if !drained.is_empty() {
             self.watchdog.record_events(drained.len(), now_ms);
         }
-        let mut intervals = Vec::new();
-        for pair in drained.windows(2) {
-            if pair[1] > pair[0] {
-                let dt_ms = (pair[1] - pair[0]) as f64 / 1_000_000.0;
-                if dt_ms > 0.1 && dt_ms <= idle_gap_threshold_ms {
-                    intervals.push(dt_ms);
-                }
-            }
-        }
+        let intervals = raw
+            .into_iter()
+            .filter(|&dt_ms| dt_ms > 0.1 && dt_ms <= idle_gap_threshold_ms)
+            .collect();
         (drained, intervals)
     }
 
@@ -1214,6 +1302,7 @@ struct LinuxEbpfHandle {
     prog_fd: i32,
     pid_map_fd: i32,
     ringbuf_fd: i32,
+    dropped_events_fd: i32,
     perf_fds: Vec<i32>,
     cons_ptr: *mut u8,
     cons_len: usize,
@@ -1256,6 +1345,26 @@ impl LinuxEbpfHandle {
                 group_fd as i64,
                 flags,
             ) as i32
+        }
+    }
+
+    fn read_dropped_events(&self) -> Option<u64> {
+        if self.dropped_events_fd < 0 {
+            return None;
+        }
+        const BPF_MAP_LOOKUP_ELEM: u32 = 1;
+        let key: u32 = 0;
+        let mut value: u64 = 0;
+        let mut attr = build_bpf_map_lookup_attr(
+            self.dropped_events_fd,
+            &key as *const u32 as u64,
+            &mut value as *mut u64 as u64,
+        );
+        let rc = Self::sys_bpf(BPF_MAP_LOOKUP_ELEM, attr.as_mut_ptr(), attr.len() as u32);
+        if rc == 0 {
+            Some(value)
+        } else {
+            None
         }
     }
 
@@ -1368,6 +1477,7 @@ impl LinuxEbpfHandle {
         let mut created_fds: Vec<(usize, i32, String, u32)> = Vec::new();
         let mut pid_map_fd: i32 = -1;
         let mut ringbuf_fd: i32 = -1;
+        let mut dropped_events_fd: i32 = -1;
         let mut ringbuf_size: usize = 16_384;
 
         for map in &obj.maps {
@@ -1415,6 +1525,15 @@ impl LinuxEbpfHandle {
                     ));
                 }
                 pid_map_fd = fd;
+            } else if map.name.contains("dropped_events") {
+                if let Err(e) = validate_dropped_events_map_spec(map) {
+                    unsafe { close(fd) };
+                    for &(_, old_fd, _, _) in &created_fds {
+                        unsafe { close(old_fd) };
+                    }
+                    return Err(e);
+                }
+                dropped_events_fd = fd;
             }
             created_fds.push((map.sym_index, fd, map.name.clone(), max_entries));
         }
@@ -1660,6 +1779,7 @@ impl LinuxEbpfHandle {
                 prog_fd,
                 pid_map_fd,
                 ringbuf_fd,
+                dropped_events_fd,
                 perf_fds,
                 cons_ptr: cons_raw as *mut u8,
                 cons_len,
@@ -1711,6 +1831,9 @@ impl Drop for LinuxEbpfHandle {
         }
         if self.ringbuf_fd >= 0 {
             unsafe { close(self.ringbuf_fd) };
+        }
+        if self.dropped_events_fd >= 0 {
+            unsafe { close(self.dropped_events_fd) };
         }
     }
 }

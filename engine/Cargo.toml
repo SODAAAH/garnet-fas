@@ -1,6 +1,6 @@
 [package]
 name = "garnet-fasd"
-version = "3.2.3"
+version = "4.1.0"
 edition = "2021"
 authors = ["Garnet FAS Project"]
 description = "Standalone Frame-Aware Scheduling engine for POCO X6 5G (garnet)"

@@ -33,6 +33,7 @@ class IpcClient(
 ) : java.io.Closeable {
     private val json = Json {
         ignoreUnknownKeys = true
+        coerceInputValues = true
         encodeDefaults = true
     }
 
@@ -225,6 +226,98 @@ class IpcClient(
     suspend fun safeDisable(): Result<String> = request(
         buildJsonObject { put("cmd", "safe_disable") }
     ).map { it.message ?: "disabled" }
+
+    // Additive v4.1.0 authenticated session history, recording control & bounded chunked export IPC.
+    suspend fun listSessionsPaged(
+        offset: Int = 0,
+        limit: Int = 20,
+        beforeStartedMs: Long? = null,
+        beforeSessionId: String? = null,
+        snapshotMaxStartedMs: Long? = null,
+        snapshotMaxSessionId: String? = null
+    ): Result<SessionPageResult> = request(
+        buildJsonObject {
+            put("cmd", "list_sessions_paged")
+            put("offset", offset)
+            put("limit", limit)
+            if (beforeStartedMs != null) put("before_started_ms", beforeStartedMs)
+            if (beforeSessionId != null) put("before_session_id", beforeSessionId)
+            if (snapshotMaxStartedMs != null) put("snapshot_max_started_ms", snapshotMaxStartedMs)
+            if (snapshotMaxSessionId != null) put("snapshot_max_session_id", snapshotMaxSessionId)
+        }
+    ).map { resp ->
+        val list = resp.sessions ?: emptyList()
+        SessionPageResult(
+            sessions = list,
+            totalSessions = resp.total_sessions ?: list.size,
+            hasMore = resp.has_more,
+            snapshotMaxStartedMs = resp.snapshot_max_started_ms,
+            snapshotMaxSessionId = resp.snapshot_max_session_id
+        )
+    }
+
+    suspend fun getActiveSession(): Result<ActiveSessionStatus> = request(
+        buildJsonObject { put("cmd", "get_active_session") }
+    ).map { it.active_session ?: ActiveSessionStatus() }
+
+    suspend fun startManualSession(pkg: String): Result<String> = request(
+        buildJsonObject {
+            put("cmd", "start_manual_session")
+            put("package", pkg)
+        }
+    ).map { it.message ?: "manual recording requested" }
+
+    suspend fun stopManualSession(sessionId: String? = null): Result<String> = request(
+        buildJsonObject {
+            put("cmd", "stop_manual_session")
+            if (sessionId != null) put("session_id", sessionId)
+        }
+    ).map { it.message ?: "manual recording stop requested" }
+
+    suspend fun setSessionRecordingMode(
+        recordSessions: Boolean,
+        mode: SessionRecordingMode
+    ): Result<String> = request(
+        buildJsonObject {
+            put("cmd", "set_session_recording_mode")
+            put("record_sessions", recordSessions)
+            put("mode", json.encodeToJsonElement(mode))
+        }
+    ).map { it.message ?: "recording mode updated" }
+
+    suspend fun getSessionDetail(sessionId: String): Result<SessionSummary> = request(
+        buildJsonObject {
+            put("cmd", "get_session_detail")
+            put("session_id", sessionId)
+        }
+    ).mapCatching { it.session_detail ?: error("Missing session detail payload") }
+
+    suspend fun readSessionChunk(
+        sessionId: String,
+        fileKind: String,
+        offset: Long,
+        maxBytes: Int = 24 * 1024
+    ): Result<SessionChunkPayload> = request(
+        buildJsonObject {
+            put("cmd", "read_session_chunk")
+            put("session_id", sessionId)
+            put("file_kind", fileKind)
+            put("offset", offset)
+            put("max_bytes", maxBytes)
+        }
+    ).mapCatching { it.chunk ?: error("Missing session chunk payload") }
+
+    suspend fun readLogChunk(offset: Long, maxBytes: Int = 24 * 1024): Result<SessionChunkPayload> = request(
+        buildJsonObject {
+            put("cmd", "read_log_chunk")
+            put("offset", offset)
+            put("max_bytes", maxBytes)
+        }
+    ).mapCatching { it.chunk ?: error("Missing log chunk payload") }
+
+    suspend fun getRecordingStorageStatus(): Result<RecordingStorageStatus> = request(
+        buildJsonObject { put("cmd", "get_recording_storage_status") }
+    ).map { it.storage_status ?: RecordingStorageStatus() }
 
     private suspend fun request(payload: JsonObject): Result<IpcResponse> = withContext(Dispatchers.IO) {
         mutex.withLock {

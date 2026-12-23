@@ -64,6 +64,15 @@ struct bpf_map_def SEC("maps") frame_events = {
     .map_flags = 0,
 };
 
+/* Cumulative dropped-event counter incremented atomically on bpf_ringbuf_reserve failure. */
+struct bpf_map_def SEC("maps") dropped_events = {
+    .type = BPF_MAP_TYPE_ARRAY,
+    .key_size = sizeof(__u32),
+    .value_size = sizeof(__u64),
+    .max_entries = 1,
+    .map_flags = 0,
+};
+
 SEC("uprobe/queue_buffer")
 int handle_queue_buffer(struct user_pt_regs *ctx)
 {
@@ -78,6 +87,11 @@ int handle_queue_buffer(struct user_pt_regs *ctx)
 
     struct frame_submit_event *ev = bpf_ringbuf_reserve(&frame_events, sizeof(*ev), 0);
     if (!ev) {
+        __u32 zero_key = 0;
+        __u64 *drops = bpf_map_lookup_elem(&dropped_events, &zero_key);
+        if (drops) {
+            __sync_fetch_and_add(drops, 1);
+        }
         return 0;
     }
     ev->timestamp_ns = bpf_ktime_get_ns();

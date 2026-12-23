@@ -25,4 +25,38 @@ class IpcFasRepository(private val client: IpcClient) : FasRepository {
     override suspend fun upsertGame(game: GameProfileEntry): Result<String> = client.upsertGame(game)
     override suspend fun exportDiagnosticReport(): Result<Pair<String, String>> = client.exportDiagnosticReport()
     override suspend fun safeDisable(): Result<String> = client.safeDisable()
+    override suspend fun listSessionsPaged(
+        offset: Int,
+        limit: Int,
+        beforeStartedMs: Long?,
+        beforeSessionId: String?,
+        snapshotMaxStartedMs: Long?,
+        snapshotMaxSessionId: String?
+    ): Result<SessionPageResult> = client.listSessionsPaged(
+        offset = offset,
+        limit = limit,
+        beforeStartedMs = beforeStartedMs,
+        beforeSessionId = beforeSessionId,
+        snapshotMaxStartedMs = snapshotMaxStartedMs,
+        snapshotMaxSessionId = snapshotMaxSessionId
+    )
+    override suspend fun getActiveSession(): Result<ActiveSessionStatus> = client.getActiveSession()
+    override suspend fun startManualSession(pkg: String): Result<String> = client.startManualSession(pkg)
+    override suspend fun stopManualSession(sessionId: String?): Result<String> = client.stopManualSession(sessionId)
+    override suspend fun setSessionRecordingMode(
+        recordSessions: Boolean,
+        mode: SessionRecordingMode
+    ): Result<String> = client.setSessionRecordingMode(recordSessions, mode)
+    override suspend fun getSessionDetail(sessionId: String): Result<SessionSummary> =
+        client.getSessionDetail(sessionId)
+    override suspend fun readSessionChunk(
+        sessionId: String,
+        fileKind: String,
+        offset: Long,
+        maxBytes: Int
+    ): Result<SessionChunkPayload> = client.readSessionChunk(sessionId, fileKind, offset, maxBytes)
+    override suspend fun readLogChunk(offset: Long, maxBytes: Int): Result<SessionChunkPayload> =
+        client.readLogChunk(offset, maxBytes)
+    override suspend fun getRecordingStorageStatus(): Result<RecordingStorageStatus> =
+        client.getRecordingStorageStatus()
 }

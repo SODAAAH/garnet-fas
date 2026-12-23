@@ -1,8 +1,72 @@
 use crate::config::ThermalConfig;
 use crate::types::{
-    BottleneckClass, BottleneckSignals, CpuTelemetry, FrameMetrics, GpuTelemetry, MetricConfidence,
-    ThermalTelemetry,
+    BottleneckClass, BottleneckSignals, CpuBoundEvidenceKind, CpuTelemetry, FrameMetrics,
+    GpuTelemetry, MetricConfidence, ThermalStage, ThermalTelemetry,
 };
+
+/// Minimum schedstat runqueue-wait ratio (`Δwait / (Δrun + Δwait)`) for Tier A CPU pressure.
+pub const TIER_A_SCHEDSTAT_WAIT_RATIO: f64 = 0.15;
+/// Minimum CPU PSI `some` delta (`us`) concurrent with active game-thread runtime for Tier A.
+pub const TIER_A_PSI_SOME_DELTA_US: u64 = 15_000;
+/// Minimum consecutive field-39 LITTLE-core (CPU 0..=3) observations for Tier B fallback.
+pub const TIER_B_LITTLE_STREAK_MIN: u32 = 3;
+
+/// Evaluates strict Tier A / Tier B scheduling-pressure corroboration required for `CpuBound`.
+///
+/// Aggregate `/proc/stat` alone, a single field-39 sample, PSI without game-thread demand,
+/// or irregular `queueBuffer` submissions alone NEVER qualify.
+pub fn evaluate_cpu_bound_evidence(
+    frame: &FrameMetrics,
+    cpu: &CpuTelemetry,
+    gpu: &GpuTelemetry,
+    single_core_sat_pct: f64,
+) -> CpuBoundEvidenceKind {
+    // Incomplete batches caused by ring-buffer drops cannot establish CPU-bound stalls.
+    if frame.batch_incomplete || frame.sample_count < 8 {
+        return CpuBoundEvidenceKind::None;
+    }
+    // Fail closed: require verified pressure evidence and active game-thread runtime delta.
+    if !cpu.pressure_evidence_populated || cpu.verified_game_thread_runtime_delta_ticks == 0 {
+        return CpuBoundEvidenceKind::None;
+    }
+    // Tier A #1: verified game-thread schedstat runqueue-wait ratio.
+    if cpu.schedstat_available && cpu.verified_game_thread_runtime_delta_ticks > 0 {
+        let total = cpu.schedstat_wait_delta_ns.saturating_add(cpu.schedstat_run_delta_ns);
+        if total > 0 {
+            let wait_ratio = cpu.schedstat_wait_delta_ns as f64 / total as f64;
+            if wait_ratio >= TIER_A_SCHEDSTAT_WAIT_RATIO {
+                return CpuBoundEvidenceKind::TierASchedstat;
+            }
+        }
+    }
+    // Tier A #2: CPU PSI `some` delta concurrent with verified game-thread runtime demand.
+    if cpu.psi_available
+        && cpu.verified_game_thread_runtime_delta_ticks > 0
+        && cpu.psi_cpu_some_delta_us >= TIER_A_PSI_SOME_DELTA_US
+    {
+        return CpuBoundEvidenceKind::TierAPsiWithDemand;
+    }
+    // Tier B #1: sustained (NOT single-sample) LITTLE-core placement on verified Tier 1 thread.
+    if cpu.verified_game_thread_runtime_delta_ticks > 0
+        && (cpu.tier1_little_core_sustained
+            || cpu.tier1_little_core_streak >= TIER_B_LITTLE_STREAK_MIN)
+    {
+        return CpuBoundEvidenceKind::TierBLittleCoreSustained;
+    }
+    // Tier B #2: verified Tier 1 / single-core + big-cluster saturation while GPU is not saturated.
+    let gpu_saturated = gpu.available && (gpu.util_pct >= 76.0 || is_gpu_near_cap(gpu));
+    let single_core_saturated =
+        cpu.single_core_saturated || (cpu.max_big_core_util_pct as f64) >= single_core_sat_pct;
+    let big_cluster_saturated = cpu.big_util_pct >= 72.0 || cpu.total_util_pct >= 75.0;
+    if !gpu_saturated
+        && (!cpu.pressure_evidence_populated || cpu.verified_game_thread_runtime_delta_ticks > 0)
+        && ((cpu.pressure_evidence_populated && single_core_saturated && big_cluster_saturated)
+            || (!cpu.pressure_evidence_populated && (big_cluster_saturated || single_core_saturated)))
+    {
+        return CpuBoundEvidenceKind::TierBBigClusterUnsaturatedGpu;
+    }
+    CpuBoundEvidenceKind::None
+}
 
 pub fn evaluate_bottleneck_signals(
     frame: &FrameMetrics,
@@ -49,12 +113,17 @@ pub fn evaluate_bottleneck_signals_with_threshold(
         || thermal.gpu_max_c >= thermal_cfg.gpu_warn_temp_c
         || thermal.skin_c >= thermal_cfg.skin_warn_temp_c
         || thermal.battery_c >= thermal_cfg.battery_warn_temp_c;
-    // Zone 2 critical/sensor protection exclusively triggers BottleneckClass::ThermalLimited.
-    let thermal_critical = thermal_sensors_unavailable
-        || thermal.cpu_max_c >= thermal_cfg.cpu_critical_temp_c
-        || thermal.gpu_max_c >= thermal_cfg.gpu_critical_temp_c
+    // Zone 2 / Emergency Brake exclusively triggers BottleneckClass::ThermalLimited.
+    // Immediate undebounced triggers: allowlisted compute cooling, gpu.thermal_pwrlevel > 0,
+    // mandatory sensor Unavailable, fresh skin >= critical, fresh battery >= critical.
+    // CPU/GPU temperature-only critical crossings are debounced by ThermalSupervisor
+    // (`emergency_brake_active` / `ThermalStage::HardThermalLimited`), never single-sample.
+    let thermal_critical = thermal.emergency_brake_active
+        || thermal.thermal_stage == ThermalStage::HardThermalLimited
+        || thermal_sensors_unavailable
         || thermal.skin_c >= thermal_cfg.skin_critical_temp_c
         || thermal.battery_c >= thermal_cfg.battery_critical_temp_c;
+    // `vendor_cap_reasons` is diagnostic only and never triggers ThermalLimited or Emergency Brake.
     let hw_thermal_throttled = thermal.thermal_throttling_active
         || gpu.thermal_pwrlevel > 0
         || !thermal.vendor_cap_reasons.is_empty();
@@ -122,25 +191,29 @@ pub fn evaluate_bottleneck_signals_with_threshold(
             if !frame_stressed {
                 BottleneckClass::Stable
             } else {
-                match (cpu_saturated, gpu_saturated) {
+                // Fail closed: coarse `cpu_saturated` / aggregate `/proc/stat` alone NEVER
+                // establishes CpuBound when verified scheduling-pressure evidence is unavailable.
+                let cpu_evidence =
+                    evaluate_cpu_bound_evidence(frame, cpu, gpu, single_core_sat_pct);
+                let corroborated_cpu =
+                    cpu.pressure_evidence_populated && cpu_evidence != CpuBoundEvidenceKind::None;
+                match (corroborated_cpu, gpu_saturated) {
                     (true, true) => BottleneckClass::CombinedCpuGpu,
                     (true, false) => BottleneckClass::CpuBound,
                     (false, true) => BottleneckClass::GpuBound,
                     (false, false) => {
-                        // Late GPU/app fences paired with moderate GPU util indicate GPU fence stalls
-                        // rather than memory/compositor pacing issues.
+                        // Late GPU/app fences paired with moderate GPU util indicate GPU fence stalls.
+                        // Without corroborated CPU scheduling pressure or GPU saturation, classify
+                        // residual stalls as Unknown — never default to MemoryOrBandwidthLimited
+                        // or CpuBound.
                         if gpu.available
                             && frame.late_fence_ratio >= 0.25
                             && gpu.util_pct >= 58.0
                             && cpu.max_big_core_util_pct < 65.0
                         {
                             BottleneckClass::GpuBound
-                        } else if cpu.big_util_pct >= 45.0 || frame.frame_time_variance_ms2 > 4.0 {
-                            // Missed deadlines while both CPU big cluster and GPU appear below 72-76%:
-                            // often single-thread WALT under-migration, memory/DDR latency, or frame pacing stall.
-                            BottleneckClass::MemoryOrBandwidthLimited
                         } else {
-                            BottleneckClass::CpuBound
+                            BottleneckClass::Unknown
                         }
                     }
                 }

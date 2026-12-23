@@ -1,5 +1,6 @@
 # Garnet FAS Master Configuration
 # Target Device: POCO X6 5G (garnet) | SoC: Snapdragon 7s Gen 2 | GPU: Adreno 710
+config_schema_version = 5
 
 [general]
 # operating_mode: "disabled" | "monitoring_only" | "adaptive"
@@ -15,6 +16,7 @@ ipc_tcp_bind = "127.0.0.1:47621"
 ipc_token_path = "/data/adb/garnet-fas/run/ipc.token"
 diagnostics_dir = "/data/adb/garnet-fas/diagnostics"
 record_sessions = true
+session_recording_mode = "manual_match"
 # Explicit two-axis v3.0.0 activation & profile controls:
 # activation_tier: "monitor_only" (safe default) | "controlled" | "autonomous"
 activation_tier = "monitor_only"

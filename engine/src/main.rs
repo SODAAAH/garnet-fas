@@ -1,16 +1,26 @@
 use garnet_fas::arbiter::{
     build_resource_ownership, HardwareArbiter, HardwareBackend, SysfsHardwareBackend,
 };
-use garnet_fas::config::{load_config, load_games, merge_config_file, merge_games_file, FasConfig};
+use garnet_fas::config::{
+    load_config, load_games, merge_config_file, merge_games_file, FasConfig,
+    CURRENT_CONFIG_SCHEMA_VERSION, LEGACY_V4_CONFIG_SCHEMA_VERSION,
+};
 use garnet_fas::controller::profile_fsm::AutoProfileFsm;
 use garnet_fas::controller::state_machine::{ControllerLogDeduplicator, FasController};
 use garnet_fas::cpu::core_ctl::{apply_daemon_little_affinity, CpuMonitor};
-use garnet_fas::cpu::uclamp::find_all_package_pids;
+use garnet_fas::cpu::pressure::{
+    discover_verified_tier1_threads, CpuPressureCollector, CpuPressureReading,
+};
+use garnet_fas::cpu::uclamp::{discover_verified_game_family, VerifiedGameFamily};
 use garnet_fas::diagnostics::hardware_audit::{
     probe_hardware_capabilities, read_self_rss_kb, SelfCpuSampler,
 };
 use garnet_fas::diagnostics::logger::RingLogger;
-use garnet_fas::diagnostics::recorder::SessionRecorder;
+use garnet_fas::diagnostics::qualification::{
+    CandidatePreRoll, InteractionObserver, QualificationAction, QualificationConfig,
+    QualificationFsm, QualificationInput, QualificationSource, QualificationState,
+};
+use garnet_fas::diagnostics::recorder::{SessionMetaContext, SessionRecorder};
 use garnet_fas::game_detection::detector::{
     detect_active_game, BatterySaverMonitor, DisplayStateMonitor,
 };
@@ -33,7 +43,7 @@ use garnet_fas::observer::ebpf_uprobe::{
 };
 use garnet_fas::observer::stats::{
     compute_frame_metrics, compute_frame_metrics_from_timestamps, push_ebpf_timestamps_deduped,
-    DynamicTargetLadder,
+    CrossBatchGapAccountant, DynamicTargetLadder, SceneStateTracker, SfAnchorRateLimiter,
 };
 use garnet_fas::observer::surfaceflinger::{SurfaceFlingerObserver, TimeStatsFallback};
 use garnet_fas::thermal::monitor::ThermalMonitor;
@@ -49,7 +59,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const ENGINE_VERSION: &str = "3.2.3";
+const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
 const CRASH_BACKUP_PATH: &str = LEGACY_BACKUP_PATH;
 const INTENTIONAL_STOP_PATH: &str = "/data/adb/garnet-fas/run/intentional_stop";
 const EBPF_OBJECT_PATH: &str = "/data/adb/modules/garnet_fas/ebpf/frame_uprobe.o";
@@ -144,7 +154,27 @@ fn main() {
             (FasConfig::default(), Some(msg))
         }
     };
-    let (cfg, cfg_warn_msg) = cfg_load_warn;
+    let (mut cfg, mut cfg_warn_msg) = cfg_load_warn;
+    // Defense-in-depth: never start actuation on an unmigrated pre-v4 config even if invoked directly.
+    if cfg.config_schema_version < LEGACY_V4_CONFIG_SCHEMA_VERSION {
+        let msg = format!(
+            "[WARN][config] Unmigrated schema version {} (< {}); enforcing MonitoringOnly/MonitorOnly in memory",
+            cfg.config_schema_version, LEGACY_V4_CONFIG_SCHEMA_VERSION
+        );
+        eprintln!("{}", msg);
+        cfg.general.operating_mode = OperatingMode::MonitoringOnly;
+        cfg.general.activation_tier = ActivationTier::MonitorOnly;
+        cfg.general.daemon_little_affinity = false;
+        cfg.general.daemon_nice_10 = false;
+        cfg_warn_msg = Some(match cfg_warn_msg {
+            Some(prev) => format!("{}; {}", prev, msg),
+            None => msg,
+        });
+    } else if cfg.config_schema_version < CURRENT_CONFIG_SCHEMA_VERSION
+        && cfg.general.session_recording_mode == garnet_fas::types::SessionRecordingMode::AutoActiveGameUse
+    {
+        cfg.general.session_recording_mode = garnet_fas::types::SessionRecordingMode::ManualMatch;
+    }
     let games = load_games(&games_path).unwrap_or_default();
 
     let logger = RingLogger::new(
@@ -286,6 +316,7 @@ fn main() {
         journal_summary: initial_journal_summary,
         macro_caps: macro_caps.clone(),
         thermal_zone: garnet_fas::types::ThermalZone::Normal,
+        session_recording_mode: cfg.general.session_recording_mode,
     };
 
     let tcp_bind = cfg.general.ipc_tcp_bind.clone();
@@ -303,6 +334,14 @@ fn main() {
         config_dirty: false,
         pending_downscale_resets: Vec::new(),
         force_restore_overrides: false,
+        active_session: garnet_fas::ipc::protocol::ActiveSessionStatus {
+            state: "idle".to_string(),
+            recording_mode: cfg.general.session_recording_mode,
+            record_sessions: cfg.general.record_sessions,
+            ..Default::default()
+        },
+        pending_manual_start_pkg: None,
+        pending_manual_stop_id: None,
     }));
 
     spawn_ipc_servers(
@@ -345,7 +384,11 @@ fn main() {
     } else {
         EbpfFrameObserver::inactive("disabled by config")
     };
-    let mut last_sf_anchor_ms: u64 = 0;
+    let mut sf_anchor_limiter = SfAnchorRateLimiter::default();
+    let mut gap_accountant = CrossBatchGapAccountant::default();
+    let mut scene_tracker = SceneStateTracker::default();
+    let mut cpu_pressure = CpuPressureCollector::default();
+    let mut active_verified_family = VerifiedGameFamily::default();
     let mut ebpf_enabled_cfg = cfg.observer.use_ebpf_uprobe;
     let mut gpu_mon = GpuMonitor;
     let thermal_mon = ThermalMonitor::new();
@@ -377,6 +420,18 @@ fn main() {
     let mut backend = SysfsHardwareBackend::new(None);
     let mut recorder =
         SessionRecorder::new(PathBuf::from(&cfg.general.diagnostics_dir).join("sessions"));
+    let recovered_count = recorder.recover_unfinished_sessions();
+    if recovered_count > 0 {
+        logger.log(
+            "INFO",
+            "recorder",
+            &format!("Recovered {} unfinished session(s) on startup", recovered_count),
+        );
+    }
+    let interaction_obs = InteractionObserver::spawn();
+    let mut qualification_fsm = QualificationFsm::new(QualificationConfig::default());
+    let mut preroll_buf: CandidatePreRoll<(DaemonSnapshot, Vec<f64>)> = CandidatePreRoll::default();
+    let mut last_recording_error: Option<String> = None;
     let mut self_cpu = SelfCpuSampler::default();
     let mut prev_game_pkg: Option<String> = None;
     let mut prev_game_pid: Option<u32> = None;
@@ -532,7 +587,7 @@ fn main() {
             }
         }
 
-        let cpu_tel = cpu_mon.read_with_threshold(cur_cfg.hardware.single_core_saturation_pct);
+        let mut cpu_tel = cpu_mon.read_with_threshold(cur_cfg.hardware.single_core_saturation_pct);
         let gpu_tel = gpu_mon.read();
         let thermal_tel = thermal_mon.read_with_config_at_ms(
             gpu_tel.thermal_pwrlevel,
@@ -591,12 +646,17 @@ fn main() {
                             );
                         }
                     }
-                    let pkg_pids = find_all_package_pids(&game.package, game.pid);
+                    let family = discover_verified_game_family(&game.package, game.pid);
+                    let pkg_pids = family.pid_set();
+                    active_verified_family = family;
+                    cpu_pressure.reset();
+                    gap_accountant.on_observer_restart();
+                    scene_tracker.reset();
+                    sf_anchor_limiter.reset();
                     ebpf_obs.set_target_pids_at(HashSet::new(), mono_now);
                     ebpf_obs.set_target_pids_at(pkg_pids.clone(), mono_now);
                     last_ebpf_pid_refresh_ms = mono_now;
                     ebpf_fast_pid_recheck_done = false;
-                    last_sf_anchor_ms = 0;
                     observer_error_streak = 0;
                     prev_game_pkg = Some(game.package.clone());
                     prev_game_pid = Some(game.pid);
@@ -610,31 +670,26 @@ fn main() {
                             game.package, game.pid, sorted_pids
                         ),
                     );
-                    if cur_cfg.general.record_sessions {
-                        let _ = recorder.start_at_boottime(
-                            &game.package,
-                            &game.profile_entry.display_name,
-                            loop_start,
-                            boot_now,
-                            &format!("{:?}", cur_cfg.general.operating_mode),
-                            &format!("{:?}", game.profile_entry.profile),
-                        );
-                    }
                 } else if prev_game_pid != Some(game.pid) {
                     // Same-package foreground PID flip (observed in live soak 23154 <-> 23155):
                     // refresh target_pid_map immediately instead of waiting for periodic refresh.
                     prev_game_pid = Some(game.pid);
                     ebpf_window.clear();
+                    gap_accountant.on_pid_change();
+                    scene_tracker.reset();
+                    let family = discover_verified_game_family(&game.package, game.pid);
+                    let pkg_pids = family.pid_set();
+                    active_verified_family = family;
+                    cpu_pressure.prune_to_verified_pids(&active_verified_family.verified_pids);
                     last_ebpf_pid_refresh_ms = mono_now;
                     ebpf_fast_pid_recheck_done = false;
                     if ebpf_obs.active {
-                        let pkg_pids = find_all_package_pids(&game.package, game.pid);
                         let (added, removed) = ebpf_obs.set_target_pids_at(pkg_pids, mono_now);
                         logger.log(
                             "INFO",
                             "ebpf",
                             &format!(
-                                "Foreground PID changed for {} (pid={}); refreshed target_pid_map (+{:?} -{:?})",
+                                "Foreground PID changed for {} (pid={}); refreshed verified target_pid_map (+{:?} -{:?})",
                                 game.package, game.pid, added, removed
                             ),
                         );
@@ -662,7 +717,10 @@ fn main() {
                             ebpf_fast_pid_recheck_done = true;
                         }
                         last_ebpf_pid_refresh_ms = mono_now;
-                        let pkg_pids = find_all_package_pids(&game.package, game.pid);
+                        let family = discover_verified_game_family(&game.package, game.pid);
+                        let pkg_pids = family.pid_set();
+                        active_verified_family = family;
+                        cpu_pressure.prune_to_verified_pids(&active_verified_family.verified_pids);
                         let (added, removed) = ebpf_obs.set_target_pids_at(pkg_pids, mono_now);
                         if !added.is_empty() || !removed.is_empty() {
                             logger.log(
@@ -677,9 +735,15 @@ fn main() {
                     }
 
                     ebpf_obs.watchdog.record_game_active(mono_now);
-                    let (ts_ns, ivs) = ebpf_obs.drain_timestamps_and_intervals(
+                    let (cum_drops, _, _) = ebpf_obs.poll_dropped_events();
+                    let (ts_ns, raw_ebpf_ivs) = ebpf_obs.drain_timestamps_and_raw_intervals();
+                    if !ts_ns.is_empty() {
+                        ebpf_obs.watchdog.record_events(ts_ns.len(), mono_now);
+                    }
+                    let _ = gap_accountant.ingest_batch(
+                        &ts_ns,
                         cur_cfg.observer.idle_gap_threshold_ms,
-                        mono_now,
+                        cum_drops,
                     );
                     ebpf_ts_accepted = push_ebpf_timestamps_deduped(
                         &mut ebpf_window,
@@ -687,7 +751,7 @@ fn main() {
                         ebpf_window_cap,
                         EBPF_MIN_FRAME_GAP_NS as i64,
                     );
-                    ebpf_intervals_ms = ivs;
+                    ebpf_intervals_ms = raw_ebpf_ivs;
                     let cur_prod = ebpf_obs.locked_producer_ptr();
                     if cur_prod != last_logged_producer {
                         if let Some(ptr) = cur_prod {
@@ -704,21 +768,15 @@ fn main() {
                     }
                 }
 
-                // Relax SF truth-anchor dumpsys from 1800ms -> 4500ms when eBPF is healthy & steady;
-                // keep 900ms during startup/silence.
-                let sf_anchor_interval_ms = if ebpf_healthy_active { 4_500 } else { 900 };
-                let should_poll_sf = if ebpf_obs.active {
-                    last_sf_anchor_ms == 0
-                        || mono_now.saturating_sub(last_sf_anchor_ms) >= sf_anchor_interval_ms
-                } else {
-                    true
-                };
+                // Stage 2B multi-rate SF anchor via stateful SfAnchorRateLimiter:
+                // ~7.5s healthy eBPF truth-anchor; >=5.0s cooldown on failure/fallback.
+                let should_poll_sf = sf_anchor_limiter.should_query(mono_now, ebpf_healthy_active);
 
                 let mut use_timestats_now = false;
                 let mut sf_new_frames_this_tick: usize = 0;
                 let mut sf_poll_succeeded = false;
                 let poll_res = if cur_cfg.observer.use_surfaceflinger && should_poll_sf {
-                    last_sf_anchor_ms = mono_now;
+                    sf_anchor_limiter.record_query(mono_now);
                     sf_observer.poll_package_with_pid(&game.package, game.pid, mono_now)
                 } else {
                     Ok(0)
@@ -831,6 +889,8 @@ fn main() {
                             match ebpf_obs.try_fallback_symbol() {
                                 Ok(Some((next_sym, next_off))) => {
                                     ebpf_window.clear();
+                                    gap_accountant.on_observer_restart();
+                                    scene_tracker.reset();
                                     logger.log(
                                         "INFO",
                                         "ebpf",
@@ -906,15 +966,18 @@ fn main() {
                     }
                 }
 
-                let (drained_intervals, seq_end) = if cur_cfg.observer.use_surfaceflinger {
-                    sf_observer.drain_new_intervals_ms(cur_cfg.observer.idle_gap_threshold_ms)
+                // Preserve raw pre-filter SF intervals; never double-count with active eBPF source.
+                let drained_raw_sf = if cur_cfg.observer.use_surfaceflinger {
+                    sf_observer.drain_raw_intervals_ms()
                 } else {
-                    (Vec::new(), 0)
+                    Vec::new()
                 };
-                new_intervals_ms = if ebpf_obs.active && !ebpf_intervals_ms.is_empty() {
+                let seq_end = sf_observer.total_valid_intervals()
+                    + gap_accountant.accepted_count;
+                new_intervals_ms = if ebpf_obs.active {
                     ebpf_intervals_ms
                 } else {
-                    drained_intervals
+                    drained_raw_sf
                 };
 
                 let (static_session, stale_duration_ms) = if use_ebpf_metrics
@@ -1058,19 +1121,14 @@ fn main() {
                     timestats_fallback.disable();
                     target_ladder.reset();
                     controller_log_dedup.reset();
+                    active_verified_family = VerifiedGameFamily::default();
+                    cpu_pressure.reset();
+                    gap_accountant = CrossBatchGapAccountant::default();
+                    scene_tracker.reset();
+                    sf_anchor_limiter.reset();
                     ebpf_obs.set_target_pids_at(HashSet::new(), mono_now);
                     last_ebpf_pid_refresh_ms = 0;
                     ebpf_fast_pid_recheck_done = false;
-                    if let Some((summary, scorecard)) =
-                        recorder.stop_with_scorecard_at_boottime(loop_start, boot_now)
-                    {
-                        if let Ok(mut st) = shared.lock() {
-                            st.sessions.insert(0, summary);
-                            st.sessions.truncate(50);
-                            st.scorecards.insert(0, scorecard);
-                            st.scorecards.truncate(20);
-                        }
-                    }
                     let _ = backend.restore_all_journaled(&mut journal_mgr);
                 }
                 (
@@ -1133,6 +1191,53 @@ fn main() {
         );
         controller.set_effective_context(effective_profile, per_game_override_active);
 
+        // Slow-poll (750ms) verified runtime CPU-pressure collection (schedstat, PSI, Tier-1 runtime & LITTLE streak).
+        if active_game_info.is_some() {
+            if cpu_pressure.should_poll(mono_now) {
+                let mut tier1_pats = cur_cfg.threads.tier1_patterns.clone();
+                if let Some(g) = detected.as_ref() {
+                    for p in &g.profile_entry.critical_threads {
+                        if !tier1_pats.contains(p) {
+                            tier1_pats.push(p.clone());
+                        }
+                    }
+                }
+                let tier1_targets = discover_verified_tier1_threads(
+                    Path::new("/proc"),
+                    &active_verified_family.verified_pids,
+                    &tier1_pats,
+                );
+                let reading = cpu_pressure.sample_procfs(Path::new("/proc"), mono_now, &tier1_targets);
+                reading.apply_to_telemetry(&mut cpu_tel);
+            } else if let Some(cached) = cpu_pressure.cached_fresh(mono_now) {
+                cached.apply_to_telemetry(&mut cpu_tel);
+            } else {
+                CpuPressureReading::clear_telemetry(&mut cpu_tel);
+            }
+        } else {
+            CpuPressureReading::clear_telemetry(&mut cpu_tel);
+        }
+
+        let mut frame_metrics = frame_metrics;
+        let (ebpf_drops_cum, ebpf_drops_delta, ebpf_batch_incomplete) = (
+            gap_accountant.dropped_cumulative,
+            gap_accountant.dropped_interval_delta,
+            gap_accountant.batch_incomplete,
+        );
+        frame_metrics.dropped_events_cumulative = ebpf_drops_cum;
+        frame_metrics.dropped_events_interval_delta = ebpf_drops_delta;
+        frame_metrics.batch_incomplete = ebpf_batch_incomplete;
+        frame_metrics.excluded_gap_count = gap_accountant.excluded_gap_count;
+        frame_metrics.excluded_gap_total_ms = gap_accountant.excluded_gap_total_ms;
+        frame_metrics.scene_state = scene_tracker.update(
+            active_game_info.is_some(),
+            frame_metrics.confidence == garnet_fas::types::MetricConfidence::Measured,
+            frame_metrics.static_session,
+            frame_metrics.sample_count,
+            cpu_tel.verified_game_thread_runtime_delta_ticks > 0,
+            ebpf_batch_incomplete,
+        );
+
         let mut decision = controller.step(
             loop_start,
             effective_operating_mode,
@@ -1178,7 +1283,8 @@ fn main() {
         }
 
         // Reconcile standalone macro_orch/ engines through JournalManager
-        let tier1_tids = if cur_cfg.macro_orch.enable_thread_priority
+        let tier1_tids = if effective_operating_mode == OperatingMode::Adaptive
+            && cur_cfg.macro_orch.enable_thread_priority
             && decision.state != ControllerState::ThermalLimited
         {
             detected
@@ -1195,7 +1301,8 @@ fn main() {
             Vec::new()
         };
         let mut macro_ctx = MacroReconcileContext {
-            disable_all_tweaks: cur_cfg.general.disable_all_tweaks,
+            disable_all_tweaks: cur_cfg.general.disable_all_tweaks
+                || effective_operating_mode != OperatingMode::Adaptive,
             tier: cur_cfg.general.activation_tier,
             error_safe_mode: journal_mgr.journal.error_safe_mode,
             active_system_profile: resolved_prof.active_profile,
@@ -1259,7 +1366,7 @@ fn main() {
             controller_state: decision.state,
             bottleneck: decision.bottleneck,
             bottleneck_signals: decision.bottleneck_signals,
-            active_game: active_game_info,
+            active_game: active_game_info.clone(),
             frame: frame_metrics,
             cpu: cpu_tel,
             gpu: gpu_tel,
@@ -1294,9 +1401,306 @@ fn main() {
             journal_summary: journal_mgr.summary(),
             macro_caps: macro_caps.clone(),
             thermal_zone,
+            session_recording_mode: cur_cfg.general.session_recording_mode,
         };
 
-        recorder.record_tick_with_intervals(&snap, &new_intervals_ms);
+        // Process pending manual start/stop IPC commands safely on the main loop.
+        let (req_start_pkg, req_stop_id) = if let Ok(mut st) = shared.lock() {
+            (
+                st.pending_manual_start_pkg.take(),
+                st.pending_manual_stop_id.take(),
+            )
+        } else {
+            (None, None)
+        };
+        let cached_interact = interaction_obs.try_read();
+        let game_pid_verified = active_game_info.as_ref().is_some_and(|g| {
+            active_verified_family.package == g.package
+                && active_verified_family.verified_pids.contains_key(&g.pid)
+        });
+        if let Some(target_pkg) = req_start_pkg {
+            let fg_match = active_game_info
+                .as_ref()
+                .is_some_and(|g| g.package == target_pkg);
+            let display_name = active_game_info
+                .as_ref()
+                .filter(|g| g.package == target_pkg)
+                .map(|g| g.display_name.clone())
+                .unwrap_or_else(|| target_pkg.clone());
+            let storage = recorder.storage_status();
+            if !storage.recording_allowed {
+                last_recording_error = storage.warning.clone();
+                logger.log(
+                    "WARN",
+                    "recorder",
+                    &format!("Manual start blocked: {:?}", storage.warning),
+                );
+            } else {
+                match qualification_fsm.start_manual(
+                    &target_pkg,
+                    &display_name,
+                    mono_now,
+                    game_pid_verified && fg_match,
+                    fg_match,
+                    cached_interact.as_ref(),
+                ) {
+                    Ok(()) => {
+                        preroll_buf.clear();
+                        let meta = SessionMetaContext {
+                            recording_mode: "manual_match".to_string(),
+                            qualification_source: QualificationSource::UserDeclaredMatch
+                                .wire()
+                                .to_string(),
+                            engine_version: ENGINE_VERSION.to_string(),
+                            android_version: read_android_version_cached(),
+                            kernel_version: read_kernel_version_cached(),
+                            config_schema_version: cur_cfg.config_schema_version,
+                            activation_tier: format!("{:?}", cur_cfg.general.activation_tier),
+                            effective_mode: format!("{:?}", effective_operating_mode),
+                        };
+                        match recorder.start_with_meta(
+                            &target_pkg,
+                            &display_name,
+                            loop_start,
+                            boot_now,
+                            &format!("{:?}", effective_operating_mode),
+                            &format!("{:?}", effective_profile),
+                            meta,
+                        ) {
+                            Ok(sid) => {
+                                last_recording_error = None;
+                                logger.log(
+                                    "INFO",
+                                    "recorder",
+                                    &format!("Manual match recording started: {}", sid),
+                                );
+                            }
+                            Err(e) => {
+                                qualification_fsm.force_finalize();
+                                last_recording_error = Some(e.clone());
+                                logger.log("ERROR", "recorder", &e);
+                            }
+                        }
+                    }
+                    Err(reason) => {
+                        last_recording_error = Some(reason.to_string());
+                        logger.log(
+                            "WARN",
+                            "recorder",
+                            &format!("Manual start rejected for {}: {}", target_pkg, reason),
+                        );
+                    }
+                }
+            }
+        }
+        if let Some(opt_sid) = req_stop_id {
+            let matches_active = opt_sid.is_none()
+                || recorder
+                    .active_summary()
+                    .is_some_and(|s| Some(s.session_id) == opt_sid);
+            if matches_active && qualification_fsm.stop_manual() {
+                if let Some((summary, scorecard)) =
+                    recorder.stop_with_reason_at_boottime(loop_start, boot_now, "user_stopped")
+                {
+                    if let Ok(mut st) = shared.lock() {
+                        st.sessions.insert(0, summary);
+                        st.sessions.truncate(50);
+                        st.scorecards.insert(0, scorecard);
+                        st.scorecards.truncate(20);
+                    }
+                }
+                logger.log("INFO", "recorder", "Manual match recording stopped by user");
+            }
+        }
+
+        // Advance qualification FSM (zero disk writes during Candidate; never affects actuation).
+        let q_input = QualificationInput {
+            now_mono_ms: mono_now,
+            recording_enabled: cur_cfg.general.record_sessions,
+            mode: cur_cfg.general.session_recording_mode,
+            game_pkg: active_game_info.as_ref().map(|g| g.package.as_str()),
+            game_display_name: active_game_info.as_ref().map(|g| g.display_name.as_str()),
+            game_pid_verified,
+            rendering_measured: snap.frame.confidence == garnet_fas::types::MetricConfidence::Measured,
+            frame_sample_count: snap.frame.sample_count,
+            cpu_runtime_delta_ticks: snap.cpu.verified_game_thread_runtime_delta_ticks,
+            interaction: cached_interact.as_ref(),
+        };
+        match qualification_fsm.step(&q_input) {
+            QualificationAction::BufferCandidate => {
+                preroll_buf.push(
+                    (snap.clone(), new_intervals_ms.clone()),
+                    1536 + new_intervals_ms.len() * 8,
+                    QualificationConfig::default().preroll_max_rows,
+                    QualificationConfig::default().preroll_max_bytes,
+                );
+            }
+            QualificationAction::DiscardCandidate { .. } => {
+                preroll_buf.clear();
+            }
+            QualificationAction::StartAutoSession {
+                package,
+                display_name,
+            } => {
+                let storage = recorder.storage_status();
+                if !storage.recording_allowed {
+                    preroll_buf.clear();
+                    qualification_fsm.force_finalize();
+                    last_recording_error = storage.warning.clone();
+                    logger.log(
+                        "WARN",
+                        "recorder",
+                        &format!("Auto session blocked: {:?}", storage.warning),
+                    );
+                } else {
+                    let meta = SessionMetaContext {
+                        recording_mode: "auto_active_game_use".to_string(),
+                        qualification_source: QualificationSource::AutoActiveGameUse
+                            .wire()
+                            .to_string(),
+                        engine_version: ENGINE_VERSION.to_string(),
+                        android_version: read_android_version_cached(),
+                        kernel_version: read_kernel_version_cached(),
+                        config_schema_version: cur_cfg.config_schema_version,
+                        activation_tier: format!("{:?}", cur_cfg.general.activation_tier),
+                        effective_mode: format!("{:?}", effective_operating_mode),
+                    };
+                    match recorder.start_with_meta(
+                        &package,
+                        &display_name,
+                        loop_start,
+                        boot_now,
+                        &format!("{:?}", effective_operating_mode),
+                        &format!("{:?}", effective_profile),
+                        meta,
+                    ) {
+                        Ok(sid) => {
+                            last_recording_error = None;
+                            logger.log(
+                                "INFO",
+                                "recorder",
+                                &format!("Auto Active Game Use session started: {}", sid),
+                            );
+                            for (pre_snap, pre_ints) in preroll_buf.drain_all() {
+                                recorder.record_tick_with_phase(
+                                    &pre_snap,
+                                    &pre_ints,
+                                    cur_cfg.observer.idle_gap_threshold_ms,
+                                    "preroll",
+                                );
+                            }
+                            recorder.record_tick_with_phase(
+                                &snap,
+                                &new_intervals_ms,
+                                cur_cfg.observer.idle_gap_threshold_ms,
+                                "active",
+                            );
+                        }
+                        Err(e) => {
+                            preroll_buf.clear();
+                            qualification_fsm.force_finalize();
+                            last_recording_error = Some(e.clone());
+                            logger.log("ERROR", "recorder", &e);
+                        }
+                    }
+                }
+            }
+            QualificationAction::RecordActive => {
+                recorder.record_tick_with_phase(
+                    &snap,
+                    &new_intervals_ms,
+                    cur_cfg.observer.idle_gap_threshold_ms,
+                    "active",
+                );
+            }
+            QualificationAction::PauseInactive { reason } => {
+                recorder.pause(boot_now);
+                logger.log(
+                    "INFO",
+                    "recorder",
+                    &format!("Session recording paused ({})", reason),
+                );
+            }
+            QualificationAction::ResumeActive => {
+                recorder.resume(boot_now);
+                recorder.record_tick_with_phase(
+                    &snap,
+                    &new_intervals_ms,
+                    cur_cfg.observer.idle_gap_threshold_ms,
+                    "active",
+                );
+                logger.log("INFO", "recorder", "Session recording resumed");
+            }
+            QualificationAction::Finalize { reason } => {
+                preroll_buf.clear();
+                if let Some((summary, scorecard)) =
+                    recorder.stop_with_reason_at_boottime(loop_start, boot_now, reason)
+                {
+                    if let Ok(mut st) = shared.lock() {
+                        st.sessions.insert(0, summary);
+                        st.sessions.truncate(50);
+                        st.scorecards.insert(0, scorecard);
+                        st.scorecards.truncate(20);
+                    }
+                }
+                logger.log(
+                    "INFO",
+                    "recorder",
+                    &format!("Session finalized ({})", reason),
+                );
+            }
+            QualificationAction::None => {}
+        }
+
+        // Update authoritative active session status for IPC clients.
+        let active_sum = recorder.active_summary();
+        let active_state_label = match qualification_fsm.state() {
+            QualificationState::NoGame | QualificationState::Discarded | QualificationState::Finalized => "idle",
+            QualificationState::Candidate => "candidate",
+            QualificationState::QualifiedActive => {
+                if qualification_fsm.source() == Some(QualificationSource::UserDeclaredMatch) {
+                    "recording_manual"
+                } else {
+                    "recording_auto"
+                }
+            }
+            QualificationState::TemporarilyInactive => {
+                if qualification_fsm.source() == Some(QualificationSource::UserDeclaredMatch) {
+                    "paused_manual"
+                } else {
+                    "paused_auto"
+                }
+            }
+        };
+        let active_status = garnet_fas::ipc::protocol::ActiveSessionStatus {
+            state: active_state_label.to_string(),
+            recording_mode: cur_cfg.general.session_recording_mode,
+            record_sessions: cur_cfg.general.record_sessions,
+            qualification_source: qualification_fsm.source().map(|s| s.wire().to_string()),
+            session_id: active_sum.as_ref().map(|s| s.session_id.clone()),
+            package: active_sum
+                .as_ref()
+                .map(|s| s.package.clone())
+                .or_else(|| qualification_fsm.active_package().map(|s| s.to_string())),
+            display_name: active_sum.as_ref().map(|s| s.display_name.clone()),
+            started_ms: active_sum.as_ref().map(|s| s.started_ms).unwrap_or(0),
+            active_duration_s: active_sum.as_ref().map(|s| s.active_duration_s).unwrap_or(0.0),
+            inactive_duration_s: active_sum.as_ref().map(|s| s.inactive_duration_s).unwrap_or(0.0),
+            samples: active_sum.as_ref().map(|s| s.samples).unwrap_or(0),
+            dropped_rows: active_sum.as_ref().map(|s| s.dropped_rows).unwrap_or(0),
+            paused: recorder.is_paused(),
+            last_discard_reason: qualification_fsm.last_discard_reason().map(|s| s.to_string()),
+            last_recording_error: last_recording_error.clone(),
+            focused_pkg: cached_interact.as_ref().and_then(|s| s.focused_pkg.clone()),
+            wakefulness_awake: cached_interact.as_ref().and_then(|s| s.wakefulness_awake),
+            keyguard_showing: cached_interact.as_ref().and_then(|s| s.keyguard_showing),
+            ua_advance_count: qualification_fsm.ua_advance_count(),
+        };
+        let mut snap = snap;
+        snap.session_recording = recorder.is_recording() && !recorder.is_paused();
+        if let Ok(mut st) = shared.lock() {
+            st.active_session = active_status;
+        }
 
         let is_static = snap.frame.static_session;
         let explicit_low_cadence = snap.frame.cap_locked
@@ -1337,7 +1741,10 @@ fn main() {
     }
 
     // Clean shutdown path (SIGTERM / SIGINT)
+    // Safety order: signal observer stop first, restore ALL hardware/macro state IMMEDIATELY
+    // (never blocked behind any subprocess), then bounded-join the observer and finalize logs.
     shutdown.store(true, Ordering::SeqCst);
+    interaction_obs.signal_stop();
     logger.log(
         "INFO",
         "daemon",
@@ -1345,10 +1752,15 @@ fn main() {
     );
     timestats_fallback.disable();
     ebpf_obs.deactivate("shutdown");
-    let _ = recorder.stop_with_scorecard_at_boottime(now_ms(), garnet_fas::boottime_ms());
     let _ = macro_orch.restore_all(&mut journal_mgr);
     let _ = backend.restore_all_journaled(&mut journal_mgr);
     let _ = journal_mgr.recover_all_real();
+    let _ = recorder.stop_with_reason_at_boottime(
+        now_ms(),
+        garnet_fas::boottime_ms(),
+        "daemon_shutdown",
+    );
+    let _ = interaction_obs.join_bounded(Duration::from_secs(3));
     let _ = std::fs::write(INTENTIONAL_STOP_PATH, "1\n");
     let _ = std::fs::remove_file(&unix_path);
     let _ = std::fs::remove_file("/data/adb/garnet-fas/run/garnet-fasd.pid");
@@ -1425,6 +1837,30 @@ fn hardware_codename_cached(shared: &Arc<Mutex<SharedDaemonState>>) -> String {
         .lock()
         .map(|s| s.hardware.codename.clone())
         .unwrap_or_default()
+}
+
+fn read_android_version_cached() -> String {
+    static VAL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    VAL.get_or_init(|| {
+        std::process::Command::new("getprop")
+            .arg("ro.build.version.release")
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default()
+    })
+    .clone()
+}
+
+fn read_kernel_version_cached() -> String {
+    static VAL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    VAL.get_or_init(|| {
+        std::fs::read_to_string("/proc/version")
+            .ok()
+            .and_then(|s| s.split_whitespace().nth(2).map(|v| v.to_string()))
+            .unwrap_or_default()
+    })
+    .clone()
 }
 
 fn parse_arg(args: &[String], flag: &str) -> Option<String> {

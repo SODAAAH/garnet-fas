@@ -18,7 +18,7 @@ use garnet_fas::thermal::monitor::{
     should_include_cooling_device, should_include_thermal_zone, ThermalMonitor,
 };
 use garnet_fas::types::{
-    ActuationPlan, BottleneckClass, BottleneckSignals, ControllerState,
+    ActivationTier, ActuationPlan, BottleneckClass, BottleneckSignals, ControllerState,
     CpuTelemetry, CpuTopologyInfo, DaemonSnapshot, FasProfile, FrameMetrics, FrameSample,
     FrameSourceKind, GpuTelemetry, MetricConfidence, OperatingMode, ThermalTelemetry,
 };
@@ -40,6 +40,9 @@ impl HardwareBackend for MockHardwareBackend {
     fn apply_task_uclamp(&mut self, _pid: u32, _threads: &[String], min: u32, _max: u32) -> usize {
         self.task_uclamp_calls += 1;
         self.last_uclamp_min = min;
+        if min > 0 {
+            self.active_overrides = true;
+        }
         1
     }
 
@@ -196,6 +199,11 @@ fn test_classifier_distinguishes_cpu_gpu_and_thermal() {
     let cpu_hot = CpuTelemetry {
         big_util_pct: 85.0,
         total_util_pct: 70.0,
+        pressure_evidence_populated: true,
+        verified_game_thread_runtime_delta_ticks: 10,
+        schedstat_available: true,
+        schedstat_wait_delta_ns: 20_000_000,
+        schedstat_run_delta_ns: 80_000_000,
         ..Default::default()
     };
     let gpu_cool = GpuTelemetry {
@@ -279,10 +287,16 @@ fn test_controller_hysteresis_thermal_and_observer_failure_decay() {
         target_fps: 120,
         missed_deadline_ratio: 0.22,
         p95_frame_time_ms: 15.0,
+        scene_state: garnet_fas::types::SceneState::ActiveGameplay,
         ..Default::default()
     };
     let cpu_hot = CpuTelemetry {
         big_util_pct: 84.0,
+        pressure_evidence_populated: true,
+        verified_game_thread_runtime_delta_ticks: 10,
+        schedstat_available: true,
+        schedstat_wait_delta_ns: 25_000_000,
+        schedstat_run_delta_ns: 75_000_000,
         ..Default::default()
     };
     let gpu_ok = GpuTelemetry {
@@ -566,6 +580,7 @@ fn test_ipc_dispatch_protocol_and_safe_disable() {
             journal_summary: Default::default(),
             macro_caps: Default::default(),
             thermal_zone: Default::default(),
+            session_recording_mode: Default::default(),
         },
         hardware: HardwareCapabilitiesReport {
             codename: "garnet".to_string(),
@@ -589,6 +604,9 @@ fn test_ipc_dispatch_protocol_and_safe_disable() {
         config_dirty: false,
         pending_downscale_resets: Vec::new(),
         force_restore_overrides: false,
+        active_session: Default::default(),
+        pending_manual_start_pkg: None,
+        pending_manual_stop_id: None,
     }));
 
     let logger = RingLogger::new(None, 50);
@@ -772,8 +790,10 @@ fn test_thermal_monitor_filters_disabled_zones_and_garnet_cdevs() {
     assert!(!should_include_thermal_zone("battery", Some("disabled\n")));
     assert!(should_include_thermal_zone("batt_therm", Some("enabled\n")));
     assert!(should_include_cooling_device("gpu"));
-    assert!(should_include_cooling_device("ddr-cdev"));
+    assert!(!should_include_cooling_device("ddr-cdev"));
+    assert!(!should_include_cooling_device("display-fps"));
     assert!(should_include_cooling_device("pause-cpu7"));
+    assert!(should_include_cooling_device("thermal-pause-0F"));
     assert!(!should_include_cooling_device("panel0-backlight"));
 
     let tmp_dir = std::env::temp_dir().join(format!("garnet_fas_therm_{}", std::process::id()));
@@ -825,7 +845,7 @@ fn test_thermal_monitor_filters_disabled_zones_and_garnet_cdevs() {
     assert!((tel.cpu_max_c - 61.0).abs() < 0.01);
     assert!(tel.thermal_throttling_active);
     assert!(tel.active_cooling_reasons.contains(&"gpu=2".to_string()));
-    assert!(tel
+    assert!(!tel
         .active_cooling_reasons
         .contains(&"ddr-cdev=1".to_string()));
     assert!(tel
@@ -909,6 +929,11 @@ fn test_single_big_core_saturation_classifies_cpu_bound() {
         big_util_pct: 44.0,
         max_big_core_util_pct: 94.0,
         total_util_pct: 38.0,
+        pressure_evidence_populated: true,
+        verified_game_thread_runtime_delta_ticks: 12,
+        schedstat_available: true,
+        schedstat_wait_delta_ns: 25_000_000,
+        schedstat_run_delta_ns: 75_000_000,
         ..Default::default()
     };
     let gpu = GpuTelemetry {
@@ -1109,6 +1134,7 @@ fn test_severity_escalation_gradual_core_ctl_recovery_and_eco_respect() {
         target_fps: 120,
         missed_deadline_ratio: 0.08,
         p95_frame_time_ms: 10.0,
+        scene_state: garnet_fas::types::SceneState::ActiveGameplay,
         fast_sample_count: 28,
         fast_missed_deadline_ratio: 0.30, // >= 0.045 * 2.5 = 0.1125 -> +2 tier escalation!
         fast_p95_frame_time_ms: 14.5,
@@ -1125,10 +1151,16 @@ fn test_severity_escalation_gradual_core_ctl_recovery_and_eco_respect() {
         fast_missed_deadline_ratio: 0.0,
         fast_p95_frame_time_ms: 8.35,
         fast_p99_frame_time_ms: 8.40,
+        scene_state: garnet_fas::types::SceneState::ActiveGameplay,
         ..Default::default()
     };
     let cpu_hot = CpuTelemetry {
         big_util_pct: 85.0,
+        pressure_evidence_populated: true,
+        verified_game_thread_runtime_delta_ticks: 12,
+        schedstat_available: true,
+        schedstat_wait_delta_ns: 25_000_000,
+        schedstat_run_delta_ns: 75_000_000,
         ..Default::default()
     };
     let gpu_ok = GpuTelemetry {
@@ -1352,7 +1384,9 @@ respect_azenith_profile = true
 "#;
     std::fs::write(&cfg_path, v110_toml).unwrap();
     let merged = merge_config_file(&cfg_path, None).unwrap();
-    assert_eq!(merged.general.operating_mode, OperatingMode::Adaptive);
+    // Legacy pre-v4 configs must migrate into Monitoring Only / Monitor Only.
+    assert_eq!(merged.general.operating_mode, OperatingMode::MonitoringOnly);
+    assert_eq!(merged.general.activation_tier, ActivationTier::MonitorOnly);
     assert_eq!(merged.general.profile, FasProfile::Competitive);
     assert!((merged.thermal.cpu_warn_temp_c - 82.0).abs() < 0.01);
     assert!((merged.thermal.taper_margin_c - 3.5).abs() < 0.01);
@@ -1434,29 +1468,43 @@ fn test_v120_thermal_taper_and_invalid_sensor_safety() {
     }
 
     let mon = ThermalMonitor::from_base_dir(&tmp_dir);
-    let cool = mon.read_with_battery_temp_path_and_config(0, None, &cfg.thermal);
+    // During 3s startup grace -> Observing / Estimated, taper removed (always 1.0).
+    let grace = mon.read_with_battery_temp_path_and_config_at_ms(0, None, &cfg.thermal, 1_000);
+    assert!(grace.startup_grace_active);
+    assert_eq!(grace.sensor_confidence, MetricConfidence::Estimated);
+    assert!((grace.thermal_taper_scale - 1.0).abs() < 0.001);
+    assert!(!grace.emergency_brake_active);
+
+    // Past 3s startup grace with all 4 mandatory domains fresh -> Measured, taper still 1.0.
+    let cool = mon.read_with_battery_temp_path_and_config_at_ms(0, None, &cfg.thermal, 4_100);
+    assert!(!cool.startup_grace_active);
     assert_eq!(cool.sensor_confidence, MetricConfidence::Measured);
     assert!((cool.thermal_taper_scale - 1.0).abs() < 0.001);
+    assert!(!cool.predictive_taper_active);
 
-    // At skin warning threshold (46.5C) -> taper drops to 0.35.
-    std::fs::write(tmp_dir.join("thermal_zone2/temp"), "46500\n").unwrap();
-    let at_warn = mon.read_with_battery_temp_path_and_config(0, None, &cfg.thermal);
-    assert!((at_warn.thermal_taper_scale - 0.35).abs() < 0.001);
+    // At skin warning threshold (45.5C) -> diagnostic Warning only, no Emergency Brake, no taper.
+    std::fs::write(tmp_dir.join("thermal_zone2/temp"), "45500\n").unwrap();
+    let at_warn = mon.read_with_battery_temp_path_and_config_at_ms(0, None, &cfg.thermal, 4_900);
+    assert!((at_warn.thermal_taper_scale - 1.0).abs() < 0.001);
+    assert!(!at_warn.emergency_brake_active);
+    assert!(at_warn.optional_dplus_blocked);
+    assert!(!at_warn.boost_escalation_frozen);
 
-    // Halfway across 3.5C taper margin (46.5 - 1.75 = 44.75C) -> 1.0 - 0.65 * 0.5 = 0.675.
-    std::fs::write(tmp_dir.join("thermal_zone2/temp"), "44750\n").unwrap();
-    let mid_taper = mon.read_with_battery_temp_path_and_config(0, None, &cfg.thermal);
-    assert!((mid_taper.thermal_taper_scale - 0.675).abs() < 0.01);
-
-    // Missing/unavailable thermal sensors must degrade confidence conservatively (0.35 ceiling).
+    // Missing/unavailable thermal sensors past startup grace -> Unavailable + Emergency Brake.
     let empty_dir = tmp_dir.join("empty_thermal");
     std::fs::create_dir_all(&empty_dir).unwrap();
     let missing_mon = ThermalMonitor::from_base_dir(&empty_dir);
-    let unavailable = missing_mon.read_with_battery_temp_path_and_config(0, None, &cfg.thermal);
+    let in_grace =
+        missing_mon.read_with_battery_temp_path_and_config_at_ms(0, None, &cfg.thermal, 1_000);
+    assert!(!in_grace.emergency_brake_active);
+    assert!(in_grace.startup_grace_active);
+    let unavailable =
+        missing_mon.read_with_battery_temp_path_and_config_at_ms(0, None, &cfg.thermal, 4_100);
     assert_eq!(unavailable.sensor_confidence, MetricConfidence::Unavailable);
-    assert!((unavailable.thermal_taper_scale - 0.35).abs() < 0.001);
+    assert!(unavailable.emergency_brake_active);
+    assert!((unavailable.thermal_taper_scale - 1.0).abs() < 0.001);
 
-    // Verify controller scales target_uclamp_min below requested_uclamp_min when tapering.
+    // Verify controller does NOT taper Condition C uclamp.min on warning temperature alone.
     let mut ctrl = FasController::default();
     let tuning = cfg.profiles.for_profile(cfg.general.profile);
     let frame_bad = FrameMetrics {
@@ -1471,6 +1519,7 @@ fn test_v120_thermal_taper_and_invalid_sensor_safety() {
         fast_p95_frame_time_ms: 16.0,
         p99_frame_time_ms: 19.0,
         fast_p99_frame_time_ms: 21.0,
+        scene_state: garnet_fas::types::SceneState::ActiveGameplay,
         ..Default::default()
     };
     let cpu_hot = CpuTelemetry {
@@ -1479,6 +1528,11 @@ fn test_v120_thermal_taper_and_invalid_sensor_safety() {
         max_big_core_util_pct: 92.0,
         single_core_saturated: true,
         total_util_pct: 59.0,
+        pressure_evidence_populated: true,
+        verified_game_thread_runtime_delta_ticks: 15,
+        schedstat_available: true,
+        schedstat_wait_delta_ns: 25_000_000,
+        schedstat_run_delta_ns: 75_000_000,
         ..Default::default()
     };
     let gpu_ok = GpuTelemetry {
@@ -1497,7 +1551,7 @@ fn test_v120_thermal_taper_and_invalid_sensor_safety() {
         &frame_bad,
         &cpu_hot,
         &gpu_ok,
-        &mid_taper,
+        &at_warn,
     );
     for i in 1..=(tuning.trigger_windows + 2) {
         d_warm = ctrl.step(
@@ -1511,11 +1565,14 @@ fn test_v120_thermal_taper_and_invalid_sensor_safety() {
             &frame_bad,
             &cpu_hot,
             &gpu_ok,
-            &mid_taper,
+            &at_warn,
         );
     }
     assert!(d_warm.actuation.requested_uclamp_min > 0);
-    assert!(d_warm.actuation.target_uclamp_min < d_warm.actuation.requested_uclamp_min);
+    // Untapered on warning temp (OPP snap may differ by <= 1 unit from raw ceiling).
+    assert!(d_warm.actuation.target_uclamp_min + 2 >= d_warm.actuation.requested_uclamp_min);
+    assert!((d_warm.actuation.thermal_taper_scale - 1.0).abs() < 0.001);
+    assert!(d_warm.actuation.optional_dplus_blocked);
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
@@ -1654,6 +1711,7 @@ fn test_v120_static_session_decay_cadence_guard_and_malformed_backup() {
         avg_fps: 30.0,
         missed_deadline_ratio: 0.0,
         fast_missed_deadline_ratio: 0.0,
+        scene_state: garnet_fas::types::SceneState::ActiveGameplay,
         ..Default::default()
     };
     let d_guard = ctrl.step(
@@ -1847,6 +1905,7 @@ fn test_v200_adpf_pid_asymmetry_anti_windup_jank_surge_and_hold() {
         fast_p95_frame_time_ms: 12.5,
         fast_p99_frame_time_ms: 15.0,
         fast_missed_deadline_ratio: 0.35,
+        scene_state: garnet_fas::types::SceneState::ActiveGameplay,
         ..Default::default()
     };
     let stable_frame = FrameMetrics {
@@ -1859,12 +1918,18 @@ fn test_v200_adpf_pid_asymmetry_anti_windup_jank_surge_and_hold() {
         fast_p95_frame_time_ms: 8.33,
         fast_p99_frame_time_ms: 8.40,
         fast_missed_deadline_ratio: 0.0,
+        scene_state: garnet_fas::types::SceneState::ActiveGameplay,
         ..Default::default()
     };
     let cpu_ok = CpuTelemetry {
         big_util_pct: 55.0,
         max_big_core_util_pct: 90.0,
         single_core_saturated: true,
+        pressure_evidence_populated: true,
+        verified_game_thread_runtime_delta_ticks: 12,
+        schedstat_available: true,
+        schedstat_wait_delta_ns: 25_000_000,
+        schedstat_run_delta_ns: 75_000_000,
         ..Default::default()
     };
     let mut t = 1_000u64;
@@ -1956,12 +2021,12 @@ fn test_v200_predictive_thermal_mpc_and_tdp_routing() {
     assert!((t0.thermal_taper_scale - 1.0).abs() < 1e-3);
     assert!(!t0.predictive_taper_active);
 
-    // Jump +3.0°C in 1.5s (+2.0°C/s raw -> EMA +0.7°C/s -> +2.8°C lookahead -> 75.8°C > 74.5°C!)
+    // Jump +3.0°C in 1.5s: slope still tracked diagnostically, 35% predictive taper removed.
     std::fs::write(tmp_dir.join("thermal_zone0/temp"), "73000\n").unwrap();
     let t1 = mon.read_with_battery_temp_path_and_config_at_ms(0, None, &cfg.thermal, 2_500);
     assert!(t1.max_heating_rate_c_per_s > 0.5);
-    assert!(t1.predictive_taper_active);
-    assert!(t1.thermal_taper_scale < 1.0);
+    assert!(!t1.predictive_taper_active);
+    assert!((t1.thermal_taper_scale - 1.0).abs() < 1e-3);
     assert!(!t1.thermal_throttling_active);
 
     // Cross-domain SM7435 TDP routing: single-core concentration vs pure GPU TDP conservation
@@ -1977,12 +2042,18 @@ fn test_v200_predictive_thermal_mpc_and_tdp_routing() {
         fast_p95_frame_time_ms: 12.0,
         fast_p99_frame_time_ms: 13.5,
         fast_missed_deadline_ratio: 0.25,
+        scene_state: garnet_fas::types::SceneState::ActiveGameplay,
         ..Default::default()
     };
     let single_cpu = CpuTelemetry {
         big_util_pct: 48.0,
         max_big_core_util_pct: 94.0,
         single_core_saturated: true,
+        pressure_evidence_populated: true,
+        verified_game_thread_runtime_delta_ticks: 12,
+        schedstat_available: true,
+        schedstat_wait_delta_ns: 25_000_000,
+        schedstat_run_delta_ns: 75_000_000,
         ..Default::default()
     };
     let gpu_idle = GpuTelemetry {
@@ -2033,11 +2104,12 @@ fn test_v200_predictive_thermal_mpc_and_tdp_routing() {
         &gpu_sat,
         &ThermalTelemetry::default(),
     );
-    assert!(d_gpu.actuation.tdp_conservation_active);
-    assert!(d_gpu.actuation.target_uclamp_min <= 368);
-    assert_eq!(d_gpu.actuation.tier2_uclamp_cap, Some(0));
-    assert_eq!(d_gpu.actuation.tier3_uclamp_cap, Some(0));
-    assert_eq!(d_gpu.actuation.big_min_cpus, 2);
+    assert!(!d_gpu.actuation.tdp_conservation_active);
+    assert_eq!(d_gpu.bottleneck, BottleneckClass::GpuBound);
+    // Pure GPU stall must NOT escalate CPU uclamp.min.
+    assert!(d_gpu.actuation.target_uclamp_min <= d_sc.actuation.target_uclamp_min);
+    assert_eq!(d_gpu.actuation.tier2_uclamp_cap, None);
+    assert_eq!(d_gpu.actuation.tier3_uclamp_cap, None);
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
@@ -2114,12 +2186,16 @@ fn test_v200_ebpf_elf_resolver_real_object_and_watchdog() {
     let obj_bytes = std::fs::read(obj_path).expect("ebpf/frame_uprobe.o must exist");
     let mut parsed = parse_bpf_object(&obj_bytes).expect("parse real BPF object");
     assert_eq!(parsed.prog_section, "uprobe/queue_buffer");
-    assert_eq!(parsed.maps.len(), 2);
+    assert_eq!(parsed.maps.len(), 3);
     assert!(parsed.maps.iter().any(|m| m.map_type == BPF_MAP_TYPE_HASH));
     assert!(parsed
         .maps
         .iter()
         .any(|m| m.map_type == BPF_MAP_TYPE_RINGBUF));
+    assert!(parsed
+        .maps
+        .iter()
+        .any(|m| m.name == "dropped_events" && m.map_type == 2));
 
     // Verify exact Linux 5.10 BPF_MAP_CREATE attribute layout (regression test for map_name offset 28 EINVAL)
     let pid_map = parsed
@@ -2174,7 +2250,7 @@ fn test_v200_ebpf_elf_resolver_real_object_and_watchdog() {
     let bad_name = sanitize_bpf_map_name("very_long_map-name!123456");
     assert_eq!(&bad_name[..15], b"very_long_mapna");
     assert_eq!(bad_name[15], 0);
-    assert_eq!(parsed.relocs.len(), 2);
+    assert_eq!(parsed.relocs.len(), 3);
     for rel in &parsed.relocs {
         patch_bpf_lddw_reloc(&mut parsed.insns, rel.offset as usize, 42).unwrap();
         assert_eq!(parsed.insns[rel.offset as usize + 1] >> 4, 1); // BPF_PSEUDO_MAP_FD
@@ -2346,6 +2422,7 @@ presentToPresent
         journal_summary: Default::default(),
         macro_caps: Default::default(),
         thermal_zone: Default::default(),
+        session_recording_mode: Default::default(),
     };
     rec.record_tick_with_intervals(&snap, &[8.3, 8.5, 9.0]);
     let (_, card) = rec
@@ -3713,6 +3790,7 @@ fn test_v310_gpu_decay_hot_tid_cap_start_ticks_app_le_req_and_thermal_battery() 
         fast_p99_frame_time_ms: 15.0,
         missed_deadline_ratio: 0.45,
         fast_missed_deadline_ratio: 0.45,
+        scene_state: garnet_fas::types::SceneState::ActiveGameplay,
         ..Default::default()
     };
     let gpu_busy = GpuTelemetry {
@@ -3770,6 +3848,7 @@ fn test_v310_gpu_decay_hot_tid_cap_start_ticks_app_le_req_and_thermal_battery() 
         fast_p99_frame_time_ms: 8.5,
         missed_deadline_ratio: 0.0,
         fast_missed_deadline_ratio: 0.0,
+        scene_state: garnet_fas::types::SceneState::ActiveGameplay,
         ..Default::default()
     };
     let gpu_idle = GpuTelemetry {
@@ -6438,21 +6517,21 @@ fn test_v322_stage4_battery_polarity_deadband_and_ipc_json() {
     use garnet_fas::thermal::monitor::{compute_battery_power, BATTERY_ZERO_CURRENT_DEADBAND_UA};
     use garnet_fas::types::{BatteryPowerDirection, ThermalTelemetry};
 
-    // "Charging" + -5.66 A (garnet observed polarity) -> Charging
+    // Negative current (-5.66 A) -> Charging (sign-derived, never from status string)
     let (w_chg_neg, d_chg_neg) =
         compute_battery_power("Charging", Some(-5_660_000), Some(4_200_000));
     assert_eq!(d_chg_neg, BatteryPowerDirection::Charging);
     assert!((w_chg_neg - 23.772).abs() < 0.05);
 
-    // "Charging" + positive current -> Charging
+    // Positive current (+2.0 A) -> Discharging even if status string claims "Charging"
     let (w_chg_pos, d_chg_pos) =
         compute_battery_power("Charging", Some(2_000_000), Some(4_200_000));
-    assert_eq!(d_chg_pos, BatteryPowerDirection::Charging);
+    assert_eq!(d_chg_pos, BatteryPowerDirection::Discharging);
     assert!((w_chg_pos - 8.4).abs() < 0.05);
 
-    // "Discharging" -> Discharging
+    // Negative current (-1.2 A) -> Charging even if status string claims "Discharging"
     let (w_dis, d_dis) = compute_battery_power("Discharging", Some(-1_200_000), Some(4_000_000));
-    assert_eq!(d_dis, BatteryPowerDirection::Discharging);
+    assert_eq!(d_dis, BatteryPowerDirection::Charging);
     assert!((w_dis - 4.8).abs() < 0.05);
 
     // Deadband boundaries: deadband-1, exact deadband, deadband+1
@@ -6477,35 +6556,35 @@ fn test_v322_stage4_battery_polarity_deadband_and_ipc_json() {
         Some(-(BATTERY_ZERO_CURRENT_DEADBAND_UA + 1)),
         Some(4_000_000),
     );
-    assert_eq!(d_above, BatteryPowerDirection::Discharging);
+    assert_eq!(d_above, BatteryPowerDirection::Charging);
     assert!(w_above > 0.0 && w_above < 0.1);
 
-    // "Not charging": below deadband -> Zero, above -> Unavailable (honest)
+    // "Not charging": below deadband -> Zero, above -> sign-derived Discharging
     assert_eq!(
         compute_battery_power("Not charging", Some(5_000), Some(4_000_000)),
         (0.0, BatteryPowerDirection::Zero)
     );
     let (w_nc, d_nc) = compute_battery_power("Not charging", Some(500_000), Some(4_000_000));
-    assert_eq!(d_nc, BatteryPowerDirection::Unavailable);
+    assert_eq!(d_nc, BatteryPowerDirection::Discharging);
     assert!(w_nc > 1.9);
 
-    // "Full": below deadband -> Zero; above deadband -> NOT blindly forced to 0.0 W
+    // "Full": below deadband -> Zero; above deadband -> sign-derived Discharging
     assert_eq!(
         compute_battery_power("Full", Some(2_000), Some(4_300_000)),
         (0.0, BatteryPowerDirection::Zero)
     );
     let (w_full, d_full) = compute_battery_power("Full", Some(300_000), Some(4_300_000));
-    assert_eq!(d_full, BatteryPowerDirection::Unavailable);
+    assert_eq!(d_full, BatteryPowerDirection::Discharging);
     assert!(w_full > 1.0);
 
-    // Missing / invalid sysfs -> Unavailable
+    // Missing current -> Unavailable; valid current with missing voltage -> sign-derived direction, 0.0 W
     assert_eq!(
         compute_battery_power("Discharging", None, Some(4_000_000)),
         (0.0, BatteryPowerDirection::Unavailable)
     );
     assert_eq!(
         compute_battery_power("Charging", Some(-1_000_000), Some(0)),
-        (0.0, BatteryPowerDirection::Unavailable)
+        (0.0, BatteryPowerDirection::Charging)
     );
 
     // IPC JSON wire serialization values
@@ -6757,6 +6836,7 @@ fn test_v322_stage5_csv_schema_blockers_effective_uclamp_and_zoh() {
             journal_summary: Default::default(),
             macro_caps: Default::default(),
             thermal_zone: Default::default(),
+            session_recording_mode: Default::default(),
         }
     };
 
@@ -6859,9 +6939,10 @@ fn test_v322_stage5_csv_schema_blockers_effective_uclamp_and_zoh() {
     // Verify CSV header + 4 rows + escaped quoted field + empty watts on Unavailable
     let csv = std::fs::read_to_string(&summary.csv_path).unwrap();
     let lines: Vec<&str> = csv.lines().collect();
-    assert_eq!(lines[0], garnet_fas::diagnostics::recorder::CSV_HEADER_V323);
+    assert_eq!(lines[0], garnet_fas::diagnostics::recorder::CSV_HEADER_V410);
+    assert!(lines[0].starts_with(garnet_fas::diagnostics::recorder::CSV_HEADER_V323));
     assert!(lines[0].starts_with(CSV_HEADER_V322));
-    assert_eq!(lines[0].split(',').count(), 41);
+    assert_eq!(lines[0].split(',').count(), 53);
     assert_eq!(lines.len(), 5);
     assert!(lines[1].contains("\"Charging, fast\""));
     assert!(lines[1].contains(",zero,"));
@@ -7016,16 +7097,11 @@ fn test_v323_stage2_3zone_policy_decoupled_taper_and_blocker_parity() {
         std::fs::write(z.join("temp"), format!("{}\n", temp)).unwrap();
     }
     let mon = ThermalMonitor::from_base_dir(&tmp);
-    let r = mon.read_with_battery_temp_path_and_config(0, None, tcfg);
+    let _g = mon.read_with_battery_temp_path_and_config_at_ms(0, None, tcfg, 1_000);
+    let r = mon.read_with_battery_temp_path_and_config_at_ms(0, None, tcfg, 4_100);
     assert_eq!(r.sensor_confidence, MetricConfidence::Measured);
-    let expected_taper = 1.0 - 0.65 * ((44.83 - (46.5 - 3.5)) / 3.5);
-    assert!(
-        (r.thermal_taper_scale - expected_taper).abs() < 0.01,
-        "expected taper ~{:.3}, got {:.3}",
-        expected_taper,
-        r.thermal_taper_scale
-    );
-    assert!((r.thermal_taper_scale - 0.66).abs() < 0.01);
+    assert!((r.thermal_taper_scale - 1.0).abs() < 0.001);
+    assert!(!r.predictive_taper_active);
     let _ = std::fs::remove_dir_all(&tmp);
 
     // 2. GPU warning regression: gpu=74.0, skin=43.29, cpu=70.3, battery=38.0 -> ThermalGuard (NOT ThermalLimited)
@@ -7039,11 +7115,17 @@ fn test_v323_stage2_3zone_policy_decoupled_taper_and_blocker_parity() {
         fast_missed_deadline_ratio: 0.25,
         p95_frame_time_ms: 14.0,
         fast_p95_frame_time_ms: 14.0,
+        scene_state: garnet_fas::types::SceneState::ActiveGameplay,
         ..Default::default()
     };
     let cpu_load = CpuTelemetry {
         big_util_pct: 80.0,
         max_big_core_util_pct: 90.0,
+        pressure_evidence_populated: true,
+        verified_game_thread_runtime_delta_ticks: 15,
+        schedstat_available: true,
+        schedstat_wait_delta_ns: 25_000_000,
+        schedstat_run_delta_ns: 75_000_000,
         ..Default::default()
     };
     let gpu_ok = GpuTelemetry {
@@ -7103,9 +7185,11 @@ fn test_v323_stage2_3zone_policy_decoupled_taper_and_blocker_parity() {
     assert_eq!(d_norm.actuation.thermal_zone, ThermalZone::Normal);
     assert!(d_norm.actuation.thermal_guard_blockers.is_empty());
 
-    // 3. GPU critical regression: gpu=82.0 -> BottleneckClass/ControllerState/ThermalZone::ThermalLimited
+    // 3. GPU critical via Emergency Brake flag -> BottleneckClass/ControllerState/ThermalZone::ThermalLimited
     let gpu_crit_th = ThermalTelemetry {
         gpu_max_c: 82.0,
+        emergency_brake_active: true,
+        thermal_stage: garnet_fas::types::ThermalStage::HardThermalLimited,
         ..gpu_warn_th.clone()
     };
     let d_crit = ctrl.step(
@@ -7203,10 +7287,12 @@ fn test_v323_stage2_3zone_policy_decoupled_taper_and_blocker_parity() {
     assert_eq!(d_zero.actuation.target_uclamp_min, 0);
     assert_eq!(d_zero.actuation.big_min_cpus, 2);
 
-    // 6. Zone 2 critical entry (cpu=86.9, skin=47.5, battery=44.5) & exit-to-Zone-1 when skin=45.8
+    // 6. Zone 2 critical entry: skin=47.5 & battery=44.5 are immediate; CPU requires supervisor emergency_brake_active
     for th in [
         ThermalTelemetry {
             cpu_max_c: 86.9,
+            emergency_brake_active: true,
+            thermal_stage: garnet_fas::types::ThermalStage::HardThermalLimited,
             ..Default::default()
         },
         ThermalTelemetry {
@@ -7277,19 +7363,7 @@ fn test_v323_stage2_3zone_policy_decoupled_taper_and_blocker_parity() {
     );
     assert_eq!(d_to_z1.actuation.thermal_zone, ThermalZone::ThermalGuard);
     assert_ne!(d_to_z1.state, ControllerState::ThermalLimited);
-    assert!(
-        d_to_z1.actuation.target_uclamp_min
-            <= compute_thermal_guard_cap(
-                &ThermalTelemetry {
-                    cpu_max_c: 81.0,
-                    gpu_max_c: 77.0,
-                    skin_c: 45.8,
-                    battery_c: 43.0,
-                    ..Default::default()
-                },
-                tcfg
-            )
-    );
+    assert!(d_to_z1.actuation.optional_dplus_blocked);
     assert_eq!(d_to_z1.actuation.big_min_cpus, 2);
 
     // 7. Unconditional HW/sensor gates force Zone 2; vendor_cap_reasons alone does NOT
@@ -7488,6 +7562,7 @@ fn test_v323_stage3_csv_41_columns_vendor_cap_and_thermal_guard_pct() {
         journal_summary: Default::default(),
         macro_caps: Default::default(),
         thermal_zone: zone,
+        session_recording_mode: Default::default(),
     };
 
     // Sample 1 owns 1000 ms (ThermalGuard with empty cooling_reasons and raw vendor_cap_reasons)
@@ -7515,10 +7590,11 @@ fn test_v323_stage3_csv_41_columns_vendor_cap_and_thermal_guard_pct() {
 
     let csv = std::fs::read_to_string(&summary.csv_path).unwrap();
     let lines: Vec<&str> = csv.lines().collect();
-    assert_eq!(lines[0], CSV_HEADER_V323);
+    assert_eq!(lines[0], garnet_fas::diagnostics::recorder::CSV_HEADER_V410);
+    assert!(lines[0].starts_with(CSV_HEADER_V323));
     assert_eq!(lines.len(), 3);
     let row1_cols: Vec<&str> = lines[1].split(',').collect();
-    assert_eq!(row1_cols.len(), 41);
+    assert_eq!(row1_cols.len(), 53);
     assert_eq!(row1_cols[24], "0"); // thermal_throttling_active == 0
     assert_eq!(row1_cols[25], ""); // cooling_reasons untouched / empty
     assert_eq!(row1_cols[38], "thermal_guard");
@@ -7526,7 +7602,7 @@ fn test_v323_stage3_csv_41_columns_vendor_cap_and_thermal_guard_pct() {
     assert_eq!(row1_cols[40], "big_max_capped=1497MHz/2400MHz");
 
     let row2_cols: Vec<&str> = lines[2].split(',').collect();
-    assert_eq!(row2_cols.len(), 41);
+    assert_eq!(row2_cols.len(), 53);
     assert_eq!(row2_cols[38], "normal");
     assert_eq!(row2_cols[39], "");
     assert_eq!(row2_cols[40], "");
@@ -9357,6 +9433,7 @@ fn test_stage1b1_ipc_upsert_persist_failure_rolls_back_and_queues_no_reset() {
             journal_summary: Default::default(),
             macro_caps: Default::default(),
             thermal_zone: Default::default(),
+            session_recording_mode: Default::default(),
         },
         hardware: HardwareCapabilitiesReport {
             codename: "garnet".to_string(),
@@ -9380,6 +9457,9 @@ fn test_stage1b1_ipc_upsert_persist_failure_rolls_back_and_queues_no_reset() {
         config_dirty: false,
         pending_downscale_resets: Vec::new(),
         force_restore_overrides: false,
+        active_session: Default::default(),
+        pending_manual_start_pkg: None,
+        pending_manual_stop_id: None,
     }));
     let logger = RingLogger::new(None, 20);
     let updated = GameProfileEntry {
@@ -9604,4 +9684,2605 @@ fn test_stage1b1_final_unknown_orig_active_mode_flat_never_passes_post_standard(
     assert_eq!(cmds.borrow().len(), 1);
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_stage2a_cooling_device_strict_compute_allowlist() {
+    // Exact allowed names
+    for name in [
+        "thermal-cpufreq-0",
+        "thermal-cpufreq-1",
+        "thermal-devfreq-0",
+        "gpu",
+        "cpu-cluster0",
+        "cpu-cluster1",
+    ] {
+        assert!(should_include_cooling_device(name), "must allow {}", name);
+    }
+    // pause-cpu<0-7> and cpu-hotplug<0-7>
+    for d in '0'..='7' {
+        assert!(should_include_cooling_device(&format!("pause-cpu{}", d)));
+        assert!(should_include_cooling_device(&format!("cpu-hotplug{}", d)));
+    }
+    // thermal-pause-<1-2 uppercase hex>
+    for h in ["0", "7", "9", "A", "F", "00", "0F", "1A", "FF"] {
+        assert!(
+            should_include_cooling_device(&format!("thermal-pause-{}", h)),
+            "must allow thermal-pause-{}",
+            h
+        );
+    }
+    // Excluded non-compute devices, near matches, malformed suffixes, lowercase hex
+    for bad in [
+        "ddr-cdev",
+        "display-fps",
+        "panel0-backlight",
+        "battery",
+        "ufs",
+        "cx",
+        "cdsp",
+        "modem",
+        "sdr",
+        "pa",
+        "mmw",
+        "wlan",
+        "pause-cpu8",
+        "pause-cpu",
+        "pause-cpu01",
+        "cpu-hotplug8",
+        "cpu-hotplug",
+        "cpu-hotplug00",
+        "thermal-pause-",
+        "thermal-pause-0a",
+        "thermal-pause-ff",
+        "thermal-pause-100",
+        "thermal-pause-GG",
+        "thermal-cpufreq-2",
+        "thermal-devfreq-1",
+        "GPU",
+        "gpu0",
+        "unknown-cdev",
+    ] {
+        assert!(!should_include_cooling_device(bad), "must exclude {}", bad);
+    }
+}
+
+#[test]
+fn test_stage2a_supervisor_freshness_grace_and_120s_unchanged_diag() {
+    use garnet_fas::thermal::supervisor::{SupervisorInput, ThermalSupervisor};
+    use garnet_fas::types::{SensorFreshnessState, ThermalSupervisorState};
+
+    let cfg = FasConfig::default().thermal;
+    let mut sup = ThermalSupervisor::new();
+    let base = |now_ms, cv, cc, gv, gc, sv, sc, bv, bc| SupervisorInput {
+        now_ms,
+        cpu_valid: cv,
+        cpu_c: cc,
+        gpu_valid: gv,
+        gpu_c: gc,
+        skin_valid: sv,
+        skin_c: sc,
+        battery_valid: bv,
+        battery_c: bc,
+        compute_cooling_active: false,
+        gpu_thermal_pwrlevel: 0,
+    };
+
+    // During 3000ms startup grace, missing first samples stay Observing (no Emergency Brake).
+    let d0 = sup.evaluate(base(0, false, 0.0, false, 0.0, false, 0.0, false, 0.0), &cfg);
+    assert_eq!(d0.supervisor_state, ThermalSupervisorState::Observing);
+    assert!(d0.startup_grace_active);
+    assert!(!d0.emergency_brake_active);
+    assert!(d0.boost_escalation_frozen);
+    assert!(d0.optional_dplus_blocked);
+    assert!(d0
+        .domain_freshness
+        .iter()
+        .all(|f| f.state == SensorFreshnessState::Observing));
+
+    // Immediate chassis emergency (skin >= 47.5) STILL fires during startup grace.
+    let mut sup_grace_em = ThermalSupervisor::new();
+    let dg = sup_grace_em.evaluate(
+        base(100, false, 0.0, false, 0.0, true, 47.5, false, 0.0),
+        &cfg,
+    );
+    assert!(dg.emergency_brake_active);
+    assert_eq!(dg.supervisor_state, ThermalSupervisorState::EmergencyBrake);
+
+    // After startup grace with no valid first sample -> Unavailable + Emergency Brake.
+    let d_unavail = sup.evaluate(
+        base(3_000, false, 0.0, false, 0.0, false, 0.0, false, 0.0),
+        &cfg,
+    );
+    assert!(d_unavail.emergency_brake_active);
+    assert_eq!(d_unavail.unavailable_domains.len(), 4);
+
+    // Freshness bands: Fresh -> Estimated (1-2 fail) -> Stale (3-5s) -> Unavailable (>5s or 3 fails)
+    let mut s = ThermalSupervisor::new();
+    let _ = s.evaluate(base(0, true, 55.0, true, 50.0, true, 38.0, true, 35.0), &cfg);
+    let df = s.evaluate(
+        base(3_000, true, 55.0, true, 50.0, true, 38.0, true, 35.0),
+        &cfg,
+    );
+    assert_eq!(df.supervisor_state, ThermalSupervisorState::Normal);
+    assert!(df
+        .domain_freshness
+        .iter()
+        .all(|f| f.state == SensorFreshnessState::Fresh));
+
+    // 1 transient failure within 3s -> Estimated (last_valid_ms unchanged)
+    let de1 = s.evaluate(
+        base(3_800, false, 0.0, true, 50.0, true, 38.0, true, 35.0),
+        &cfg,
+    );
+    let cpu_f = de1.domain_freshness.iter().find(|f| f.domain == "cpu").unwrap();
+    assert_eq!(cpu_f.state, SensorFreshnessState::Estimated);
+    assert_eq!(cpu_f.last_valid_ms, Some(3_000));
+    assert_eq!(cpu_f.consecutive_failures, 1);
+    assert!(!de1.emergency_brake_active);
+
+    // Age > 3000ms and <= 5000ms with < 3 failures -> Stale (freezes escalation, no Emergency Brake)
+    let ds = s.evaluate(
+        base(6_500, false, 0.0, true, 50.0, true, 38.0, true, 35.0),
+        &cfg,
+    );
+    let cpu_s = ds.domain_freshness.iter().find(|f| f.domain == "cpu").unwrap();
+    assert_eq!(cpu_s.state, SensorFreshnessState::Stale);
+    assert_eq!(cpu_s.consecutive_failures, 2);
+    assert!(!ds.emergency_brake_active);
+    assert!(ds.boost_escalation_frozen);
+    assert!(ds.optional_dplus_blocked);
+    assert_eq!(ds.supervisor_state, ThermalSupervisorState::StaleHold);
+
+    // 3rd consecutive failure -> Unavailable + immediate Emergency Brake
+    let du = s.evaluate(
+        base(7_000, false, 0.0, true, 50.0, true, 38.0, true, 35.0),
+        &cfg,
+    );
+    let cpu_u = du.domain_freshness.iter().find(|f| f.domain == "cpu").unwrap();
+    assert_eq!(cpu_u.state, SensorFreshnessState::Unavailable);
+    assert_eq!(cpu_u.consecutive_failures, 3);
+    assert!(du.emergency_brake_active);
+
+    // Recovery resets failure counter and updates last_valid_ms
+    let dr = s.evaluate(
+        base(7_500, true, 55.0, true, 50.0, true, 38.0, true, 35.0),
+        &cfg,
+    );
+    let cpu_r = dr.domain_freshness.iter().find(|f| f.domain == "cpu").unwrap();
+    assert_eq!(cpu_r.state, SensorFreshnessState::Fresh);
+    assert_eq!(cpu_r.consecutive_failures, 0);
+    assert_eq!(cpu_r.last_valid_ms, Some(7_500));
+
+    // 120s unchanged reading -> diagnostic Estimated ONLY, never Stale or Emergency Brake
+    let mut s120 = ThermalSupervisor::new();
+    let _ = s120.evaluate(base(0, true, 55.0, true, 50.0, true, 38.0, true, 35.0), &cfg);
+    for t in (2_000..=124_000).step_by(2_000) {
+        let d = s120.evaluate(base(t, true, 55.0, true, 50.0, true, 38.0, true, 35.0), &cfg);
+        assert!(!d.emergency_brake_active);
+        assert!(d.stale_domains.is_empty());
+        if t >= 120_000 {
+            assert!(d.unchanged_diagnostic_count >= 1);
+            assert!(d
+                .domain_freshness
+                .iter()
+                .all(|f| f.state == SensorFreshnessState::Fresh));
+        }
+    }
+}
+
+#[test]
+fn test_stage2a_immediate_triggers_independent_persistence_and_release_dwell() {
+    use garnet_fas::thermal::supervisor::{SupervisorInput, ThermalSupervisor};
+
+    let cfg = FasConfig::default().thermal;
+    let ok = |now_ms| SupervisorInput {
+        now_ms,
+        cpu_valid: true,
+        cpu_c: 60.0,
+        gpu_valid: true,
+        gpu_c: 55.0,
+        skin_valid: true,
+        skin_c: 40.0,
+        battery_valid: true,
+        battery_c: 36.0,
+        compute_cooling_active: false,
+        gpu_thermal_pwrlevel: 0,
+    };
+
+    // 1. All immediate undebounced triggers fire on first poll
+    for mut inp in [
+        { let mut i = ok(4_000); i.compute_cooling_active = true; i },
+        { let mut i = ok(4_000); i.gpu_thermal_pwrlevel = 1; i },
+        { let mut i = ok(4_000); i.skin_c = 47.5; i },
+        { let mut i = ok(4_000); i.battery_c = 44.5; i },
+    ] {
+        let mut s = ThermalSupervisor::new();
+        let _ = s.evaluate(ok(0), &cfg);
+        inp.now_ms = 4_000;
+        assert!(s.evaluate(inp, &cfg).emergency_brake_active);
+    }
+
+    // 2. CPU/GPU temp-only critical requires independent >=3 polls AND >=1500ms
+    let mut s = ThermalSupervisor::new();
+    let _ = s.evaluate(ok(0), &cfg);
+    let _ = s.evaluate(ok(3_100), &cfg);
+    // Alternating CPU and GPU spikes must NOT combine
+    let mut c1 = ok(4_000); c1.cpu_c = 86.0;
+    assert!(!s.evaluate(c1, &cfg).emergency_brake_active);
+    let mut g1 = ok(4_800); g1.gpu_c = 82.0;
+    assert!(!s.evaluate(g1, &cfg).emergency_brake_active);
+    let mut c2 = ok(5_600); c2.cpu_c = 87.0;
+    assert!(!s.evaluate(c2, &cfg).emergency_brake_active);
+
+    // 3 valid GPU polls across only 1000ms (< 1500ms) -> still NOT triggered
+    let mut s_gpu = ThermalSupervisor::new();
+    let _ = s_gpu.evaluate(ok(0), &cfg);
+    let _ = s_gpu.evaluate(ok(3_100), &cfg);
+    for t in [4_000, 4_500, 5_000] {
+        let mut g = ok(t); g.gpu_c = 83.0;
+        assert!(!s_gpu.evaluate(g, &cfg).emergency_brake_active);
+    }
+    // 4th poll at 5_500 (elapsed 1500ms, polls 4 >= 3) -> TRIGGERS!
+    let mut g4 = ok(5_500); g4.gpu_c = 83.0;
+    assert!(s_gpu.evaluate(g4, &cfg).emergency_brake_active);
+
+    // 3. Emergency release dwell: >=3 valid polls AND >=3000ms with all domains <= release thresholds
+    let mut cool = ok(6_500); cool.gpu_c = 77.0; // exact GPU release threshold
+    assert!(s_gpu.evaluate(cool, &cfg).emergency_brake_active); // poll 1/3, 0ms
+    cool.now_ms = 8_000;
+    assert!(s_gpu.evaluate(cool, &cfg).emergency_brake_active); // poll 2/3, 1500ms
+    // Spike above release resets dwell
+    let mut blip = ok(9_000); blip.gpu_c = 77.1;
+    assert!(s_gpu.evaluate(blip, &cfg).emergency_brake_active);
+    // Restart dwell from 10_000 -> 13_000
+    for (t, expect_em) in [(10_000, true), (11_500, true), (12_999, true), (13_000, false)] {
+        let mut c = ok(t); c.gpu_c = 77.0;
+        assert_eq!(
+            s_gpu.evaluate(c, &cfg).emergency_brake_active,
+            expect_em,
+            "at t={}",
+            t
+        );
+    }
+}
+
+#[test]
+fn test_stage2a_unknown_and_memory_never_escalate_cpu_uclamp() {
+    use garnet_fas::controller::classifier::evaluate_bottleneck_signals;
+
+    let cfg = FasConfig::default();
+    let tuning = cfg.profiles.for_profile(FasProfile::Gaming);
+    let frame_stressed = FrameMetrics {
+        confidence: MetricConfidence::Measured,
+        sample_count: 60,
+        fast_sample_count: 28,
+        target_fps: 120,
+        avg_fps: 95.0,
+        missed_deadline_ratio: 0.25,
+        fast_missed_deadline_ratio: 0.30,
+        p95_frame_time_ms: 14.0,
+        fast_p95_frame_time_ms: 14.0,
+        frame_time_variance_ms2: 9.0,
+        ..Default::default()
+    };
+    let cpu_uncorroborated = CpuTelemetry {
+        big_util_pct: 52.0,
+        total_util_pct: 48.0,
+        max_big_core_util_pct: 60.0,
+        single_core_saturated: false,
+        ..Default::default()
+    };
+    let gpu_idle = GpuTelemetry {
+        available: true,
+        util_pct: 40.0,
+        ..Default::default()
+    };
+    let th_ok = ThermalTelemetry {
+        cpu_max_c: 60.0,
+        gpu_max_c: 55.0,
+        skin_c: 39.0,
+        battery_c: 35.0,
+        sensor_confidence: MetricConfidence::Measured,
+        ..Default::default()
+    };
+
+    // Uncorroborated residual stall MUST classify as Unknown (not MemoryOrBandwidthLimited or CpuBound)
+    let (cls, _) = evaluate_bottleneck_signals(
+        &frame_stressed,
+        &cpu_uncorroborated,
+        &gpu_idle,
+        &th_ok,
+        &cfg.thermal,
+        tuning.sensitivity,
+    );
+    assert_eq!(cls, BottleneckClass::Unknown);
+
+    // Neither AdpfPid nor DiscreteTiers may escalate CPU uclamp on Unknown
+    use garnet_fas::types::ControlLawMode;
+    for mode in [ControlLawMode::AdpfPid, ControlLawMode::DiscreteTiers] {
+        let mut ctrl = FasController::default();
+        ctrl.set_control_mode(mode);
+        for i in 0..8 {
+            let d = ctrl.step(
+                10_000 + i * 1_000,
+                OperatingMode::Adaptive,
+                true,
+                false,
+                tuning,
+                &cfg.thermal,
+                &cfg.hardware,
+                &frame_stressed,
+                &cpu_uncorroborated,
+                &gpu_idle,
+                &th_ok,
+            );
+            assert_eq!(
+                d.actuation.target_uclamp_min, 0,
+                "mode {:?} escalated uclamp on Unknown",
+                mode
+            );
+        }
+    }
+}
+
+#[test]
+fn test_stage2b_compiled_ebpf_object_has_dropped_events_map_and_relocs() {
+    use garnet_fas::observer::ebpf_uprobe::{
+        build_bpf_map_lookup_attr, parse_bpf_object, validate_dropped_events_map_spec,
+        DroppedEventsTracker,
+    };
+
+    let obj_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("ebpf")
+        .join("frame_uprobe.o");
+    let bytes = std::fs::read(&obj_path).expect("ebpf/frame_uprobe.o must exist");
+    let parsed = parse_bpf_object(&bytes).expect("parse_bpf_object must parse compiled ELF");
+    assert!(parsed.prog_section.starts_with("uprobe/"));
+
+    let drop_spec = parsed
+        .maps
+        .iter()
+        .find(|m| m.name == "dropped_events")
+        .expect("dropped_events map must be present in ELF");
+    validate_dropped_events_map_spec(drop_spec).expect("dropped_events layout must be ARRAY(2),4,8,1");
+
+    assert!(
+        parsed
+            .relocs
+            .iter()
+            .any(|r| r.sym_index as usize == drop_spec.sym_index),
+        "dropped_events must have an R_BPF_64_64 relocation in uprobe section"
+    );
+
+    let attr = build_bpf_map_lookup_attr(42, 0x1000, 0x2000);
+    assert_eq!(u32::from_le_bytes(attr[0..4].try_into().unwrap()), 42);
+    assert_eq!(u64::from_le_bytes(attr[8..16].try_into().unwrap()), 0x1000);
+    assert_eq!(u64::from_le_bytes(attr[16..24].try_into().unwrap()), 0x2000);
+
+    let mut tracker = DroppedEventsTracker::default();
+    assert_eq!(tracker.record_cumulative(0), (0, 0, false));
+    assert_eq!(tracker.record_cumulative(5), (5, 5, true));
+    assert_eq!(tracker.record_cumulative(5), (5, 0, false));
+    assert_eq!(tracker.record_cumulative(8), (8, 3, true));
+    // Cumulative never regresses on transient 0
+    assert_eq!(tracker.record_cumulative(3), (8, 0, false));
+}
+
+#[test]
+fn test_stage2b_cross_batch_gap_accounting_scene_state_and_sf_limiter() {
+    use garnet_fas::observer::stats::{
+        CrossBatchGapAccountant, SceneStateTracker, SfAnchorRateLimiter,
+    };
+    use garnet_fas::types::SceneState;
+
+    let mut acc = CrossBatchGapAccountant::default();
+    // Batch 1: 3 frames at 8.33ms
+    let b1 = acc.ingest_batch(&[10_000_000, 18_330_000, 26_660_000], 250.0, 0);
+    assert_eq!(b1.len(), 2);
+    assert_eq!(acc.accepted_count, 2);
+    assert_eq!(acc.excluded_gap_count, 0);
+    // Empty batch
+    assert!(acc.ingest_batch(&[], 250.0, 0).is_empty());
+    assert_eq!(acc.empty_batch_count, 1);
+    // Batch 2: 500ms cross-batch gap (>250ms threshold) + drop spike -> counted explicitly, never interpolated
+    let b2 = acc.ingest_batch(&[526_660_000, 535_000_000], 250.0, 4);
+    assert_eq!(b2.len(), 1);
+    assert_eq!(acc.excluded_gap_count, 1);
+    assert!((acc.excluded_gap_total_ms - 500.0).abs() < 0.01);
+    assert!(acc.batch_incomplete);
+    assert_eq!(acc.dropped_cumulative, 4);
+    assert_eq!(acc.dropped_interval_delta, 4);
+    // Timestamp discontinuity
+    let _ = acc.ingest_batch(&[100_000_000], 250.0, 4);
+    assert_eq!(acc.discontinuity_count, 1);
+    // PID change / observer restart reset continuity cleanly
+    acc.on_pid_change();
+    assert_eq!(acc.last_ts_ns, None);
+    acc.on_observer_restart();
+    assert!(acc.batch_incomplete);
+
+    // 3-state SceneState: never reaches ActiveGameplay on 1 tick, static, or incomplete batch
+    let mut scene = SceneStateTracker::new(3);
+    assert_eq!(scene.update(true, false, false, 30, true, false), SceneState::Unknown);
+    assert_eq!(scene.update(true, true, true, 30, true, false), SceneState::Transitioning);
+    assert_eq!(scene.update(true, true, false, 30, false, false), SceneState::Transitioning);
+    assert_eq!(scene.update(true, true, false, 30, true, false), SceneState::Transitioning);
+    assert_eq!(scene.update(true, true, false, 30, true, false), SceneState::Transitioning);
+    assert_eq!(scene.update(true, true, false, 30, true, false), SceneState::ActiveGameplay);
+    // Drop spike demotes back to Unknown
+    assert_eq!(scene.update(true, true, false, 30, true, true), SceneState::Unknown);
+
+    // SF anchor rate limiter: 7.5s healthy, 5.0s minimum cooldown on failure (no tight loop)
+    let mut rl = SfAnchorRateLimiter::default();
+    assert!(rl.should_query(1_000, true));
+    rl.record_query(1_000);
+    assert!(!rl.should_query(5_000, true));
+    assert!(rl.should_query(8_500, true));
+    assert!(!rl.should_query(5_999, false));
+    assert!(rl.should_query(6_000, false));
+}
+
+#[test]
+fn test_stage2b_multi_pid_family_preservation_on_primary_flip() {
+    use garnet_fas::cpu::uclamp::{preserve_cache_on_primary_pid_change, CachedGameTids};
+
+    let mut cache = CachedGameTids::default();
+    cache.primary_pid = 1001;
+    cache.primary_start_ticks = 55_000;
+    cache.verified_pids.insert(1001, 55_000);
+    cache.verified_pids.insert(1002, 55_120);
+
+    // Flip to sibling :UnityKillsMe while original PID 1001 is STILL alive with same start_ticks -> preserve!
+    assert!(preserve_cache_on_primary_pid_change(&cache, 1002, 55_120, Some(55_000)));
+    // Original PID exited (None) -> do NOT preserve as identical primary
+    assert!(!preserve_cache_on_primary_pid_change(&cache, 1002, 55_120, None));
+    // Original PID reused with different start_ticks -> do NOT preserve!
+    assert!(!preserve_cache_on_primary_pid_change(&cache, 1002, 55_120, Some(99_999)));
+}
+
+#[test]
+fn test_stage2b_tier_a_and_tier_b_cpu_bound_evidence() {
+    use garnet_fas::controller::classifier::{
+        evaluate_bottleneck_signals, evaluate_cpu_bound_evidence,
+    };
+    use garnet_fas::types::CpuBoundEvidenceKind;
+
+    let cfg = FasConfig::default();
+    let frame = FrameMetrics {
+        confidence: MetricConfidence::Measured,
+        sample_count: 60,
+        fast_sample_count: 28,
+        target_fps: 120,
+        avg_fps: 92.0,
+        missed_deadline_ratio: 0.25,
+        fast_missed_deadline_ratio: 0.30,
+        p95_frame_time_ms: 14.0,
+        fast_p95_frame_time_ms: 14.0,
+        ..Default::default()
+    };
+    let gpu_idle = GpuTelemetry {
+        available: true,
+        util_pct: 40.0,
+        ..Default::default()
+    };
+    let th_ok = ThermalTelemetry {
+        cpu_max_c: 60.0,
+        gpu_max_c: 55.0,
+        skin_c: 39.0,
+        battery_c: 35.0,
+        sensor_confidence: MetricConfidence::Measured,
+        ..Default::default()
+    };
+
+    // Aggregate /proc/stat CPU% alone (no verified runtime ticks) -> Unknown
+    let agg_only = CpuTelemetry {
+        pressure_evidence_populated: true,
+        big_util_pct: 85.0,
+        total_util_pct: 80.0,
+        max_big_core_util_pct: 95.0,
+        single_core_saturated: true,
+        verified_game_thread_runtime_delta_ticks: 0,
+        ..Default::default()
+    };
+    assert_eq!(
+        evaluate_cpu_bound_evidence(&frame, &agg_only, &gpu_idle, 88.0),
+        CpuBoundEvidenceKind::None
+    );
+    assert_eq!(
+        evaluate_bottleneck_signals(&frame, &agg_only, &gpu_idle, &th_ok, &cfg.thermal, 0.5).0,
+        BottleneckClass::Unknown
+    );
+
+    // Tier A: schedstat runqueue wait ratio >= 0.15 with active game-thread runtime -> CpuBound
+    let tier_a_sched = CpuTelemetry {
+        pressure_evidence_populated: true,
+        verified_game_thread_runtime_delta_ticks: 12,
+        schedstat_available: true,
+        schedstat_wait_delta_ns: 20_000_000,
+        schedstat_run_delta_ns: 80_000_000,
+        ..Default::default()
+    };
+    assert_eq!(
+        evaluate_cpu_bound_evidence(&frame, &tier_a_sched, &gpu_idle, 88.0),
+        CpuBoundEvidenceKind::TierASchedstat
+    );
+    assert_eq!(
+        evaluate_bottleneck_signals(&frame, &tier_a_sched, &gpu_idle, &th_ok, &cfg.thermal, 0.5).0,
+        BottleneckClass::CpuBound
+    );
+
+    // Tier A: PSI some delta >= 15ms concurrent with game-thread demand -> CpuBound
+    let tier_a_psi = CpuTelemetry {
+        pressure_evidence_populated: true,
+        verified_game_thread_runtime_delta_ticks: 8,
+        psi_available: true,
+        psi_cpu_some_delta_us: 18_000,
+        ..Default::default()
+    };
+    assert_eq!(
+        evaluate_cpu_bound_evidence(&frame, &tier_a_psi, &gpu_idle, 88.0),
+        CpuBoundEvidenceKind::TierAPsiWithDemand
+    );
+
+    // Tier B: single field-39 LITTLE observation is NOT enough; 3 consecutive observations qualify
+    let one_little = CpuTelemetry {
+        pressure_evidence_populated: true,
+        verified_game_thread_runtime_delta_ticks: 5,
+        tier1_little_core_streak: 1,
+        ..Default::default()
+    };
+    assert_eq!(
+        evaluate_cpu_bound_evidence(&frame, &one_little, &gpu_idle, 88.0),
+        CpuBoundEvidenceKind::None
+    );
+    let sustained_little = CpuTelemetry {
+        tier1_little_core_streak: 3,
+        tier1_little_core_sustained: true,
+        ..one_little
+    };
+    assert_eq!(
+        evaluate_cpu_bound_evidence(&frame, &sustained_little, &gpu_idle, 88.0),
+        CpuBoundEvidenceKind::TierBLittleCoreSustained
+    );
+
+    // Ring-buffer drop spike invalidates CPU-bound classification
+    let mut dropped_frame = frame.clone();
+    dropped_frame.batch_incomplete = true;
+    assert_eq!(
+        evaluate_cpu_bound_evidence(&dropped_frame, &tier_a_sched, &gpu_idle, 88.0),
+        CpuBoundEvidenceKind::None
+    );
+}
+
+#[test]
+fn test_stage3_obs_seq_ts_dedup_scene_gate_and_display_hz_cap() {
+    use garnet_fas::types::SceneState;
+
+    let cfg = FasConfig::default();
+    let tuning = cfg.profiles.for_profile(FasProfile::Gaming);
+    let mut ctrl = FasController::default();
+
+    let cpu_ok = CpuTelemetry {
+        pressure_evidence_populated: true,
+        verified_game_thread_runtime_delta_ticks: 15,
+        schedstat_available: true,
+        schedstat_wait_delta_ns: 25_000_000,
+        schedstat_run_delta_ns: 75_000_000,
+        big_util_pct: 80.0,
+        max_big_core_util_pct: 90.0,
+        ..Default::default()
+    };
+    let gpu_ok = GpuTelemetry {
+        available: true,
+        util_pct: 45.0,
+        ..Default::default()
+    };
+    let th_ok = ThermalTelemetry {
+        cpu_max_c: 60.0,
+        gpu_max_c: 55.0,
+        skin_c: 39.0,
+        battery_c: 35.0,
+        sensor_confidence: MetricConfidence::Measured,
+        ..Default::default()
+    };
+
+    // Valid obs seq=10, ts=10_000
+    let f1 = FrameMetrics {
+        timestamp_ms: 10_000,
+        recent_frame_seq_end: 10,
+        confidence: MetricConfidence::Measured,
+        sample_count: 60,
+        fast_sample_count: 28,
+        target_fps: 120,
+        effective_target_fps: 120,
+        display_refresh_valid: true,
+        display_refresh_hz: 120.0,
+        fast_p95_frame_time_ms: 13.0,
+        fast_missed_deadline_ratio: 0.25,
+        scene_state: SceneState::ActiveGameplay,
+        ..Default::default()
+    };
+    let d1 = ctrl.step(
+        10_000,
+        OperatingMode::Adaptive,
+        true,
+        false,
+        tuning,
+        &cfg.thermal,
+        &cfg.hardware,
+        &f1,
+        &cpu_ok,
+        &gpu_ok,
+        &th_ok,
+    );
+    assert!(d1.actuation.target_uclamp_min > 0);
+    let integral_after_1 = ctrl.pid_state().integral;
+
+    // Duplicate obs.seq=10 MUST be rejected without integrating twice
+    let d_dup = ctrl.step(
+        10_250,
+        OperatingMode::Adaptive,
+        true,
+        false,
+        tuning,
+        &cfg.thermal,
+        &cfg.hardware,
+        &f1,
+        &cpu_ok,
+        &gpu_ok,
+        &th_ok,
+    );
+    assert_eq!(d_dup.actuation.reason, "stale_duplicate_obs_seq");
+    assert_eq!(ctrl.duplicate_obs_rejected_count, 1);
+    assert!((ctrl.pid_state().integral - integral_after_1).abs() < 1e-6);
+
+    // Out-of-order obs.ts_ms=9_500 (< 10_000) with newer seq=11 MUST also be rejected
+    let mut f_ooo = f1.clone();
+    f_ooo.recent_frame_seq_end = 11;
+    f_ooo.timestamp_ms = 9_500;
+    let d_ooo = ctrl.step(
+        10_500,
+        OperatingMode::Adaptive,
+        true,
+        false,
+        tuning,
+        &cfg.thermal,
+        &cfg.hardware,
+        &f_ooo,
+        &cpu_ok,
+        &gpu_ok,
+        &th_ok,
+    );
+    assert_eq!(d_ooo.actuation.reason, "out_of_order_obs_ts");
+    assert_eq!(ctrl.out_of_order_obs_rejected_count, 1);
+
+    // Transitioning scene releases boost and refuses escalation
+    let mut f_trans = f1.clone();
+    f_trans.recent_frame_seq_end = 12;
+    f_trans.timestamp_ms = 11_000;
+    f_trans.scene_state = SceneState::Transitioning;
+    let d_trans = ctrl.step(
+        11_000,
+        OperatingMode::Adaptive,
+        true,
+        false,
+        tuning,
+        &cfg.thermal,
+        &cfg.hardware,
+        &f_trans,
+        &cpu_ok,
+        &gpu_ok,
+        &th_ok,
+    );
+    assert_eq!(d_trans.actuation.reason, "scene_transitioning");
+    assert_eq!(d_trans.actuation.target_uclamp_min, 0);
+
+    // Actual 60 Hz display caps 120 Hz target so 16.0 ms frame is Stable (NOT stressed against 8.33 ms!)
+    let mut f60 = f1.clone();
+    f60.recent_frame_seq_end = 13;
+    f60.timestamp_ms = 11_500;
+    f60.display_refresh_valid = true;
+    f60.display_refresh_hz = 60.0;
+    f60.fast_p95_frame_time_ms = 16.0;
+    f60.fast_missed_deadline_ratio = 0.0;
+    let d60 = ctrl.step(
+        11_500,
+        OperatingMode::Adaptive,
+        true,
+        false,
+        tuning,
+        &cfg.thermal,
+        &cfg.hardware,
+        &f60,
+        &cpu_ok,
+        &gpu_ok,
+        &th_ok,
+    );
+    assert_eq!(d60.bottleneck, BottleneckClass::Stable);
+    assert_eq!(d60.actuation.target_uclamp_min, 0);
+}
+
+#[test]
+fn test_stage4_centralized_actuator_emergency_gate_dplus_block_and_abi() {
+    use garnet_fas::cpu::uclamp::{sched_attr_abi_size, EXPECTED_SCHED_ATTR_SIZE};
+
+    // 1. Linux 5.10 sched_attr ABI size must remain 0x38 (56 bytes)
+    assert_eq!(sched_attr_abi_size(), EXPECTED_SCHED_ATTR_SIZE);
+    assert_eq!(EXPECTED_SCHED_ATTR_SIZE, 0x38);
+
+    // 2. Default config keeps all optional D+ actuators disabled
+    let cfg = FasConfig::default();
+    assert!(!cfg.hardware.allow_core_ctl_min_cpus);
+    assert!(!cfg.hardware.allow_gpu_min_freq);
+    assert!(!cfg.macro_orch.enable_walt_tuning);
+    assert!(!cfg.macro_orch.enable_ufs_tuning);
+    assert!(!cfg.macro_orch.enable_thread_priority);
+
+    // 3. Emergency Brake flag forces immediate restore even if state wasn't ThermalLimited
+    let mut arbiter = HardwareArbiter::new();
+    let mut backend = MockHardwareBackend::default();
+    let gpu = GpuTelemetry {
+        available: true,
+        max_freq_hz: 940_000_000,
+        ..Default::default()
+    };
+    let mut plan_on = ActuationPlan {
+        target_uclamp_min: 320,
+        applied_uclamp_min: 320,
+        ..Default::default()
+    };
+    let _ = arbiter.apply_with_readback(
+        &mut backend,
+        OperatingMode::Adaptive,
+        false,
+        true,
+        ControllerState::CpuRequest,
+        &mut plan_on,
+        &cfg.hardware,
+        &gpu,
+        Some(1234),
+        &["UnityMain".to_string()],
+    );
+    assert!(backend.has_active_overrides());
+
+    let mut plan_em = ActuationPlan {
+        target_uclamp_min: 512,
+        emergency_brake_active: true,
+        ..Default::default()
+    };
+    let errs = arbiter.apply_with_readback(
+        &mut backend,
+        OperatingMode::Adaptive,
+        false,
+        true,
+        ControllerState::CpuRequest,
+        &mut plan_em,
+        &cfg.hardware,
+        &gpu,
+        Some(1234),
+        &["UnityMain".to_string()],
+    );
+    assert!(errs.is_empty());
+    assert!(!backend.has_active_overrides());
+    assert_eq!(plan_em.final_target_uclamp_min, 0);
+
+    // 4. optional_dplus_blocked suppresses core_ctl & GPU min_freq even if user opted in
+    let mut hw_dplus = cfg.hardware.clone();
+    hw_dplus.allow_core_ctl_min_cpus = true;
+    hw_dplus.allow_gpu_min_freq = true;
+    let mut plan_blocked = ActuationPlan {
+        target_uclamp_min: 320,
+        big_min_cpus: 4,
+        gpu_min_freq_hz: Some(500_000_000),
+        optional_dplus_blocked: true,
+        ..Default::default()
+    };
+    let _ = arbiter.apply_with_readback(
+        &mut backend,
+        OperatingMode::Adaptive,
+        false,
+        true,
+        ControllerState::CpuRequest,
+        &mut plan_blocked,
+        &hw_dplus,
+        &gpu,
+        Some(1234),
+        &["UnityMain".to_string()],
+    );
+    assert_eq!(backend.gpu_floor_calls, 0);
+    assert_eq!(backend.core_ctl_calls, 0);
+
+    // 5. Idle (no active game PID) triggers zero writes and restores cleanly
+    let mut plan_idle = ActuationPlan::default();
+    let errs_idle = arbiter.apply_with_readback(
+        &mut backend,
+        OperatingMode::Adaptive,
+        false,
+        true,
+        ControllerState::Idle,
+        &mut plan_idle,
+        &cfg.hardware,
+        &gpu,
+        None,
+        &[],
+    );
+    assert!(errs_idle.is_empty());
+    assert!(!backend.has_active_overrides());
+}
+
+#[test]
+fn test_remediation_fail_closed_unverified_cpu_pressure_never_escalates() {
+    use garnet_fas::controller::classifier::evaluate_bottleneck_signals;
+    use garnet_fas::types::SceneState;
+
+    let cfg = FasConfig::default();
+    let tuning = cfg.profiles.for_profile(FasProfile::Gaming);
+    let frame = FrameMetrics {
+        confidence: MetricConfidence::Measured,
+        sample_count: 60,
+        fast_sample_count: 28,
+        target_fps: 120,
+        missed_deadline_ratio: 0.30,
+        fast_missed_deadline_ratio: 0.35,
+        p95_frame_time_ms: 15.0,
+        fast_p95_frame_time_ms: 15.0,
+        scene_state: SceneState::ActiveGameplay,
+        ..Default::default()
+    };
+    let cpu_coarse_sat = CpuTelemetry {
+        big_util_pct: 92.0,
+        total_util_pct: 88.0,
+        max_big_core_util_pct: 99.0,
+        single_core_saturated: true,
+        pressure_evidence_populated: false, // unverified!
+        ..Default::default()
+    };
+    let gpu_idle = GpuTelemetry {
+        available: true,
+        util_pct: 30.0,
+        ..Default::default()
+    };
+    let th_ok = ThermalTelemetry {
+        cpu_max_c: 55.0,
+        gpu_max_c: 50.0,
+        skin_c: 38.0,
+        battery_c: 34.0,
+        sensor_confidence: MetricConfidence::Measured,
+        ..Default::default()
+    };
+
+    let (cls, sigs) =
+        evaluate_bottleneck_signals(&frame, &cpu_coarse_sat, &gpu_idle, &th_ok, &cfg.thermal, 0.7);
+    assert!(sigs.cpu_saturated);
+    assert_eq!(cls, BottleneckClass::Unknown);
+
+    let mut ctrl = FasController::default();
+    for i in 0..5 {
+        let d = ctrl.step(
+            1_000 + i * 750,
+            OperatingMode::Adaptive,
+            true,
+            false,
+            tuning,
+            &cfg.thermal,
+            &cfg.hardware,
+            &frame,
+            &cpu_coarse_sat,
+            &gpu_idle,
+            &th_ok,
+        );
+        assert_eq!(d.actuation.target_uclamp_min, 0);
+    }
+}
+
+#[test]
+fn test_remediation_cpu_pressure_collector_parsers_identity_and_integration() {
+    use garnet_fas::controller::classifier::{
+        evaluate_bottleneck_signals, evaluate_cpu_bound_evidence,
+    };
+    use garnet_fas::cpu::pressure::{
+        parse_proc_pressure_cpu_some_total_us, parse_proc_schedstat, parse_proc_stat_pressure,
+        resolve_app_uid_from_packages_list, CpuPressureCollector, VerifiedThreadTarget,
+    };
+    use garnet_fas::types::{CpuBoundEvidenceKind, SceneState};
+
+    fn make_stat(pid: u32, comm: &str, utime: u64, stime: u64, start: u64, cpu: u32) -> String {
+        // fields 3..=39 (37 fields after ') ')
+        let mut f = vec!["R".to_string()];
+        for _ in 4..=13 {
+            f.push("0".to_string());
+        }
+        f.push(utime.to_string()); // 14 (idx 11)
+        f.push(stime.to_string()); // 15 (idx 12)
+        for _ in 16..=21 {
+            f.push("0".to_string());
+        }
+        f.push(start.to_string()); // 22 (idx 19)
+        for _ in 23..=38 {
+            f.push("0".to_string());
+        }
+        f.push(cpu.to_string()); // 39 (idx 36)
+        format!("{} ({}) {}", pid, comm, f.join(" "))
+    }
+
+    // Comm containing spaces AND nested parentheses
+    let weird = make_stat(4242, "Unity Main (Render 1)", 100, 25, 55_555, 2);
+    let parsed = parse_proc_stat_pressure(&weird).expect("parse weird comm");
+    assert_eq!(parsed.pid, 4242);
+    assert_eq!(parsed.comm, "Unity Main (Render 1)");
+    assert_eq!(parsed.total_runtime_ticks(), 125);
+    assert_eq!(parsed.start_ticks, 55_555);
+    assert_eq!(parsed.processor, 2);
+
+    assert_eq!(
+        parse_proc_schedstat("1000 250 7").unwrap().wait_ns,
+        250
+    );
+    assert_eq!(
+        parse_proc_pressure_cpu_some_total_us("some avg10=1.20 avg60=0.80 avg300=0.40 total=12345678\n").unwrap(),
+        12_345_678
+    );
+    assert_eq!(
+        resolve_app_uid_from_packages_list("com.other.app 10111 0\ncom.mobile.legends 10428 0 /data/user/0/com.mobile.legends\n", "com.mobile.legends"),
+        Some(10428)
+    );
+
+    let mut collector = CpuPressureCollector::new(750);
+    let target = [VerifiedThreadTarget {
+        pid: 1000,
+        tid: 1010,
+        start_ticks: 90_000,
+    }];
+
+    // Sample 1: establishes baseline -> pressure_evidence_populated is still false
+    let r1 = collector.sample_with_readers(
+        1_000,
+        &target,
+        |_, _| Some(make_stat(1010, "UnityMain", 100, 20, 90_000, 1)),
+        |_, _| Some("1000000 200000 5".to_string()),
+        || Some("some avg10=1.0 avg60=1.0 avg300=1.0 total=100000\n".to_string()),
+    );
+    assert!(!r1.pressure_evidence_populated);
+
+    // Sample 2: valid runtime + schedstat (wait ratio 0.25) + PSI delta (20ms) -> integrated into classifier!
+    let r2 = collector.sample_with_readers(
+        1_750,
+        &target,
+        |_, _| Some(make_stat(1010, "UnityMain", 115, 25, 90_000, 1)),
+        |_, _| Some("76000000 25200000 12".to_string()),
+        || Some("some avg10=2.0 avg60=1.0 avg300=1.0 total=120000\n".to_string()),
+    );
+    assert!(r2.pressure_evidence_populated);
+    assert_eq!(r2.verified_game_thread_runtime_delta_ticks, 20);
+    assert!(r2.schedstat_available);
+    assert_eq!(r2.schedstat_wait_delta_ns, 25_000_000);
+    assert_eq!(r2.schedstat_run_delta_ns, 75_000_000);
+    assert_eq!(r2.psi_cpu_some_delta_us, 20_000);
+    assert_eq!(r2.tier1_little_core_streak, 2);
+    assert!(!r2.tier1_little_core_sustained);
+
+    let mut cpu_tel = CpuTelemetry::default();
+    r2.apply_to_telemetry(&mut cpu_tel);
+    let frame = FrameMetrics {
+        confidence: MetricConfidence::Measured,
+        sample_count: 60,
+        fast_sample_count: 28,
+        target_fps: 120,
+        missed_deadline_ratio: 0.25,
+        fast_missed_deadline_ratio: 0.30,
+        p95_frame_time_ms: 14.0,
+        fast_p95_frame_time_ms: 14.0,
+        scene_state: SceneState::ActiveGameplay,
+        ..Default::default()
+    };
+    let gpu_idle = GpuTelemetry {
+        available: true,
+        util_pct: 35.0,
+        ..Default::default()
+    };
+    let th_ok = ThermalTelemetry {
+        cpu_max_c: 60.0,
+        gpu_max_c: 55.0,
+        skin_c: 39.0,
+        battery_c: 35.0,
+        sensor_confidence: MetricConfidence::Measured,
+        ..Default::default()
+    };
+    let cfg = FasConfig::default();
+    assert_eq!(
+        evaluate_cpu_bound_evidence(&frame, &cpu_tel, &gpu_idle, 88.0),
+        CpuBoundEvidenceKind::TierASchedstat
+    );
+    assert_eq!(
+        evaluate_bottleneck_signals(&frame, &cpu_tel, &gpu_idle, &th_ok, &cfg.thermal, 0.7).0,
+        BottleneckClass::CpuBound
+    );
+
+    // Sample 3: 3rd consecutive LITTLE core -> sustained = true; schedstat zero-denominator safe
+    let r3 = collector.sample_with_readers(
+        2_500,
+        &target,
+        |_, _| Some(make_stat(1010, "UnityMain", 130, 30, 90_000, 2)),
+        |_, _| Some("76000000 25200000 12".to_string()),
+        || None, // missing PSI
+    );
+    assert!(r3.tier1_little_core_sustained);
+    assert_eq!(r3.tier1_little_core_streak, 3);
+    assert!(!r3.psi_available);
+    r3.apply_to_telemetry(&mut cpu_tel);
+    assert_eq!(
+        evaluate_cpu_bound_evidence(&frame, &cpu_tel, &gpu_idle, 88.0),
+        CpuBoundEvidenceKind::TierBLittleCoreSustained
+    );
+
+    // Moving to BIG core (4) resets LITTLE streak
+    let r4 = collector.sample_with_readers(
+        3_250,
+        &target,
+        |_, _| Some(make_stat(1010, "UnityMain", 145, 35, 90_000, 4)),
+        |_, _| Some("76000000 25200000 12".to_string()),
+        || Some("some total=500000\n".to_string()),
+    );
+    assert_eq!(r4.tier1_little_core_streak, 0);
+    assert!(!r4.tier1_little_core_sustained);
+
+    // Counter regression resets baseline & streak
+    let r_reg = collector.sample_with_readers(
+        4_000,
+        &target,
+        |_, _| Some(make_stat(1010, "UnityMain", 10, 5, 90_000, 1)),
+        |_, _| None,
+        || None,
+    );
+    assert!(!r_reg.pressure_evidence_populated);
+    assert_eq!(r_reg.tier1_little_core_streak, 0);
+
+    // TID reuse (different start_ticks) rejected & cleared
+    let r_reuse = collector.sample_with_readers(
+        4_750,
+        &target,
+        |_, _| Some(make_stat(1010, "UnityMain", 500, 100, 99_999, 1)),
+        |_, _| None,
+        || None,
+    );
+    assert!(!r_reuse.pressure_evidence_populated);
+
+    // Failed read (thread exit) clears state
+    let r_exit = collector.sample_with_readers(5_500, &target, |_, _| None, |_, _| None, || None);
+    assert!(!r_exit.pressure_evidence_populated);
+    assert_eq!(r_exit.tier1_little_core_streak, 0);
+
+    // PSI without concurrent game runtime demand -> NEVER qualifies for CpuBound
+    let psi_no_demand = CpuTelemetry {
+        pressure_evidence_populated: true,
+        verified_game_thread_runtime_delta_ticks: 0,
+        psi_available: true,
+        psi_cpu_some_delta_us: 50_000,
+        ..Default::default()
+    };
+    assert_eq!(
+        evaluate_cpu_bound_evidence(&frame, &psi_no_demand, &gpu_idle, 88.0),
+        CpuBoundEvidenceKind::None
+    );
+}
+
+#[test]
+fn test_remediation_unified_verified_family_uid_and_primary_flip_lifecycle() {
+    use garnet_fas::cpu::uclamp::{
+        discover_verified_game_family_in_proc, reconcile_primary_pid_transition_with_ops,
+        CachedGameTids, TaskRestoreSummary, TrackedTidMap, TrackedTidState,
+    };
+    use std::collections::{HashMap, HashSet};
+
+    let tmp = std::env::temp_dir().join(format!("garnet_v4_family_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let write_proc = |pid: u32, cmd: &str, uid: u32, start: u64| {
+        let d = tmp.join(pid.to_string());
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("cmdline"), format!("{}\0", cmd)).unwrap();
+        std::fs::write(d.join("status"), format!("Name:\ttest\nUid:\t{}\t{}\t{}\t{}\n", uid, uid, uid, uid)).unwrap();
+        let mut f = vec!["S".to_string()];
+        for _ in 4..=21 { f.push("0".to_string()); }
+        f.push(start.to_string());
+        for _ in 23..=39 { f.push("0".to_string()); }
+        std::fs::write(d.join("stat"), format!("{} (proc) {}", pid, f.join(" "))).unwrap();
+    };
+
+    write_proc(1001, "com.mobile.legends", 10428, 1111);
+    write_proc(1002, "com.mobile.legends:UnityKillsMe", 10428, 2222); // outside top-app!
+    write_proc(1003, "com.mobile.legends:push", 10428, 3333);         // excluded suffix
+    write_proc(1004, "com.mobile.legends:remote", 10428, 4444);       // excluded suffix
+    write_proc(1005, "com.mobile.legends:sandboxed_process0", 10428, 5555);
+    write_proc(1006, "com.mobile.legends:webview", 10428, 6666);
+    write_proc(1007, "com.mobile.legends:UnitySpoof", 99999, 7777);   // spoofed wrong UID!
+    write_proc(1008, "com.mobile.legends.clone", 10428, 8888);        // invalid suffix
+
+    let top_app: HashSet<u32> = [1001].into_iter().collect();
+
+    // Missing authoritative UID -> fail closed (empty family)
+    let closed = discover_verified_game_family_in_proc(&tmp, "com.mobile.legends", 1001, None, &top_app);
+    assert!(closed.verified_pids.is_empty());
+
+    // Authoritative UID present -> accepts ONLY 1001 & 1002 (even though 1002 is outside top-app)
+    let fam = discover_verified_game_family_in_proc(&tmp, "com.mobile.legends", 1001, Some(10428), &top_app);
+    assert_eq!(fam.pid_set(), [1001, 1002].into_iter().collect::<HashSet<_>>());
+    assert_eq!(fam.top_app_pids, [1001].into_iter().collect::<HashSet<_>>());
+    assert_eq!(fam.verified_pids.get(&1001), Some(&1111));
+    assert_eq!(fam.verified_pids.get(&1002), Some(&2222));
+
+    // Actual primary-PID flip reconciliation: preserve live sibling TID & ownership when old primary stays alive
+    let mut cache = CachedGameTids::default();
+    cache.primary_pid = 1001;
+    cache.primary_start_ticks = 1111;
+    cache.verified_pids.insert(1001, 1111);
+    cache.verified_pids.insert(1002, 2222);
+    cache.last_applied_uclamp.insert(5001, 320);
+    cache.last_applied_uclamp.insert(5002, 320);
+    let mut tracked: TrackedTidMap = HashMap::new();
+    tracked.insert(5001, TrackedTidState {
+        pid: 1001,
+        comm: "Main".to_string(),
+        proc_start_ticks: 1111,
+        orig_min: 0,
+        orig_max: 1024,
+        last_min: 320,
+        tier: 1,
+        prev_cpu_ticks: 10,
+        thread_start_ticks: 1111,
+    });
+    tracked.insert(5002, TrackedTidState {
+        pid: 1002,
+        comm: "UnityMain".to_string(),
+        proc_start_ticks: 2222,
+        orig_min: 0,
+        orig_max: 1024,
+        last_min: 320,
+        tier: 1,
+        prev_cpu_ticks: 20,
+        thread_start_ticks: 2222,
+    });
+
+    let mut restore_calls = 0usize;
+    // Flip 1001 -> 1002 while 1001 is still alive with matching start_ticks (1111)
+    reconcile_primary_pid_transition_with_ops(
+        &mut cache,
+        &mut tracked,
+        1002,
+        2222,
+        &fam.verified_pids,
+        |pid| (pid == 1001).then_some(1111),
+        |_| {
+            restore_calls += 1;
+            TaskRestoreSummary::default()
+        },
+    );
+    assert_eq!(restore_calls, 0);
+    assert_eq!(cache.primary_pid, 1002);
+    assert!(tracked.contains_key(&5001) && tracked.contains_key(&5002));
+    assert_eq!(cache.last_applied_uclamp.get(&5001), Some(&320));
+    assert_eq!(cache.last_applied_uclamp.get(&5002), Some(&320));
+
+    // Now 1002 exits (removed from new family, primary flips back to 1001): ONLY 5002 pruned & restored!
+    let mut only_1001 = HashMap::new();
+    only_1001.insert(1001, 1111);
+    let mut pruned_tids = Vec::new();
+    reconcile_primary_pid_transition_with_ops(
+        &mut cache,
+        &mut tracked,
+        1001,
+        1111,
+        &only_1001,
+        |_| None, // 1002 exited
+        |subset| {
+            pruned_tids.extend(subset.keys().copied());
+            subset.clear();
+            TaskRestoreSummary {
+                exited: 1,
+                ..Default::default()
+            }
+        },
+    );
+    assert_eq!(pruned_tids, vec![5002]);
+    assert!(tracked.contains_key(&5001));
+    assert!(!tracked.contains_key(&5002));
+    assert_eq!(cache.last_applied_uclamp.get(&5001), Some(&320));
+    assert!(!cache.last_applied_uclamp.contains_key(&5002));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_stage5a_legacy_garnet_device_config_migration_disables_dplus() {
+    use garnet_fas::config::merge_config_file;
+
+    let tmp = std::env::temp_dir().join(format!("garnet_s5a_mig_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg_path = tmp.join("garnet-fas.toml");
+    // Mirrors exact legacy pre-v4 config observed read-only on connected garnet device.
+    let legacy = r#"
+[general]
+operating_mode = "adaptive"
+profile = "competitive"
+poll_interval_ms = 750
+
+[observer]
+use_surfaceflinger = true
+use_ebpf_uprobe = true
+
+[azenith]
+enabled = true
+config_dir = "/data/adb/.config/AZenith"
+respect_azenith_profile = true
+respect_thermalcore = true
+
+[thermal]
+cpu_warn_temp_c = 78.0
+cpu_critical_temp_c = 86.0
+gpu_warn_temp_c = 74.0
+gpu_critical_temp_c = 82.0
+skin_warn_temp_c = 46.5
+battery_warn_temp_c = 44.5
+
+[hardware]
+allow_task_uclamp = true
+allow_cgroup_uclamp = false
+allow_core_ctl_min_cpus = true
+allow_gpu_min_freq = false
+
+[macro_orch]
+enable_walt_tuning = true
+enable_ufs_tuning = true
+enable_thread_priority = true
+"#;
+    std::fs::write(&cfg_path, legacy).unwrap();
+
+    let migrated = merge_config_file(&cfg_path, None).expect("merge legacy config");
+    // Legacy chassis warning defaults migrated cleanly
+    assert!((migrated.thermal.skin_warn_temp_c - 45.5).abs() < 1e-6);
+    assert!((migrated.thermal.battery_warn_temp_c - 42.5).abs() < 1e-6);
+    // Optional D+ flags forced OFF on migration from legacy pre-v4 config
+    assert!(!migrated.hardware.allow_core_ctl_min_cpus);
+    assert!(!migrated.hardware.allow_gpu_min_freq);
+    assert!(!migrated.macro_orch.enable_walt_tuning);
+    assert!(!migrated.macro_orch.enable_ufs_tuning);
+    assert!(!migrated.macro_orch.enable_thread_priority);
+    // Condition C per-task uclamp and non-safety user preference preserved
+    assert!(migrated.hardware.allow_task_uclamp);
+    assert_eq!(migrated.general.profile, FasProfile::Competitive);
+    // Legacy [azenith] section stripped from persisted file and forced to Monitoring Only
+    assert_eq!(migrated.general.operating_mode, OperatingMode::MonitoringOnly);
+    assert_eq!(migrated.general.activation_tier, ActivationTier::MonitorOnly);
+    assert_eq!(migrated.config_schema_version, garnet_fas::config::CURRENT_CONFIG_SCHEMA_VERSION);
+    let saved = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(!saved.contains("[azenith]"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_stage5b02_exact_v322_device_config_migration_and_idempotence() {
+    use garnet_fas::config::{load_config, merge_config_file, CURRENT_CONFIG_SCHEMA_VERSION};
+    use garnet_fas::types::{HwuiRendererMode, SystemProfileMode};
+
+    let tmp = std::env::temp_dir().join(format!("garnet_s5b02_exact_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg_path = tmp.join("garnet-fas.toml");
+
+    // Exact captured live v3.2.2 config shape from POCO X6 5G (garnet).
+    let live_v322 = r#"
+[general]
+operating_mode = "adaptive"
+profile = "competitive"
+activation_tier = "autonomous"
+system_profile_mode = "gaming"
+disable_all_tweaks = false
+enable_profile_notifications = false
+daemon_little_affinity = true
+daemon_nice_10 = true
+
+[observer]
+use_surfaceflinger = true
+use_ebpf_uprobe = true
+frame_window_size = 120
+idle_gap_threshold_ms = 250.0
+missed_deadline_tolerance_pct = 12.0
+
+[azenith]
+enabled = true
+config_dir = "/data/adb/.config/AZenith"
+
+[thermal]
+cpu_warn_temp_c = 78.0
+cpu_critical_temp_c = 86.0
+gpu_warn_temp_c = 74.0
+gpu_critical_temp_c = 82.0
+skin_warn_temp_c = 46.5
+battery_warn_temp_c = 44.5
+
+[hardware]
+allow_task_uclamp = true
+allow_cgroup_uclamp = true
+allow_core_ctl_min_cpus = true
+allow_gpu_min_freq = true
+enable_anti_bounce_hold = true
+
+[threads]
+enable_experimental_engines = true
+
+[macro_orch]
+enable_walt_tuning = true
+enable_ufs_tuning = true
+enable_game_preload = true
+enable_thread_priority = true
+enable_bg_contention_mgmt = true
+enable_hwui_renderer_override = true
+hwui_renderer = "skiavk"
+enable_saturation_override = true
+saturation_multiplier = 1.25
+charge_hold_enabled = true
+"#;
+    std::fs::write(&cfg_path, live_v322).unwrap();
+
+    let migrated = merge_config_file(&cfg_path, None).expect("v3.2.2 migration must succeed");
+    assert_eq!(migrated.config_schema_version, CURRENT_CONFIG_SCHEMA_VERSION);
+    assert_eq!(migrated.general.operating_mode, OperatingMode::MonitoringOnly);
+    assert_eq!(migrated.general.activation_tier, ActivationTier::MonitorOnly);
+    assert!(!migrated.general.daemon_little_affinity);
+    assert!(!migrated.general.daemon_nice_10);
+
+    // Harmless preferences preserved safely
+    assert_eq!(migrated.general.profile, FasProfile::Competitive);
+    assert_eq!(migrated.general.system_profile_mode, SystemProfileMode::Gaming);
+
+    // EVERY optional performance/actuation flag forced off
+    assert!(!migrated.hardware.allow_cgroup_uclamp);
+    assert!(!migrated.hardware.allow_core_ctl_min_cpus);
+    assert!(!migrated.hardware.allow_gpu_min_freq);
+    assert!(!migrated.threads.enable_experimental_engines);
+    assert!(!migrated.macro_orch.enable_walt_tuning);
+    assert!(!migrated.macro_orch.enable_ufs_tuning);
+    assert!(!migrated.macro_orch.enable_game_preload);
+    assert!(!migrated.macro_orch.enable_thread_priority);
+    assert!(!migrated.macro_orch.enable_bg_contention_mgmt);
+    assert!(!migrated.macro_orch.enable_hwui_renderer_override);
+    assert_eq!(migrated.macro_orch.hwui_renderer, HwuiRendererMode::Default);
+    assert!(!migrated.macro_orch.enable_saturation_override);
+    assert!((migrated.macro_orch.saturation_multiplier - 1.0).abs() < 1e-6);
+    assert!(!migrated.macro_orch.charge_hold_enabled);
+
+    // Legacy thermal thresholds migrated and [azenith] stripped
+    assert!((migrated.thermal.skin_warn_temp_c - 45.5).abs() < 1e-6);
+    assert!((migrated.thermal.battery_warn_temp_c - 42.5).abs() < 1e-6);
+    assert!((migrated.thermal.skin_critical_temp_c - 47.5).abs() < 1e-6);
+    assert!((migrated.thermal.battery_critical_temp_c - 44.5).abs() < 1e-6);
+
+    let first_bytes = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(!first_bytes.contains("[azenith]"));
+    let bak_count_1 = std::fs::read_dir(&tmp)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().contains(".bak."))
+        .count();
+    assert_eq!(bak_count_1, 1);
+
+    // Idempotence: second merge is a byte-for-byte no-op and creates zero extra backups
+    let second = merge_config_file(&cfg_path, None).expect("second merge must succeed");
+    let second_bytes = std::fs::read_to_string(&cfg_path).unwrap();
+    assert_eq!(first_bytes, second_bytes);
+    assert_eq!(second.config_schema_version, CURRENT_CONFIG_SCHEMA_VERSION);
+    let bak_count_2 = std::fs::read_dir(&tmp)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().contains(".bak."))
+        .count();
+    assert_eq!(bak_count_2, 1);
+
+    // Reloaded file validates cleanly via load_config
+    let reloaded = load_config(&cfg_path).unwrap();
+    assert_eq!(reloaded.general.operating_mode, OperatingMode::MonitoringOnly);
+    assert_eq!(reloaded.general.activation_tier, ActivationTier::MonitorOnly);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_stage5b02_existing_v4_config_preserved_and_fresh_install_safe() {
+    use garnet_fas::config::{load_config, merge_config_file, CURRENT_CONFIG_SCHEMA_VERSION};
+    use garnet_fas::types::SystemProfileMode;
+
+    let tmp = std::env::temp_dir().join(format!("garnet_s5b02_v4_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // 1. Fresh install initializes safely in Monitoring Only with schema v4
+    let fresh_path = tmp.join("fresh.toml");
+    let fresh = merge_config_file(&fresh_path, None).expect("fresh init");
+    assert_eq!(fresh.config_schema_version, CURRENT_CONFIG_SCHEMA_VERSION);
+    assert_eq!(fresh.general.operating_mode, OperatingMode::MonitoringOnly);
+    assert_eq!(fresh.general.activation_tier, ActivationTier::MonitorOnly);
+    assert!(!fresh.macro_orch.enable_game_preload);
+    assert!(!fresh.macro_orch.enable_bg_contention_mgmt);
+    assert!(!fresh.macro_orch.enable_hwui_renderer_override);
+
+    // 2. Existing valid v4 config where user explicitly opted into Adaptive/Autonomous is NOT reset
+    let v4_path = tmp.join("v4_optin.toml");
+    let mut opted_in = FasConfig::default();
+    opted_in.config_schema_version = CURRENT_CONFIG_SCHEMA_VERSION;
+    opted_in.general.operating_mode = OperatingMode::Adaptive;
+    opted_in.general.activation_tier = ActivationTier::Autonomous;
+    opted_in.general.system_profile_mode = SystemProfileMode::Gaming;
+    opted_in.general.profile = FasProfile::Competitive;
+    opted_in.macro_orch.enable_game_preload = true;
+    garnet_fas::config::save_config_atomic(&v4_path, &opted_in).unwrap();
+
+    let after = merge_config_file(&v4_path, None).expect("v4 re-merge");
+    assert_eq!(after.config_schema_version, CURRENT_CONFIG_SCHEMA_VERSION);
+    assert_eq!(after.general.operating_mode, OperatingMode::Adaptive);
+    assert_eq!(after.general.activation_tier, ActivationTier::Autonomous);
+    assert!(after.macro_orch.enable_game_preload);
+    assert_eq!(after.general.profile, FasProfile::Competitive);
+
+    // 3. Shipped config/garnet-fas.toml default template loads at schema v4 in Monitoring Only
+    let template = load_config(std::path::Path::new("../config/garnet-fas.toml"))
+        .or_else(|_| load_config(std::path::Path::new("config/garnet-fas.toml")))
+        .expect("shipped template must load");
+    assert_eq!(template.config_schema_version, CURRENT_CONFIG_SCHEMA_VERSION);
+    assert_eq!(template.general.operating_mode, OperatingMode::MonitoringOnly);
+    assert_eq!(template.general.activation_tier, ActivationTier::MonitorOnly);
+    assert!(!template.macro_orch.enable_walt_tuning);
+    assert!(!template.macro_orch.enable_ufs_tuning);
+    assert!(!template.macro_orch.enable_game_preload);
+    assert!(!template.macro_orch.enable_thread_priority);
+    assert!(!template.macro_orch.enable_bg_contention_mgmt);
+    assert!(!template.macro_orch.enable_hwui_renderer_override);
+    assert!(!template.macro_orch.enable_saturation_override);
+    assert!(!template.macro_orch.charge_hold_enabled);
+    assert!(!template.hardware.allow_cgroup_uclamp);
+    assert!(!template.hardware.allow_core_ctl_min_cpus);
+    assert!(!template.hardware.allow_gpu_min_freq);
+    assert!(!template.threads.enable_experimental_engines);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_stage5b02_malformed_legacy_and_runtime_monitoring_only_gates() {
+    use garnet_fas::config::merge_config_file;
+    use garnet_fas::controller::profile_fsm::AutoProfileFsm;
+    use garnet_fas::macro_orch::orchestrator::macro_gate_allows;
+    use garnet_fas::types::{ScreenState, SystemProfileMode};
+
+    let tmp = std::env::temp_dir().join(format!("garnet_s5b02_bad_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // 1. Malformed legacy TOML returns Err and leaves file byte-identical (zero partial writes)
+    let bad = tmp.join("bad.toml");
+    let raw = "[general]\noperating_mode = \"adaptive\"\n[thermal\nbroken";
+    std::fs::write(&bad, raw).unwrap();
+    assert!(merge_config_file(&bad, None).is_err());
+    assert_eq!(std::fs::read_to_string(&bad).unwrap(), raw);
+    assert_eq!(
+        std::fs::read_dir(&tmp)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .count(),
+        0
+    );
+
+    // 2. Preserving system_profile_mode=Gaming NEVER allows actuation while MonitorOnly
+    let mut fsm = AutoProfileFsm::default();
+    let res = fsm.evaluate(
+        10_000,
+        ActivationTier::MonitorOnly,
+        SystemProfileMode::Gaming,
+        false,
+        true,
+        ScreenState::On,
+        Some(80),
+        false,
+        false,
+    );
+    assert!(!res.actuation_allowed);
+    assert!(res.release_micro_boosts);
+    assert!(!res.coupled_gpu_eligible);
+
+    // 3. Macro orchestration gate blocks MonitorOnly AND disable_all_tweaks (incl. non-Adaptive)
+    assert!(!macro_gate_allows(
+        false,
+        ActivationTier::MonitorOnly,
+        false,
+        SystemProfileMode::Gaming
+    ));
+    assert!(!macro_gate_allows(
+        true,
+        ActivationTier::Autonomous,
+        false,
+        SystemProfileMode::Gaming
+    ));
+
+    // 4. HardwareArbiter hard gate refuses actuation in MonitoringOnly even with active game PID
+    let cfg = FasConfig::default();
+    let mut arbiter = HardwareArbiter::new();
+    let mut backend = MockHardwareBackend::default();
+    let mut journal = garnet_fas::journal::JournalManager::open_or_safe_mode(tmp.join("j.json"));
+    let mut plan = ActuationPlan::default();
+    plan.target_uclamp_min = 640;
+    let errs = arbiter.apply_v3_with_journal(
+        &mut backend,
+        &mut journal,
+        1_000,
+        OperatingMode::MonitoringOnly,
+        false,
+        true,
+        ControllerState::CpuRequest,
+        &mut plan,
+        &cfg.hardware,
+        &cfg.threads,
+        &CpuTopologyInfo::default(),
+        &GpuTelemetry::default(),
+        Some(1234),
+        &[],
+    );
+    assert!(errs.is_empty());
+    assert_eq!(plan.applied_uclamp_min, 0);
+    assert_eq!(plan.clamped_tids_count, 0);
+    assert_eq!(backend.task_uclamp_calls, 0);
+    assert!(!backend.has_active_overrides());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_v410_schema5_recording_mode_migration_and_explicit_disable() {
+    use garnet_fas::config::{merge_config_file, save_config_atomic, CURRENT_CONFIG_SCHEMA_VERSION};
+    use garnet_fas::types::SessionRecordingMode;
+
+    let tmp = std::env::temp_dir().join(format!("garnet_v410_s5_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // 1. Valid v4 config (schema=4, adaptive/autonomous) upgraded to schema=5 preserves mode/tier
+    //    but defaults session_recording_mode to ManualMatch (never silently AutoActiveGameUse).
+    let p_v4 = tmp.join("v4.toml");
+    let mut v4_cfg = FasConfig::default();
+    v4_cfg.config_schema_version = 4;
+    v4_cfg.general.operating_mode = OperatingMode::Adaptive;
+    v4_cfg.general.activation_tier = ActivationTier::Autonomous;
+    v4_cfg.general.record_sessions = true;
+    v4_cfg.general.session_recording_mode = SessionRecordingMode::AutoActiveGameUse;
+    save_config_atomic(&p_v4, &v4_cfg).unwrap();
+    let migrated = merge_config_file(&p_v4, None).unwrap();
+    assert_eq!(migrated.config_schema_version, CURRENT_CONFIG_SCHEMA_VERSION);
+    assert_eq!(migrated.general.operating_mode, OperatingMode::Adaptive);
+    assert_eq!(migrated.general.activation_tier, ActivationTier::Autonomous);
+    assert_eq!(migrated.general.session_recording_mode, SessionRecordingMode::ManualMatch);
+
+    // 2. Explicit record_sessions = false migrates to Disabled.
+    let p_dis = tmp.join("dis.toml");
+    let mut dis_cfg = FasConfig::default();
+    dis_cfg.config_schema_version = 4;
+    dis_cfg.general.record_sessions = false;
+    save_config_atomic(&p_dis, &dis_cfg).unwrap();
+    let m_dis = merge_config_file(&p_dis, None).unwrap();
+    assert!(!m_dis.general.record_sessions);
+    assert_eq!(m_dis.general.session_recording_mode, SessionRecordingMode::Disabled);
+
+    // 3. Schema 5 user opt-in to AutoActiveGameUse is preserved idempotently.
+    let p_v5 = tmp.join("v5.toml");
+    let mut v5_cfg = FasConfig::default();
+    v5_cfg.config_schema_version = CURRENT_CONFIG_SCHEMA_VERSION;
+    v5_cfg.general.session_recording_mode = SessionRecordingMode::AutoActiveGameUse;
+    save_config_atomic(&p_v5, &v5_cfg).unwrap();
+    let m_v5 = merge_config_file(&p_v5, None).unwrap();
+    assert_eq!(m_v5.general.session_recording_mode, SessionRecordingMode::AutoActiveGameUse);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_v410_interaction_parsers_real_garnet_outputs() {
+    use garnet_fas::diagnostics::qualification::{
+        parse_dumpsys_current_focus, parse_dumpsys_power_activity, parse_dumpsys_window_keyguard,
+    };
+
+    // Real Test 8A lock output: excl jumped to 1935330 while lastUserActivityTime stayed 1881385!
+    let power_locked = "\
+  mWakefulness=Dozing\n\
+  mLastSleepTime=1934260\n\
+ mLastUserActivityTime(excludingAttention)=1935330\n\
+lastUserActivityTime=1881385 (54100 ms ago)\n";
+    let (ua, awake) = parse_dumpsys_power_activity(power_locked);
+    assert_eq!(ua, Some(1881385)); // MUST ignore excludingAttention!
+    assert_eq!(awake, Some(false));
+
+    let power_awake = "  mWakefulness=Awake\nlastUserActivityTime=1698347 (12 ms ago)\n";
+    assert_eq!(parse_dumpsys_power_activity(power_awake), (Some(1698347), Some(true)));
+
+    assert_eq!(parse_dumpsys_window_keyguard("      showing=true\n"), Some(true));
+    assert_eq!(parse_dumpsys_window_keyguard("      showing=false\n"), Some(false));
+
+    // Real Test 6 NotificationShade vs MLBB focus
+    assert_eq!(
+        parse_dumpsys_current_focus("  mCurrentFocus=Window{a1b2 u0 NotificationShade}\n"),
+        (None, Some("NotificationShade".to_string()))
+    );
+    assert_eq!(
+        parse_dumpsys_current_focus(
+            "  mCurrentFocus=Window{c3d4 u0 com.mobile.legends/com.moba.unityplugin.MobaGameUnityActivity}\n"
+        ),
+        (
+            Some("com.mobile.legends".to_string()),
+            Some("com.mobile.legends/com.moba.unityplugin.MobaGameUnityActivity".to_string())
+        )
+    );
+}
+
+#[test]
+fn test_v410_qualification_fsm_auto_manual_shade_and_preroll() {
+    use garnet_fas::diagnostics::qualification::{
+        CandidatePreRoll, InteractionSnapshot, QualificationAction, QualificationConfig,
+        QualificationFsm, QualificationInput, QualificationState,
+    };
+    use garnet_fas::types::SessionRecordingMode;
+
+    let make_snap = |now: u64, ua: u64, awake: bool, kg: bool, foc: Option<&str>| InteractionSnapshot {
+        observed_at_mono_ms: now,
+        power_observed_at_mono_ms: now,
+        window_observed_at_mono_ms: now,
+        last_user_activity_ms: Some(ua),
+        wakefulness_awake: Some(awake),
+        keyguard_showing: Some(kg),
+        focused_pkg: foc.map(str::to_string),
+        focused_window: foc.map(|p| format!("{}/Act", p)),
+        clock_reset_epoch: 0,
+        clock_reset_detected: false,
+        last_error: None,
+    };
+
+    // 1. Unattended 120 FPS lobby MUST stay Candidate and discard after timeout (never persist!).
+    let mut fsm = QualificationFsm::new(QualificationConfig::default());
+    let s0 = make_snap(1000, 1428808, true, false, Some("com.mobile.legends"));
+    assert_eq!(
+        fsm.step(&QualificationInput {
+            now_mono_ms: 1000,
+            recording_enabled: true,
+            mode: SessionRecordingMode::AutoActiveGameUse,
+            game_pkg: Some("com.mobile.legends"),
+            game_display_name: Some("MLBB"),
+            game_pid_verified: true,
+            rendering_measured: true,
+            frame_sample_count: 119,
+            cpu_runtime_delta_ticks: 27,
+            interaction: Some(&s0),
+        }),
+        QualificationAction::BufferCandidate
+    );
+    let s_later = make_snap(50_000, 1428808, true, false, Some("com.mobile.legends"));
+    assert!(matches!(
+        fsm.step(&QualificationInput {
+            now_mono_ms: 50_000,
+            recording_enabled: true,
+            mode: SessionRecordingMode::AutoActiveGameUse,
+            game_pkg: Some("com.mobile.legends"),
+            game_display_name: Some("MLBB"),
+            game_pid_verified: true,
+            rendering_measured: true,
+            frame_sample_count: 119,
+            cpu_runtime_delta_ticks: 25,
+            interaction: Some(&s_later),
+        }),
+        QualificationAction::DiscardCandidate { .. }
+    ));
+
+    // 2. NotificationShade focus MUST block qualification even when UA advances.
+    let mut fsm2 = QualificationFsm::new(QualificationConfig::default());
+    for (t, ua) in [(1000, 1000), (8000, 2000), (18_000, 3000)] {
+        let sn = make_snap(t, ua, true, false, None); // NotificationShade -> focused_pkg = None
+        let act = fsm2.step(&QualificationInput {
+            now_mono_ms: t,
+            recording_enabled: true,
+            mode: SessionRecordingMode::AutoActiveGameUse,
+            game_pkg: Some("com.mobile.legends"),
+            game_display_name: Some("MLBB"),
+            game_pid_verified: true,
+            rendering_measured: true,
+            frame_sample_count: 119,
+            cpu_runtime_delta_ticks: 40,
+            interaction: Some(&sn),
+        });
+        assert!(!matches!(act, QualificationAction::StartAutoSession { .. }));
+    }
+
+    // 3. Sustained focused + awake + unlocked + rendering + CPU + >=2 UA advances qualifies!
+    let mut fsm3 = QualificationFsm::new(QualificationConfig::default());
+    let mut started = false;
+    for (t, ua) in [(1000, 1000), (8000, 5000), (17_000, 12_000)] {
+        let sn = make_snap(t, ua, true, false, Some("com.mobile.legends"));
+        if matches!(
+            fsm3.step(&QualificationInput {
+                now_mono_ms: t,
+                recording_enabled: true,
+                mode: SessionRecordingMode::AutoActiveGameUse,
+                game_pkg: Some("com.mobile.legends"),
+                game_display_name: Some("MLBB"),
+                game_pid_verified: true,
+                rendering_measured: true,
+                frame_sample_count: 119,
+                cpu_runtime_delta_ticks: 45,
+                interaction: Some(&sn),
+            }),
+            QualificationAction::StartAutoSession { .. }
+        ) {
+            started = true;
+        }
+    }
+    assert!(started);
+    assert_eq!(fsm3.state(), QualificationState::QualifiedActive);
+
+    // 4. Manual match MUST NOT pause on frozen UA (e.g., respawn timer), ONLY on lock/bg/exit!
+    let mut fm = QualificationFsm::new(QualificationConfig::default());
+    let sn_m = make_snap(1000, 500, true, false, Some("com.mobile.legends"));
+    fm.start_manual("com.mobile.legends", "MLBB", 1000, true, true, Some(&sn_m))
+        .unwrap();
+    let sn_quiet = make_snap(40_000, 500, true, false, Some("com.mobile.legends"));
+    assert_eq!(
+        fm.step(&QualificationInput {
+            now_mono_ms: 40_000,
+            recording_enabled: true,
+            mode: SessionRecordingMode::ManualMatch,
+            game_pkg: Some("com.mobile.legends"),
+            game_display_name: Some("MLBB"),
+            game_pid_verified: true,
+            rendering_measured: true,
+            frame_sample_count: 60,
+            cpu_runtime_delta_ticks: 20,
+            interaction: Some(&sn_quiet),
+        }),
+        QualificationAction::RecordActive
+    );
+    // Lock pauses manual recording immediately.
+    let sn_lock = make_snap(42_000, 500, false, true, None);
+    assert!(matches!(
+        fm.step(&QualificationInput {
+            now_mono_ms: 42_000,
+            recording_enabled: true,
+            mode: SessionRecordingMode::ManualMatch,
+            game_pkg: Some("com.mobile.legends"),
+            game_display_name: Some("MLBB"),
+            game_pid_verified: true,
+            rendering_measured: true,
+            frame_sample_count: 60,
+            cpu_runtime_delta_ticks: 20,
+            interaction: Some(&sn_lock),
+        }),
+        QualificationAction::PauseInactive { .. }
+    ));
+
+    // 5. Bounded CandidatePreRoll respects row & byte limits.
+    let mut pr: CandidatePreRoll<u32> = CandidatePreRoll::default();
+    for i in 0..50 {
+        pr.push(i, 1000, 30, 64 * 1024);
+    }
+    assert_eq!(pr.len(), 30);
+    assert_eq!(pr.approx_bytes(), 30_000);
+    pr.clear();
+    assert!(pr.is_empty());
+}
+
+#[test]
+fn test_v410_recorder_recovery_storage_rotation_and_ipc_security() {
+    use garnet_fas::diagnostics::logger::RingLogger;
+    use garnet_fas::diagnostics::recorder::{
+        check_storage_status, parse_csv_header_schema, validate_session_id, SessionRecorder,
+        CSV_HEADER_PREFIX_20, CSV_HEADER_V322, CSV_HEADER_V323, CSV_HEADER_V410,
+    };
+
+    let tmp = std::env::temp_dir().join(format!("garnet_v410_rec_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let sess_dir = tmp.join("sessions");
+    std::fs::create_dir_all(&sess_dir).unwrap();
+
+    // Header detection across all 4 historical/current formats
+    assert_eq!(parse_csv_header_schema(CSV_HEADER_PREFIX_20), ("legacy_20", 20));
+    assert_eq!(parse_csv_header_schema(CSV_HEADER_V322), ("v3.2.2", 38));
+    assert_eq!(parse_csv_header_schema(CSV_HEADER_V323), ("v4.0.0", 41));
+    assert_eq!(parse_csv_header_schema(CSV_HEADER_V410), ("v4.1.0", 53));
+
+    // Strict session_id validation blocks traversal
+    assert!(validate_session_id("session_com_mobile_legends_1797999735117"));
+    assert!(!validate_session_id("../etc/passwd"));
+    assert!(!validate_session_id("session_foo/../bar"));
+    assert!(!validate_session_id("session_foo/bar"));
+    assert!(!validate_session_id("scorecards"));
+
+    // Orphan CSV & in_progress JSON recovery
+    let orphan_csv = sess_dir.join("session_com_mobile_legends_1000.csv");
+    std::fs::write(&orphan_csv, format!("{}\n1000,Idle,Unknown,60\n", CSV_HEADER_V322)).unwrap();
+    let rec = SessionRecorder::new(sess_dir.clone());
+    assert_eq!(rec.recover_unfinished_sessions(), 1);
+    let detail = rec.get_session_detail("session_com_mobile_legends_1000").unwrap();
+    assert_eq!(detail.status, "recovered");
+    assert_eq!(detail.samples, 1);
+    // Second recovery scan is idempotent
+    assert_eq!(rec.recover_unfinished_sessions(), 0);
+
+    // Non-destructive storage quota check blocks new recordings when full
+    let st_low = check_storage_status(&sess_dir, 100 * 1024 * 1024, 256 * 1024 * 1024, Some(10 * 1024 * 1024));
+    assert!(st_low.low_disk_space);
+    assert!(!st_low.recording_allowed);
+    assert!(st_low.warning.is_some());
+
+    // Log rotation creates .log.1 when crossing cap without truncating active lines before rotation
+    let log_path = tmp.join("garnet-fasd.log");
+    let logger = RingLogger::with_max_bytes(Some(log_path.clone()), 50, 120);
+    for i in 0..8 {
+        logger.log("INFO", "test", &format!("entry number {}", i));
+    }
+    assert!(tmp.join("garnet-fasd.log.1").exists());
+    assert!(log_path.exists());
+
+    // IPC path-traversal rejection + mode independence check
+    let mut cfg = FasConfig::default();
+    cfg.general.diagnostics_dir = tmp.to_string_lossy().to_string();
+    let shared = Arc::new(Mutex::new(SharedDaemonState {
+        config: cfg,
+        games: GamesConfig::default(),
+        config_path: tmp.join("cfg.toml"),
+        games_path: tmp.join("games.toml"),
+        snapshot: DaemonSnapshot {
+            engine_version: "4.1.0".to_string(),
+            protocol_version: PROTOCOL_VERSION,
+            timestamp_ms: 0,
+            elapsed_realtime_ms: 0,
+            device_codename: "garnet".to_string(),
+            device_model: "23122PCD1G".to_string(),
+            operating_mode: OperatingMode::MonitoringOnly,
+            profile: FasProfile::Gaming,
+            controller_state: ControllerState::Idle,
+            bottleneck: BottleneckClass::Unknown,
+            bottleneck_signals: BottleneckSignals::default(),
+            active_game: None,
+            frame: FrameMetrics::default(),
+            cpu: CpuTelemetry::default(),
+            gpu: GpuTelemetry::default(),
+            thermal: ThermalTelemetry::default(),
+            actuation: ActuationPlan::default(),
+            resource_ownership: vec![],
+            observer_status: String::new(),
+            ebpf_status: String::new(),
+            daemon_rss_kb: 0,
+            daemon_cpu_pct: 0.0,
+            daemon_affinity: None,
+            session_recording: false,
+            last_error: None,
+            observer_backend: String::new(),
+            ebpf_fallback_reason: None,
+            activation_tier: ActivationTier::MonitorOnly,
+            system_profile_mode: Default::default(),
+            active_system_profile: Default::default(),
+            disable_all_tweaks: false,
+            screen_state: Default::default(),
+            journal_summary: Default::default(),
+            macro_caps: Default::default(),
+            thermal_zone: Default::default(),
+            session_recording_mode: garnet_fas::types::SessionRecordingMode::ManualMatch,
+        },
+        hardware: HardwareCapabilitiesReport {
+            codename: "garnet".to_string(),
+            model: "23122PCD1G".to_string(),
+            android_version: "16".to_string(),
+            kernel_version: "5.10.272".to_string(),
+            is_garnet_verified: true,
+            policy0_available: false,
+            policy4_available: false,
+            uclamp_supported: false,
+            core_ctl_supported: false,
+            kgsl_available: false,
+            surfaceflinger_available: false,
+            ebpf_uprobe_prereqs: false,
+            btf_available: false,
+            selinux_mode: "Enforcing".to_string(),
+            cpu_topology: CpuTopologyInfo::default(),
+        },
+        sessions: Vec::new(),
+        scorecards: Vec::new(),
+        config_dirty: false,
+        pending_downscale_resets: Vec::new(),
+        force_restore_overrides: false,
+        active_session: Default::default(),
+        pending_manual_start_pkg: None,
+        pending_manual_stop_id: None,
+    }));
+    let r = dispatch_request(
+        IpcRequest::ReadSessionChunk {
+            session_id: "../etc/passwd".to_string(),
+            file_kind: "csv".to_string(),
+            offset: 0,
+            max_bytes: 1024,
+        },
+        &shared,
+        &logger,
+    );
+    assert!(matches!(r, IpcResponse::Err { ref code, .. } if code == "invalid_session_id"));
+
+    let r_page = dispatch_request(
+        IpcRequest::ListSessionsPaged {
+            offset: 0,
+            limit: 10,
+            before_started_ms: None,
+            before_session_id: None,
+            snapshot_max_started_ms: None,
+            snapshot_max_session_id: None,
+        },
+        &shared,
+        &logger,
+    );
+    assert!(matches!(r_page, IpcResponse::Ok { total_sessions: Some(1), .. }));
+
+    // Changing recording mode NEVER changes operating_mode or activation_tier
+    let r_mode = dispatch_request(
+        IpcRequest::SetSessionRecordingMode {
+            record_sessions: true,
+            mode: garnet_fas::types::SessionRecordingMode::AutoActiveGameUse,
+        },
+        &shared,
+        &logger,
+    );
+    assert!(matches!(r_mode, IpcResponse::Ok { .. }));
+    let g = shared.lock().unwrap();
+    assert_eq!(g.config.general.operating_mode, OperatingMode::MonitoringOnly);
+    assert_eq!(g.config.general.activation_tier, ActivationTier::MonitorOnly);
+    drop(g);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_remediation_d4_bounded_observer_shutdown_and_timeout() {
+    use garnet_fas::diagnostics::qualification::{run_command_bounded, InteractionObserver};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    // 1. Subprocess timeout kills and reaps a slow child promptly (host-safe).
+    let stop = AtomicBool::new(false);
+    let t0 = Instant::now();
+    #[cfg(windows)]
+    let res = run_command_bounded(
+        "cmd",
+        &["/C", "ping -n 6 127.0.0.1 >nul"],
+        Duration::from_millis(180),
+        4096,
+        &stop,
+    );
+    #[cfg(not(windows))]
+    let res = run_command_bounded(
+        "sh",
+        &["-c", "sleep 5"],
+        Duration::from_millis(180),
+        4096,
+        &stop,
+    );
+    assert_eq!(res, Err("timeout"));
+    assert!(t0.elapsed() < Duration::from_secs(2));
+
+    // 2. Observer failure marks state stale/unavailable and join_bounded returns promptly.
+    let obs = InteractionObserver::spawn_with_runner(
+        Box::new(|_prog, _args, _stop| Err("timeout")),
+        Duration::from_millis(40),
+        Duration::from_millis(40),
+    );
+    std::thread::sleep(Duration::from_millis(80));
+    let snap = obs.try_read().unwrap();
+    assert_eq!(snap.power_observed_at_mono_ms, 0);
+    assert_eq!(snap.window_observed_at_mono_ms, 0);
+    assert_eq!(snap.last_error.as_deref(), Some("timeout"));
+    let t_join = Instant::now();
+    assert!(obs.join_bounded(Duration::from_millis(500)));
+    assert!(t_join.elapsed() < Duration::from_millis(500));
+
+    // 3. Even if a fake runner ignores stop longer than timeout, join_bounded never hangs.
+    let stall_flag = Arc::new(AtomicBool::new(false));
+    let stall_bg = Arc::clone(&stall_flag);
+    let stalled_obs = InteractionObserver::spawn_with_runner(
+        Box::new(move |_prog, _args, _stop| {
+            std::thread::sleep(Duration::from_millis(400));
+            stall_bg.store(true, Ordering::Relaxed);
+            Ok(String::new())
+        }),
+        Duration::from_millis(50),
+        Duration::from_millis(50),
+    );
+    std::thread::sleep(Duration::from_millis(40));
+    let t_s = Instant::now();
+    let joined = stalled_obs.join_bounded(Duration::from_millis(120));
+    assert!(!joined);
+    assert!(t_s.elapsed() < Duration::from_millis(350));
+}
+
+#[test]
+fn test_remediation_d5_clock_reset_recovers_automatically() {
+    use garnet_fas::diagnostics::qualification::{
+        InteractionSnapshot, QualificationAction, QualificationConfig, QualificationFsm,
+        QualificationInput,
+    };
+    use garnet_fas::types::SessionRecordingMode;
+
+    let mut cfg = QualificationConfig::default();
+    cfg.qualify_duration_ms = 2_000;
+    cfg.qualify_min_advances = 2;
+    let mut fsm = QualificationFsm::new(cfg);
+
+    let make_snap = |now: u64, ua: u64, epoch: u64, regressed: bool| InteractionSnapshot {
+        observed_at_mono_ms: now,
+        power_observed_at_mono_ms: now,
+        window_observed_at_mono_ms: now,
+        last_user_activity_ms: Some(ua),
+        wakefulness_awake: Some(true),
+        keyguard_showing: Some(false),
+        focused_pkg: Some("com.mobile.legends".to_string()),
+        focused_window: Some("com.mobile.legends/Activity".to_string()),
+        clock_reset_epoch: epoch,
+        clock_reset_detected: regressed,
+        last_error: None,
+    };
+    let step = |fsm: &mut QualificationFsm, now: u64, snap: &InteractionSnapshot| {
+        fsm.step(&QualificationInput {
+            now_mono_ms: now,
+            recording_enabled: true,
+            mode: SessionRecordingMode::AutoActiveGameUse,
+            game_pkg: Some("com.mobile.legends"),
+            game_display_name: Some("MLBB"),
+            game_pid_verified: true,
+            rendering_measured: true,
+            frame_sample_count: 16,
+            cpu_runtime_delta_ticks: 100,
+            interaction: Some(snap),
+        })
+    };
+
+    // Baseline + 1 advance before reset
+    assert_eq!(step(&mut fsm, 1000, &make_snap(1000, 50_000, 0, false)), QualificationAction::BufferCandidate);
+    assert_eq!(step(&mut fsm, 2000, &make_snap(2000, 51_000, 0, false)), QualificationAction::BufferCandidate);
+    assert_eq!(fsm.ua_advance_count(), 1);
+
+    // Regression (clock_reset_epoch increments to 1): must clear count, NOT count as advance.
+    assert_eq!(step(&mut fsm, 3000, &make_snap(3000, 1_000, 1, true)), QualificationAction::BufferCandidate);
+    assert_eq!(fsm.ua_advance_count(), 0);
+
+    // Fresh advancing timestamps AFTER reset recover automatically without daemon restart!
+    assert_eq!(step(&mut fsm, 4000, &make_snap(4000, 2_000, 1, false)), QualificationAction::BufferCandidate);
+    assert_eq!(fsm.ua_advance_count(), 1);
+    let final_action = step(&mut fsm, 5000, &make_snap(5000, 3_000, 1, false));
+    assert!(matches!(final_action, QualificationAction::StartAutoSession { .. }));
+}
+
+#[test]
+fn test_remediation_d6_manual_pending_conflict_and_stop_semantics() {
+    use garnet_fas::diagnostics::logger::RingLogger;
+    use garnet_fas::ipc::protocol::{ActiveSessionStatus, IpcRequest, IpcResponse, PROTOCOL_VERSION};
+    use garnet_fas::ipc::server::{dispatch_request, SharedDaemonState};
+    use garnet_fas::types::SessionRecordingMode;
+    use std::sync::{Arc, Mutex};
+
+    let tmp = std::env::temp_dir().join(format!("garnet_d6_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let logger = RingLogger::new(None, 20);
+    let mut games = GamesConfig::default();
+    games.games.push(GameProfileEntry {
+        package: "com.mobile.legends".to_string(),
+        display_name: "MLBB".to_string(),
+        enabled: true,
+        target_fps: 120,
+        profile: FasProfile::Competitive,
+        monitoring_only: true,
+        renderer_hint: String::new(),
+        critical_threads: vec![],
+        last_benchmark_avg_fps: 0.0,
+        last_benchmark_1pct_low: 0.0,
+        gl_driver: Default::default(),
+        lite_mode: false,
+        dnd_during_game: false,
+        display_refresh_override_hz: None,
+        gamemanager_downscale: None,
+    });
+    let mut cfg = FasConfig::default();
+    cfg.general.diagnostics_dir = tmp.to_string_lossy().to_string();
+    let shared = Arc::new(Mutex::new(SharedDaemonState {
+        config: cfg,
+        games,
+        config_path: tmp.join("cfg.toml"),
+        games_path: tmp.join("games.toml"),
+        snapshot: DaemonSnapshot {
+            engine_version: "4.1.0".to_string(),
+            protocol_version: PROTOCOL_VERSION,
+            timestamp_ms: 0,
+            elapsed_realtime_ms: 0,
+            device_codename: "garnet".to_string(),
+            device_model: "23122PCD1G".to_string(),
+            operating_mode: OperatingMode::MonitoringOnly,
+            profile: FasProfile::Gaming,
+            controller_state: ControllerState::Idle,
+            bottleneck: BottleneckClass::Unknown,
+            bottleneck_signals: BottleneckSignals::default(),
+            active_game: None,
+            frame: FrameMetrics::default(),
+            cpu: CpuTelemetry::default(),
+            gpu: GpuTelemetry::default(),
+            thermal: ThermalTelemetry::default(),
+            actuation: ActuationPlan::default(),
+            resource_ownership: vec![],
+            observer_status: String::new(),
+            ebpf_status: String::new(),
+            daemon_rss_kb: 0,
+            daemon_cpu_pct: 0.0,
+            daemon_affinity: None,
+            session_recording: false,
+            last_error: None,
+            observer_backend: String::new(),
+            ebpf_fallback_reason: None,
+            activation_tier: ActivationTier::MonitorOnly,
+            system_profile_mode: Default::default(),
+            active_system_profile: Default::default(),
+            disable_all_tweaks: false,
+            screen_state: Default::default(),
+            journal_summary: Default::default(),
+            macro_caps: Default::default(),
+            thermal_zone: Default::default(),
+            session_recording_mode: SessionRecordingMode::ManualMatch,
+        },
+        hardware: HardwareCapabilitiesReport {
+            codename: "garnet".to_string(),
+            model: "23122PCD1G".to_string(),
+            android_version: "16".to_string(),
+            kernel_version: "5.10.272".to_string(),
+            is_garnet_verified: true,
+            policy0_available: false,
+            policy4_available: false,
+            uclamp_supported: false,
+            core_ctl_supported: false,
+            kgsl_available: false,
+            surfaceflinger_available: false,
+            ebpf_uprobe_prereqs: false,
+            btf_available: false,
+            selinux_mode: "Enforcing".to_string(),
+            cpu_topology: CpuTopologyInfo::default(),
+        },
+        sessions: Vec::new(),
+        scorecards: Vec::new(),
+        config_dirty: false,
+        pending_downscale_resets: Vec::new(),
+        force_restore_overrides: false,
+        active_session: ActiveSessionStatus::default(),
+        pending_manual_start_pkg: None,
+        pending_manual_stop_id: None,
+    }));
+
+    // 1. First start returns manual_start_pending (NOT active yet).
+    let s1 = dispatch_request(
+        IpcRequest::StartManualSession { package: "com.mobile.legends".to_string() },
+        &shared,
+        &logger,
+    );
+    assert!(matches!(s1, IpcResponse::Ok { message: Some(ref m), .. } if m == "manual_start_pending"));
+
+    // 2. Duplicate/conflicting start while pending is rejected safely (does not overwrite).
+    let s2 = dispatch_request(
+        IpcRequest::StartManualSession { package: "com.mobile.legends".to_string() },
+        &shared,
+        &logger,
+    );
+    assert!(matches!(s2, IpcResponse::Err { ref code, .. } if code == "start_already_pending"));
+
+    // 3. Stop when idle is idempotent OK ("already_stopped").
+    let st_idle = dispatch_request(IpcRequest::StopManualSession { session_id: None }, &shared, &logger);
+    assert!(matches!(st_idle, IpcResponse::Ok { message: Some(ref m), .. } if m == "already_stopped"));
+
+    // 4. Stop against an automatic session is rejected explicitly.
+    {
+        let mut g = shared.lock().unwrap();
+        g.pending_manual_start_pkg = None;
+        g.active_session.session_id = Some("session_com_mobile_legends_555".to_string());
+        g.active_session.qualification_source = Some("active_game_use_auto".to_string());
+        g.active_session.state = "recording_auto".to_string();
+    }
+    let st_auto = dispatch_request(IpcRequest::StopManualSession { session_id: None }, &shared, &logger);
+    assert!(matches!(st_auto, IpcResponse::Err { ref code, .. } if code == "not_manual_session"));
+
+    // 5. Stop on manual session returns manual_stop_pending, duplicate returns already_stopping.
+    {
+        let mut g = shared.lock().unwrap();
+        g.active_session.qualification_source = Some("user_declared_match".to_string());
+        g.active_session.state = "recording_manual".to_string();
+    }
+    let st_m1 = dispatch_request(IpcRequest::StopManualSession { session_id: None }, &shared, &logger);
+    assert!(matches!(st_m1, IpcResponse::Ok { message: Some(ref m), .. } if m == "manual_stop_pending"));
+    let st_m2 = dispatch_request(IpcRequest::StopManualSession { session_id: None }, &shared, &logger);
+    assert!(matches!(st_m2, IpcResponse::Ok { message: Some(ref m), .. } if m == "already_stopping"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_final_d3_cursor_pagination_snapshot_and_ties() {
+    use garnet_fas::diagnostics::recorder::{SessionRecorder, SessionSummary};
+    use std::collections::HashSet;
+
+    let tmp = std::env::temp_dir().join(format!("garnet_final_d3_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let sess_dir = tmp.join("sessions");
+    std::fs::create_dir_all(&sess_dir).unwrap();
+    let rec = SessionRecorder::new(sess_dir.clone());
+
+    // Empty history
+    let (p0, t0, m0, bt0, bs0) = rec.list_sessions_cursor(0, 50, None, None);
+    assert!(p0.is_empty());
+    assert_eq!(t0, 0);
+    assert!(!m0);
+    assert!(bt0.is_none() && bs0.is_none());
+
+    let write_sess = |id: &str, started_ms: u64| {
+        let sum = SessionSummary {
+            session_id: id.to_string(),
+            package: "com.mobile.legends".to_string(),
+            display_name: "MLBB".to_string(),
+            started_ms,
+            ended_ms: started_ms + 1000,
+            samples: 1,
+            avg_fps: 120.0,
+            low_1pct_fps: 100.0,
+            p95_frame_time_ms: 8.5,
+            p99_frame_time_ms: 9.0,
+            max_cpu_c: 60.0,
+            max_gpu_c: 55.0,
+            mode: "monitoring_only".to_string(),
+            profile: "competitive".to_string(),
+            csv_path: sess_dir.join(format!("{}.csv", id)).to_string_lossy().to_string(),
+            intervals_path: None,
+            schema_version: 0,
+            status: "legacy".to_string(),
+            completion_reason: String::new(),
+            recording_mode: "legacy_foreground".to_string(),
+            qualification_source: "legacy_unverified".to_string(),
+            active_duration_s: 0.0,
+            inactive_duration_s: 0.0,
+            unobserved_duration_s: 0.0,
+            wall_duration_s: 1.0,
+            dropped_rows: 0,
+            engine_version: String::new(),
+            android_version: String::new(),
+            kernel_version: String::new(),
+            config_schema_version: 0,
+            activation_tier: String::new(),
+            effective_mode: String::new(),
+            observer_backend: String::new(),
+        };
+        std::fs::write(
+            sess_dir.join(format!("{}.json", id)),
+            serde_json::to_string(&sum).unwrap(),
+        )
+        .unwrap();
+    };
+
+    // Create 67 sessions including 3 tied at started_ms = 5000 (deterministic session_id DESC order).
+    let mut original_ids = HashSet::new();
+    for i in 1..=64u64 {
+        let id = format!("session_com_mobile_legends_{:05}", i);
+        write_sess(&id, i * 100);
+        original_ids.insert(id);
+    }
+    for suffix in ["a", "b", "c"] {
+        let id = format!("session_tie_{}", suffix);
+        write_sess(&id, 5000);
+        original_ids.insert(id);
+    }
+    assert_eq!(original_ids.len(), 67);
+
+    // Page 1 establishes snapshot boundary.
+    let (p1, total1, more1, max_ts, max_sid) = rec.list_sessions_cursor(0, 50, None, None);
+    assert_eq!(p1.len(), 50);
+    assert_eq!(total1, 67);
+    assert!(more1);
+    let max_ts = max_ts.unwrap();
+    let max_sid = max_sid.unwrap();
+
+    // Concurrent prepend: insert 2 NEW newest sessions AFTER page 1.
+    write_sess("session_com_mobile_legends_99998", 99_998);
+    write_sess("session_com_mobile_legends_99999", 99_999);
+
+    // Page 2 uses snapshot boundary + cursor from last item of page 1.
+    let last1 = p1.last().unwrap();
+    let (p2, total2, more2, _, _) = rec.list_sessions_cursor(
+        0,
+        50,
+        Some((max_ts, max_sid.as_str())),
+        Some((last1.started_ms, last1.session_id.as_str())),
+    );
+    assert_eq!(p2.len(), 17);
+    assert_eq!(total2, 67);
+    assert!(!more2);
+
+    let combined: Vec<SessionSummary> = p1.into_iter().chain(p2).collect();
+    let got_ids: HashSet<String> = combined.iter().map(|s| s.session_id.clone()).collect();
+    assert_eq!(combined.len(), 67);
+    assert_eq!(got_ids, original_ids);
+    assert!(!got_ids.contains("session_com_mobile_legends_99998"));
+    assert!(!got_ids.contains("session_com_mobile_legends_99999"));
+
+    // Verify deterministic tie-breaker order: session_tie_c > b > a > session_com_mobile_legends_00050.
+    let tie_order: Vec<&str> = combined
+        .iter()
+        .filter(|s| s.started_ms == 5000)
+        .map(|s| s.session_id.as_str())
+        .collect();
+    assert_eq!(
+        tie_order,
+        vec![
+            "session_tie_c",
+            "session_tie_b",
+            "session_tie_a",
+            "session_com_mobile_legends_00050"
+        ]
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_final_d4_output_cap_stop_signal_and_grandchild_stdout() {
+    use garnet_fas::diagnostics::qualification::run_command_bounded;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let stop = AtomicBool::new(false);
+
+    // 1. Normal small stdout succeeds.
+    #[cfg(windows)]
+    let ok = run_command_bounded("cmd", &["/C", "echo hello_garnet"], Duration::from_secs(2), 1024, &stop);
+    #[cfg(not(windows))]
+    let ok = run_command_bounded("sh", &["-c", "echo hello_garnet"], Duration::from_secs(2), 1024, &stop);
+    assert!(ok.unwrap().contains("hello_garnet"));
+
+    // 2. Output exceeding cap is truncated cleanly to max_bytes.
+    #[cfg(windows)]
+    let big = run_command_bounded(
+        "cmd",
+        &["/C", "for /L %i in (1,1,200) do @echo 0123456789abcdef"],
+        Duration::from_secs(3),
+        128,
+        &stop,
+    );
+    #[cfg(not(windows))]
+    let big = run_command_bounded(
+        "sh",
+        &["-c", "seq 1 200 | sed 's/.*/0123456789abcdef/'"],
+        Duration::from_secs(3),
+        128,
+        &stop,
+    );
+    assert_eq!(big.unwrap().len(), 128);
+
+    // 3. Shutdown signal interrupts an active slow subprocess promptly.
+    let stop_sig = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop_sig);
+    let flipper = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(120));
+        stop_bg.store(true, Ordering::Relaxed);
+    });
+    let t_stop = Instant::now();
+    #[cfg(windows)]
+    let stopped = run_command_bounded(
+        "cmd",
+        &["/C", "ping -n 6 127.0.0.1 >nul"],
+        Duration::from_secs(5),
+        1024,
+        &stop_sig,
+    );
+    #[cfg(not(windows))]
+    let stopped = run_command_bounded(
+        "sh",
+        &["-c", "sleep 5"],
+        Duration::from_secs(5),
+        1024,
+        &stop_sig,
+    );
+    flipper.join().unwrap();
+    assert_eq!(stopped, Err("stopped"));
+    assert!(t_stop.elapsed() < Duration::from_secs(2));
+
+    // 4. Grandchild inherits stdout while direct child exits immediately: MUST NOT hang!
+    let t_gc = Instant::now();
+    #[cfg(windows)]
+    let _gc = run_command_bounded(
+        "cmd",
+        &["/C", "start /B ping -n 3 127.0.0.1 >nul & exit /b 0"],
+        Duration::from_secs(2),
+        1024,
+        &stop,
+    );
+    #[cfg(not(windows))]
+    let _gc = run_command_bounded(
+        "sh",
+        &["-c", "sleep 5 & exit 0"],
+        Duration::from_secs(2),
+        1024,
+        &stop,
+    );
+    assert!(t_gc.elapsed() < Duration::from_millis(1500));
+}
+
+#[test]
+fn test_d4_hardening_fcntl_and_waitid_ordering() {
+    use garnet_fas::diagnostics::qualification::{
+        configure_nonblocking_with, run_bounded_unix_loop,
+    };
+    use std::cell::RefCell;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    const O_NONBLOCK: i32 = 0o4000;
+
+    // 1. configure_nonblocking_with preserves existing flags and handles F_GETFL / F_SETFL errors.
+    let mut captured_flags = 0;
+    assert_eq!(
+        configure_nonblocking_with(
+            O_NONBLOCK,
+            || 0o2,
+            |next| {
+                captured_flags = next;
+                0
+            },
+        ),
+        Ok(())
+    );
+    assert_eq!(captured_flags, 0o2 | O_NONBLOCK);
+
+    let mut set_called = false;
+    assert_eq!(
+        configure_nonblocking_with(
+            O_NONBLOCK,
+            || -1,
+            |_| {
+                set_called = true;
+                0
+            },
+        ),
+        Err("fcntl_getfl_failed")
+    );
+    assert!(!set_called);
+
+    assert_eq!(
+        configure_nonblocking_with(O_NONBLOCK, || 0o2, |_| -1),
+        Err("fcntl_setfl_failed")
+    );
+
+    // 2. Normal exit: drain -> kill_group (WHILE leader unreaped!) -> reap exactly once.
+    let stop = AtomicBool::new(false);
+    let trace = RefCell::new(Vec::<&'static str>::new());
+    let mut reap_count = 0usize;
+    let res_ok = run_bounded_unix_loop(
+        Duration::from_secs(1),
+        &stop,
+        || Ok(()),
+        || trace.borrow_mut().push("drain"),
+        || {
+            trace.borrow_mut().push("poll_nowait");
+            Ok(true)
+        },
+        || trace.borrow_mut().push("kill_group"),
+        || trace.borrow_mut().push("kill_child"),
+        || {
+            trace.borrow_mut().push("reap");
+            reap_count += 1;
+            Ok(true)
+        },
+    );
+    assert_eq!(res_ok, Ok(()));
+    assert_eq!(reap_count, 1);
+    assert_eq!(
+        *trace.borrow(),
+        vec!["drain", "poll_nowait", "drain", "kill_group", "reap"]
+    );
+
+    // 3. Nonzero exit still cleans up process group before single reap.
+    let trace_nz = RefCell::new(Vec::<&'static str>::new());
+    let res_nz = run_bounded_unix_loop(
+        Duration::from_secs(1),
+        &stop,
+        || Ok(()),
+        || {},
+        || Ok(true),
+        || trace_nz.borrow_mut().push("kill_group"),
+        || trace_nz.borrow_mut().push("kill_child"),
+        || {
+            trace_nz.borrow_mut().push("reap");
+            Ok(false)
+        },
+    );
+    assert_eq!(res_nz, Err("nonzero_exit"));
+    assert_eq!(*trace_nz.borrow(), vec!["kill_group", "reap"]);
+
+    // 4. Timeout cleans up group -> kills child -> reaps once.
+    let trace_to = RefCell::new(Vec::<&'static str>::new());
+    let res_to = run_bounded_unix_loop(
+        Duration::from_millis(25),
+        &stop,
+        || Ok(()),
+        || {},
+        || Ok(false),
+        || trace_to.borrow_mut().push("kill_group"),
+        || trace_to.borrow_mut().push("kill_child"),
+        || {
+            trace_to.borrow_mut().push("reap");
+            Ok(false)
+        },
+    );
+    assert_eq!(res_to, Err("timeout"));
+    assert_eq!(*trace_to.borrow(), vec!["kill_group", "kill_child", "reap"]);
+
+    // 5. Stop signal cleans up group -> kills child -> reaps once.
+    let stop_now = AtomicBool::new(true);
+    let trace_st = RefCell::new(Vec::<&'static str>::new());
+    let res_st = run_bounded_unix_loop(
+        Duration::from_secs(1),
+        &stop_now,
+        || Ok(()),
+        || {},
+        || Ok(false),
+        || trace_st.borrow_mut().push("kill_group"),
+        || trace_st.borrow_mut().push("kill_child"),
+        || {
+            trace_st.borrow_mut().push("reap");
+            Ok(false)
+        },
+    );
+    assert_eq!(res_st, Err("stopped"));
+    assert_eq!(*trace_st.borrow(), vec!["kill_group", "kill_child", "reap"]);
+
+    // 6. fcntl F_GETFL and F_SETFL failures: ZERO reads (no blocking fallback!), group killed & reaped.
+    for err_code in ["fcntl_getfl_failed", "fcntl_setfl_failed"] {
+        let trace_fc = RefCell::new(Vec::<&'static str>::new());
+        let res_fc = run_bounded_unix_loop(
+            Duration::from_secs(1),
+            &stop,
+            || Err(err_code),
+            || trace_fc.borrow_mut().push("drain"),
+            || Ok(false),
+            || trace_fc.borrow_mut().push("kill_group"),
+            || trace_fc.borrow_mut().push("kill_child"),
+            || {
+                trace_fc.borrow_mut().push("reap");
+                Ok(false)
+            },
+        );
+        assert_eq!(res_fc, Err(err_code));
+        assert_eq!(*trace_fc.borrow(), vec!["kill_group", "kill_child", "reap"]);
+    }
+
+    // 7. waitid error cleans up group -> kills child -> reaps once.
+    let trace_we = RefCell::new(Vec::<&'static str>::new());
+    let res_we = run_bounded_unix_loop(
+        Duration::from_secs(1),
+        &stop,
+        || Ok(()),
+        || {},
+        || Err(()),
+        || trace_we.borrow_mut().push("kill_group"),
+        || trace_we.borrow_mut().push("kill_child"),
+        || {
+            trace_we.borrow_mut().push("reap");
+            Ok(false)
+        },
+    );
+    assert_eq!(res_we, Err("wait_failed"));
+    assert_eq!(*trace_we.borrow(), vec!["kill_group", "kill_child", "reap"]);
 }

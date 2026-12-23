@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# Garnet FAS v3.2.0 — Late Start Service Script & Same-Boot Crash Supervisor (KernelSU Next)
+# Garnet FAS v4.1.0 — Late Start Service Script & Same-Boot Crash Supervisor (KernelSU Next)
 
 MODDIR="${0%/*}"
 DATA_DIR="/data/adb/garnet-fas"
@@ -120,6 +120,10 @@ ensure_manager_apk() {
 
 ensure_manager_apk
 
+HAD_EXISTING_CFG=0
+[ -f "$CFG" ] && HAD_EXISTING_CFG=1
+HAD_EXISTING_GAMES=0
+[ -f "$GAMES" ] && HAD_EXISTING_GAMES=1
 [ ! -f "$CFG" ] && cp "$MODDIR/config/garnet-fas.toml" "$CFG"
 [ ! -f "$GAMES" ] && cp "$MODDIR/config/games.toml" "$GAMES"
 
@@ -149,13 +153,39 @@ if [ -f "$RUN_DIR/garnet-fasd.pid" ]; then
     if is_matching_pid "$OLD_PID" "garnet-fasd"; then
         echo "1" > "$INTENTIONAL_STOP"
         kill -TERM "$OLD_PID" 2>/dev/null
-        sleep 1
+        WAIT_TRY=0
+        while is_matching_pid "$OLD_PID" "garnet-fasd" && [ "$WAIT_TRY" -lt 5 ]; do
+            sleep 1
+            WAIT_TRY=$((WAIT_TRY + 1))
+        done
+        if is_matching_pid "$OLD_PID" "garnet-fasd"; then
+            echo "prior_daemon_exit_timeout:$OLD_PID" > "$ERROR_SAFE_FLAG"
+            rm -rf "$SUPERVISOR_LOCK_DIR"
+            sed -i "s/^description=.*/description=[ErrorSafeMode] Prior daemon PID $OLD_PID did not exit; startup halted./" "$MODDIR/module.prop"
+            exit 1
+        fi
+    fi
+fi
+
+# Run idempotent legacy config migration strictly AFTER prior daemon exit and BEFORE launch.
+# Fail closed: never launch v4.1.0 with an unmigrated configuration if migration fails.
+if [ "$HAD_EXISTING_CFG" -eq 1 ] || [ "$HAD_EXISTING_GAMES" -eq 1 ]; then
+    if ! "$BIN" --merge-config \
+        --config "$CFG" \
+        --games "$GAMES" \
+        --defaults-config "$MODDIR/config/garnet-fas.toml" \
+        --defaults-games "$MODDIR/config/games.toml" >>"$LOG_DIR/recovery.log" 2>&1; then
+        echo "config_migration_failed" > "$ERROR_SAFE_FLAG"
+        rm -rf "$SUPERVISOR_LOCK_DIR"
+        sed -i "s/^description=.*/description=[ErrorSafeMode] Config migration failed; daemon launch halted./" "$MODDIR/module.prop"
+        exit 1
     fi
 fi
 
 # Run idempotent crash-consistent recovery before starting daemon on boot
 if ! "$BIN" --restore-backup --journal-path "$JOURNAL_PATH" --backup-path "$LEGACY_BACKUP" >>"$LOG_DIR/recovery.log" 2>&1; then
     echo "boot_recovery_failed" > "$ERROR_SAFE_FLAG"
+    rm -rf "$SUPERVISOR_LOCK_DIR"
     sed -i "s/^description=.*/description=[ErrorSafeMode] Boot journal recovery failed; actuation halted./" "$MODDIR/module.prop"
     exit 1
 fi

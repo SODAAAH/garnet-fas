@@ -48,6 +48,48 @@ enum class ThermalStage {
 }
 
 @Serializable
+enum class SensorFreshnessState {
+    @SerialName("observing") OBSERVING,
+    @SerialName("fresh") FRESH,
+    @SerialName("estimated") ESTIMATED,
+    @SerialName("stale") STALE,
+    @SerialName("unavailable") UNAVAILABLE
+}
+
+@Serializable
+enum class ThermalSupervisorState {
+    @SerialName("observing") OBSERVING,
+    @SerialName("normal") NORMAL,
+    @SerialName("warning") WARNING,
+    @SerialName("stale_hold") STALE_HOLD,
+    @SerialName("emergency_brake") EMERGENCY_BRAKE
+}
+
+@Serializable
+enum class SessionRecordingMode {
+    @SerialName("disabled") DISABLED,
+    @SerialName("manual_match") MANUAL_MATCH,
+    @SerialName("auto_active_game_use") AUTO_ACTIVE_GAME_USE
+}
+
+@Serializable
+enum class SceneState {
+    @SerialName("unknown") UNKNOWN,
+    @SerialName("transitioning") TRANSITIONING,
+    @SerialName("active_gameplay") ACTIVE_GAMEPLAY
+}
+
+@Serializable
+data class DomainFreshnessTelemetry(
+    val domain: String = "",
+    val last_valid_ms: Long? = null,
+    val age_ms: Long? = null,
+    val consecutive_failures: Int = 0,
+    val state: SensorFreshnessState = SensorFreshnessState.UNAVAILABLE,
+    val unchanged_120s_diagnostic: Boolean = false
+)
+
+@Serializable
 enum class ThermalZone {
     @SerialName("normal") NORMAL,
     @SerialName("thermal_guard") THERMAL_GUARD,
@@ -247,14 +289,12 @@ data class FrameMetrics(
     val static_screen: Boolean = false,
     val observer_backend: String = "",
     val ebpf_fallback_reason: String? = null,
-    val activation_tier: ActivationTier = ActivationTier.MONITOR_ONLY,
-    val system_profile_mode: SystemProfileMode = SystemProfileMode.AUTO,
-    val active_system_profile: SystemProfileMode = SystemProfileMode.AUTO,
-    val disable_all_tweaks: Boolean = false,
-    val screen_state: ScreenState = ScreenState.UNKNOWN,
-    val journal_summary: JournalSummary = JournalSummary(),
-    val macro_caps: MacroCapabilities = MacroCapabilities(),
-    val thermal_zone: ThermalZone = ThermalZone.NORMAL
+    val scene_state: SceneState = SceneState.UNKNOWN,
+    val dropped_events_cumulative: Long = 0,
+    val dropped_events_interval_delta: Long = 0,
+    val batch_incomplete: Boolean = false,
+    val excluded_gap_count: Long = 0,
+    val excluded_gap_total_ms: Double = 0.0
 )
 
 @Serializable
@@ -289,7 +329,16 @@ data class CpuTelemetry(
     val per_core_khz: List<Long> = emptyList(),
     val little_governor: String = "",
     val big_governor: String = "",
-    val topology: CpuTopologyInfo = CpuTopologyInfo()
+    val topology: CpuTopologyInfo = CpuTopologyInfo(),
+    val verified_game_thread_runtime_delta_ticks: Long = 0,
+    val schedstat_available: Boolean = false,
+    val schedstat_wait_delta_ns: Long = 0,
+    val schedstat_run_delta_ns: Long = 0,
+    val psi_available: Boolean = false,
+    val psi_cpu_some_delta_us: Long = 0,
+    val tier1_little_core_streak: Int = 0,
+    val tier1_little_core_sustained: Boolean = false,
+    val pressure_evidence_populated: Boolean = false
 )
 
 @Serializable
@@ -326,7 +375,7 @@ data class ThermalTelemetry(
     val thermal_throttling_active: Boolean = false,
     val active_cooling_reasons: List<String> = emptyList(),
     val vendor_cap_reasons: List<String> = emptyList(),
-    val sensor_confidence: MetricConfidence = MetricConfidence.MEASURED,
+    val sensor_confidence: MetricConfidence = MetricConfidence.UNAVAILABLE,
     val invalid_sensor_count: Int = 0,
     val missing_critical_domains: List<String> = emptyList(),
     val thermal_taper_scale: Double = 1.0,
@@ -337,7 +386,18 @@ data class ThermalTelemetry(
     val battery_power_dir: BatteryPowerDirection = BatteryPowerDirection.UNAVAILABLE,
     val thermal_stage: ThermalStage = ThermalStage.NOMINAL,
     val stage2_supported: Boolean = false,
-    val stale_sensor_count: Int = 0
+    val stale_sensor_count: Int = 0,
+    val supervisor_state: ThermalSupervisorState = ThermalSupervisorState.OBSERVING,
+    val startup_grace_active: Boolean = false,
+    val emergency_brake_active: Boolean = false,
+    val emergency_reasons: List<String> = emptyList(),
+    val warning_domains: List<String> = emptyList(),
+    val stale_domains: List<String> = emptyList(),
+    val unavailable_domains: List<String> = emptyList(),
+    val release_blockers: List<String> = emptyList(),
+    val domain_freshness: List<DomainFreshnessTelemetry> = emptyList(),
+    val optional_dplus_blocked: Boolean = true,
+    val boost_escalation_frozen: Boolean = true
 )
 
 @Serializable
@@ -389,7 +449,11 @@ data class ActuationPlan(
     val tdp_conservation_active: Boolean = false,
     val control_mode: ControlLawMode = ControlLawMode.ADPF_PID,
     val thermal_zone: ThermalZone = ThermalZone.NORMAL,
-    val thermal_guard_blockers: List<String> = emptyList()
+    val thermal_guard_blockers: List<String> = emptyList(),
+    val thermal_supervisor_state: ThermalSupervisorState = ThermalSupervisorState.OBSERVING,
+    val emergency_brake_active: Boolean = false,
+    val optional_dplus_blocked: Boolean = true,
+    val boost_escalation_frozen: Boolean = true
 )
 
 @Serializable
@@ -438,7 +502,8 @@ data class DaemonSnapshot(
     val screen_state: ScreenState = ScreenState.UNKNOWN,
     val journal_summary: JournalSummary = JournalSummary(),
     val macro_caps: MacroCapabilities = MacroCapabilities(),
-    val thermal_zone: ThermalZone = ThermalZone.NORMAL
+    val thermal_zone: ThermalZone = ThermalZone.NORMAL,
+    val session_recording_mode: SessionRecordingMode = SessionRecordingMode.MANUAL_MATCH
 )
 
 @Serializable
@@ -472,6 +537,7 @@ data class GeneralConfig(
     val ipc_token_path: String = "",
     val diagnostics_dir: String = "",
     val record_sessions: Boolean = true,
+    val session_recording_mode: SessionRecordingMode = SessionRecordingMode.MANUAL_MATCH,
     val daemon_little_affinity: Boolean = false,
     val daemon_nice_10: Boolean = false,
     val control_mode: ControlLawMode = ControlLawMode.ADPF_PID,
@@ -534,7 +600,157 @@ data class SessionSummary(
     val mode: String,
     val profile: String,
     val csv_path: String,
-    val intervals_path: String? = null
+    val intervals_path: String? = null,
+    // Additive v4.1.0 metadata (safe defaults for pre-v4.1.0 JSON records).
+    val schema_version: Int = 0,
+    val status: String = "",
+    val completion_reason: String = "",
+    val recording_mode: String = "",
+    val qualification_source: String = "",
+    val active_duration_s: Double = 0.0,
+    val inactive_duration_s: Double = 0.0,
+    val unobserved_duration_s: Double = 0.0,
+    val wall_duration_s: Double = 0.0,
+    val dropped_rows: Long = 0,
+    val engine_version: String = "",
+    val android_version: String = "",
+    val kernel_version: String = "",
+    val config_schema_version: Int = 0,
+    val activation_tier: String = "",
+    val effective_mode: String = "",
+    val observer_backend: String = ""
+) {
+    val isLegacy: Boolean
+        get() = qualification_source == "legacy_unverified" ||
+            (schema_version < 410 && qualification_source.isBlank())
+
+    val durationSeconds: Long
+        get() = when {
+            wall_duration_s > 0.0 -> wall_duration_s.toLong()
+            ended_ms > started_ms -> (ended_ms - started_ms) / 1000L
+            else -> 0L
+        }
+
+    val statusLabel: String
+        get() = when (status) {
+            "in_progress" -> "Recording"
+            "recovered" -> "Recovered"
+            "interrupted" -> "Interrupted"
+            "completed" -> "Completed"
+            "legacy" -> "Legacy"
+            else -> status.ifBlank { if (isLegacy) "Legacy" else "Completed" }
+        }
+
+    val recordingModeLabel: String
+        get() = when (qualification_source) {
+            "user_declared_match" -> "User-Declared Match"
+            "active_game_use_auto" -> "Active Game Use (Auto-Qualified)"
+            "legacy_unverified", "" -> "Legacy — foreground-triggered; gameplay not verified"
+            else -> "Unknown ($qualification_source)"
+        }
+
+    val badgeLabel: String
+        get() = when {
+            status == "in_progress" -> "Recording"
+            status == "recovered" -> "Recovered"
+            status == "interrupted" -> "Interrupted"
+            isLegacy -> "Legacy — foreground-triggered; gameplay not verified"
+            qualification_source == "user_declared_match" -> "User-Declared Match"
+            qualification_source == "active_game_use_auto" -> "Active Game Use (Auto-Qualified)"
+            else -> "Completed (${qualification_source.ifBlank { "unknown" }})"
+        }
+
+    /**
+     * Compact unique identifier suffix (last 10 characters of session_id, prefixed with ellipsis
+     * when truncated) for narrow History list cards. Never modifies the underlying session_id.
+     */
+    fun shortIdSuffix(maxChars: Int = 10): String {
+        val trimmed = session_id.trim()
+        val take = maxChars.coerceAtLeast(1)
+        return when {
+            trimmed.isEmpty() -> "Unknown"
+            trimmed.length <= take -> trimmed
+            else -> "…${trimmed.takeLast(take)}"
+        }
+    }
+}
+
+@Serializable
+data class ActiveSessionStatus(
+    val state: String = "idle",
+    val recording_mode: SessionRecordingMode = SessionRecordingMode.MANUAL_MATCH,
+    val record_sessions: Boolean = true,
+    val qualification_source: String? = null,
+    val session_id: String? = null,
+    @SerialName("package") val pkg: String? = null,
+    val display_name: String? = null,
+    val started_ms: Long = 0,
+    val active_duration_s: Double = 0.0,
+    val inactive_duration_s: Double = 0.0,
+    val samples: Int = 0,
+    val dropped_rows: Long = 0,
+    val paused: Boolean = false,
+    val last_discard_reason: String? = null,
+    val last_recording_error: String? = null,
+    val focused_pkg: String? = null,
+    val wakefulness_awake: Boolean? = null,
+    val keyguard_showing: Boolean? = null,
+    val ua_advance_count: Int = 0
+) {
+    val isPaused: Boolean
+        get() = paused || state == "paused_manual" || state == "paused_auto"
+
+    val isRecording: Boolean
+        get() = state == "recording_manual" || state == "recording_auto" ||
+            state == "paused_manual" || state == "paused_auto"
+
+    val isManual: Boolean
+        get() = state == "recording_manual" || state == "paused_manual" ||
+            qualification_source == "user_declared_match"
+
+    val displayStateLabel: String
+        get() = when (state) {
+            "recording_manual" -> "Recording (Manual)"
+            "recording_auto" -> "Recording (Auto)"
+            "paused_manual" -> "Paused (Manual)"
+            "paused_auto" -> "Paused (Auto)"
+            "candidate" -> "Waiting for activity"
+            "idle", "" -> "Idle"
+            else -> "Unknown ($state)"
+        }
+}
+
+@Serializable
+data class SessionChunkPayload(
+    val session_id: String = "",
+    val file_kind: String = "",
+    val offset: Long = 0,
+    val total_bytes: Long = 0,
+    val eof: Boolean = true,
+    val data_base64: String = "",
+    val csv_schema: String? = null
+)
+
+@Serializable
+data class RecordingStorageStatus(
+    val sessions_dir: String = "",
+    val session_count: Int = 0,
+    val total_session_bytes: Long = 0,
+    val max_storage_bytes: Long = 100L * 1024L * 1024L,
+    val free_bytes: Long? = null,
+    val min_free_bytes: Long = 256L * 1024L * 1024L,
+    val quota_exceeded: Boolean = false,
+    val low_disk_space: Boolean = false,
+    val recording_allowed: Boolean = true,
+    val warning: String? = null
+)
+
+data class SessionPageResult(
+    val sessions: List<SessionSummary>,
+    val totalSessions: Int,
+    val hasMore: Boolean? = null,
+    val snapshotMaxStartedMs: Long? = null,
+    val snapshotMaxSessionId: String? = null
 )
 
 @Serializable
@@ -592,5 +808,13 @@ data class IpcResponse(
     val journal_summary: JournalSummary? = null,
     val macro_caps: MacroCapabilities? = null,
     val exported_path: String? = null,
-    val exported_json: String? = null
+    val exported_json: String? = null,
+    val total_sessions: Int? = null,
+    val session_detail: SessionSummary? = null,
+    val active_session: ActiveSessionStatus? = null,
+    val chunk: SessionChunkPayload? = null,
+    val storage_status: RecordingStorageStatus? = null,
+    val has_more: Boolean? = null,
+    val snapshot_max_started_ms: Long? = null,
+    val snapshot_max_session_id: String? = null
 )

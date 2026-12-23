@@ -481,9 +481,224 @@ class FasStateArchitectureTest {
             DaemonSnapshot.serializer(),
             """{"engine_version":"3.2.2"}"""
         )
+        // Absent thermal supervisor & confidence fail closed to protective THERMAL_GUARD (never falsely NORMAL)
         assertEquals(
-            com.garnet.fas.manager.data.ThermalZone.NORMAL,
+            com.garnet.fas.manager.data.ThermalZone.THERMAL_GUARD,
             MetricFormatter.resolveThermalZone(zNormal)
         )
+        assertEquals(MetricConfidence.UNAVAILABLE, zNormal.thermal.sensor_confidence)
+        assertEquals(
+            com.garnet.fas.manager.data.ThermalSupervisorState.OBSERVING,
+            zNormal.thermal.supervisor_state
+        )
+        assertEquals(false, zNormal.cpu.pressure_evidence_populated)
+        assertEquals(com.garnet.fas.manager.data.SceneState.UNKNOWN, zNormal.frame.scene_state)
+        assertEquals(true, zNormal.thermal.optional_dplus_blocked)
+        assertEquals(true, zNormal.thermal.boost_escalation_frozen)
+
+        val v4Payload = json.decodeFromString(
+            DaemonSnapshot.serializer(),
+            """{
+                "engine_version":"4.0.0",
+                "frame":{
+                    "scene_state":"active_gameplay",
+                    "dropped_events_cumulative":7,
+                    "dropped_events_interval_delta":2,
+                    "batch_incomplete":true,
+                    "excluded_gap_count":1,
+                    "excluded_gap_total_ms":420.5,
+                    "thermal_zone":"thermal_limited"
+                },
+                "cpu":{
+                    "verified_game_thread_runtime_delta_ticks":18,
+                    "schedstat_available":true,
+                    "schedstat_wait_delta_ns":25000000,
+                    "schedstat_run_delta_ns":75000000,
+                    "psi_available":true,
+                    "psi_cpu_some_delta_us":19000,
+                    "tier1_little_core_streak":3,
+                    "tier1_little_core_sustained":true,
+                    "pressure_evidence_populated":true
+                },
+                "thermal":{
+                    "supervisor_state":"emergency_brake",
+                    "emergency_brake_active":true,
+                    "sensor_confidence":"measured",
+                    "optional_dplus_blocked":true,
+                    "boost_escalation_frozen":true,
+                    "domain_freshness":[
+                        {"domain":"skin","last_valid_ms":5000,"age_ms":200,"consecutive_failures":0,"state":"fresh","unchanged_120s_diagnostic":false}
+                    ]
+                }
+            }"""
+        )
+        assertEquals(com.garnet.fas.manager.data.SceneState.ACTIVE_GAMEPLAY, v4Payload.frame.scene_state)
+        assertEquals(7L, v4Payload.frame.dropped_events_cumulative)
+        assertEquals(true, v4Payload.frame.batch_incomplete)
+        assertEquals(true, v4Payload.cpu.pressure_evidence_populated)
+        assertEquals(true, v4Payload.cpu.tier1_little_core_sustained)
+        assertEquals(
+            com.garnet.fas.manager.data.ThermalSupervisorState.EMERGENCY_BRAKE,
+            v4Payload.thermal.supervisor_state
+        )
+        assertEquals(
+            com.garnet.fas.manager.data.ThermalZone.THERMAL_LIMITED,
+            MetricFormatter.resolveThermalZone(v4Payload)
+        )
+        assertEquals(
+            com.garnet.fas.manager.data.SensorFreshnessState.FRESH,
+            v4Payload.thermal.domain_freshness.first().state
+        )
+    }
+
+    @Test
+    fun tileStateResolverFailsClosedAcrossAllSafetyAndModeStates() {
+        val resolver = com.garnet.fas.manager.tile.FasTileStateResolver
+        val activeSnap = DaemonSnapshot(
+            operating_mode = OperatingMode.ADAPTIVE,
+            activation_tier = ActivationTier.AUTONOMOUS,
+            system_profile_mode = SystemProfileMode.GAMING,
+            controller_state = com.garnet.fas.manager.data.ControllerState.STABLE,
+            disable_all_tweaks = false,
+            thermal = ThermalTelemetry(
+                supervisor_state = com.garnet.fas.manager.data.ThermalSupervisorState.NORMAL,
+                sensor_confidence = MetricConfidence.MEASURED
+            )
+        )
+
+        // Disconnected / null -> UNAVAILABLE
+        val off = resolver.resolve(connected = false, snapshot = activeSnap)
+        assertEquals(android.service.quicksettings.Tile.STATE_UNAVAILABLE, off.state)
+        assertEquals("Offline", off.subtitle)
+        val nullSnap = resolver.resolve(connected = true, snapshot = null)
+        assertEquals(android.service.quicksettings.Tile.STATE_UNAVAILABLE, nullSnap.state)
+
+        // Emergency Brake (via thermal flag, actuation flag, or supervisor state)
+        for (s in listOf(
+            activeSnap.copy(thermal = activeSnap.thermal.copy(emergency_brake_active = true)),
+            activeSnap.copy(actuation = activeSnap.actuation.copy(emergency_brake_active = true)),
+            activeSnap.copy(
+                thermal = activeSnap.thermal.copy(
+                    supervisor_state = com.garnet.fas.manager.data.ThermalSupervisorState.EMERGENCY_BRAKE
+                )
+            )
+        )) {
+            val st = resolver.resolve(true, s)
+            assertEquals(android.service.quicksettings.Tile.STATE_INACTIVE, st.state)
+            assertEquals("Emergency Brake", st.subtitle)
+        }
+
+        // Safe Mode, Thermal Limited, Paused, Disabled, Monitor Only
+        val safe = resolver.resolve(true, activeSnap.copy(controller_state = com.garnet.fas.manager.data.ControllerState.ERROR_SAFE_MODE))
+        assertEquals(android.service.quicksettings.Tile.STATE_INACTIVE, safe.state)
+        assertEquals("Safe Mode", safe.subtitle)
+
+        val tl = resolver.resolve(true, activeSnap.copy(controller_state = com.garnet.fas.manager.data.ControllerState.THERMAL_LIMITED))
+        assertEquals(android.service.quicksettings.Tile.STATE_INACTIVE, tl.state)
+        assertEquals("Thermal Limited", tl.subtitle)
+
+        val paused = resolver.resolve(true, activeSnap.copy(disable_all_tweaks = true))
+        assertEquals(android.service.quicksettings.Tile.STATE_INACTIVE, paused.state)
+        assertEquals("Paused", paused.subtitle)
+
+        val disabled = resolver.resolve(true, activeSnap.copy(operating_mode = OperatingMode.DISABLED))
+        assertEquals(android.service.quicksettings.Tile.STATE_INACTIVE, disabled.state)
+        assertEquals("Off", disabled.subtitle)
+
+        val monOnly = resolver.resolve(true, activeSnap.copy(operating_mode = OperatingMode.MONITORING_ONLY))
+        assertEquals(android.service.quicksettings.Tile.STATE_INACTIVE, monOnly.state)
+        assertEquals("Watch Only", monOnly.subtitle)
+
+        val tierMon = resolver.resolve(true, activeSnap.copy(activation_tier = ActivationTier.MONITOR_ONLY))
+        assertEquals(android.service.quicksettings.Tile.STATE_INACTIVE, tierMon.state)
+        assertEquals("Watch Only", tierMon.subtitle)
+
+        // Manual (Controlled) and Autonomous (Standalone) active states
+        val manual = resolver.resolve(true, activeSnap.copy(activation_tier = ActivationTier.CONTROLLED))
+        assertEquals(android.service.quicksettings.Tile.STATE_ACTIVE, manual.state)
+        assertEquals("Manual", manual.subtitle)
+
+        val standalone = resolver.resolve(true, activeSnap)
+        assertEquals(android.service.quicksettings.Tile.STATE_ACTIVE, standalone.state)
+        assertEquals("Standalone", standalone.subtitle)
+    }
+
+    @Test
+    fun thermalResolutionDistinguishesAllSevenSupervisorAndFreshnessStates() {
+        val sup = com.garnet.fas.manager.data.ThermalSupervisorState.values()
+        assertEquals(5, sup.size)
+
+        // 1. Emergency Brake -> THERMAL_LIMITED + "Emergency Brake"
+        val em = DaemonSnapshot(
+            thermal = ThermalTelemetry(
+                supervisor_state = com.garnet.fas.manager.data.ThermalSupervisorState.EMERGENCY_BRAKE,
+                emergency_brake_active = true,
+                sensor_confidence = MetricConfidence.MEASURED
+            )
+        )
+        assertEquals(com.garnet.fas.manager.data.ThermalZone.THERMAL_LIMITED, MetricFormatter.resolveThermalZone(em))
+        assertEquals("Emergency Brake", MetricFormatter.resolveThermalDisplayLabel(em))
+
+        // 2. Warning -> THERMAL_GUARD + "Warning (diag)"
+        val warn = DaemonSnapshot(
+            thermal = ThermalTelemetry(
+                supervisor_state = com.garnet.fas.manager.data.ThermalSupervisorState.WARNING,
+                sensor_confidence = MetricConfidence.MEASURED
+            )
+        )
+        assertEquals(com.garnet.fas.manager.data.ThermalZone.THERMAL_GUARD, MetricFormatter.resolveThermalZone(warn))
+        assertEquals("Warning (diag)", MetricFormatter.resolveThermalDisplayLabel(warn))
+
+        // 3. Stale Hold -> THERMAL_GUARD + "Stale Hold"
+        val stale = DaemonSnapshot(
+            thermal = ThermalTelemetry(
+                supervisor_state = com.garnet.fas.manager.data.ThermalSupervisorState.STALE_HOLD,
+                sensor_confidence = MetricConfidence.ESTIMATED
+            )
+        )
+        assertEquals(com.garnet.fas.manager.data.ThermalZone.THERMAL_GUARD, MetricFormatter.resolveThermalZone(stale))
+        assertEquals("Stale Hold", MetricFormatter.resolveThermalDisplayLabel(stale))
+
+        // 4. Unavailable sensor confidence -> THERMAL_GUARD + "Sensors Unavailable" (NOT Emergency Brake, NOT NORMAL)
+        val unavailConf = DaemonSnapshot(
+            thermal = ThermalTelemetry(
+                supervisor_state = com.garnet.fas.manager.data.ThermalSupervisorState.NORMAL,
+                sensor_confidence = MetricConfidence.UNAVAILABLE
+            )
+        )
+        assertEquals(com.garnet.fas.manager.data.ThermalZone.THERMAL_GUARD, MetricFormatter.resolveThermalZone(unavailConf))
+        assertEquals("Sensors Unavailable", MetricFormatter.resolveThermalDisplayLabel(unavailConf))
+
+        // 5. Non-empty unavailable_domains -> THERMAL_GUARD + "Sensors Unavailable"
+        val unavailDom = DaemonSnapshot(
+            thermal = ThermalTelemetry(
+                supervisor_state = com.garnet.fas.manager.data.ThermalSupervisorState.NORMAL,
+                sensor_confidence = MetricConfidence.ESTIMATED,
+                unavailable_domains = listOf("skin")
+            )
+        )
+        assertEquals(com.garnet.fas.manager.data.ThermalZone.THERMAL_GUARD, MetricFormatter.resolveThermalZone(unavailDom))
+        assertEquals("Sensors Unavailable", MetricFormatter.resolveThermalDisplayLabel(unavailDom))
+
+        // 6. Observing with unavailable data -> THERMAL_GUARD + "Observing (unavailable)"
+        val obsUnavail = DaemonSnapshot(
+            thermal = ThermalTelemetry(
+                supervisor_state = com.garnet.fas.manager.data.ThermalSupervisorState.OBSERVING,
+                startup_grace_active = true,
+                sensor_confidence = MetricConfidence.UNAVAILABLE
+            )
+        )
+        assertEquals(com.garnet.fas.manager.data.ThermalZone.THERMAL_GUARD, MetricFormatter.resolveThermalZone(obsUnavail))
+        assertEquals("Observing (unavailable)", MetricFormatter.resolveThermalDisplayLabel(obsUnavail))
+
+        // 7. Normal with healthy available data -> NORMAL + "Normal"
+        val normal = DaemonSnapshot(
+            thermal = ThermalTelemetry(
+                supervisor_state = com.garnet.fas.manager.data.ThermalSupervisorState.NORMAL,
+                sensor_confidence = MetricConfidence.MEASURED
+            )
+        )
+        assertEquals(com.garnet.fas.manager.data.ThermalZone.NORMAL, MetricFormatter.resolveThermalZone(normal))
+        assertEquals("Normal", MetricFormatter.resolveThermalDisplayLabel(normal))
     }
 }

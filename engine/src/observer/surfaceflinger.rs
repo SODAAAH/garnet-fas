@@ -185,13 +185,26 @@ impl SurfaceFlingerObserver {
         }
     }
 
-    /// Drains newly observed deduplicated inter-frame intervals filtered by `idle_gap_threshold_ms`
-    /// and advances the monotonic frame sequence counter.
-    pub fn drain_new_intervals_ms(&mut self, idle_gap_threshold_ms: f64) -> (Vec<f64>, u64) {
+    /// Drains newly observed deduplicated inter-frame intervals without pre-filtering gaps above
+    /// `idle_gap_threshold_ms` so callers perform unified gap accounting.
+    pub fn drain_raw_intervals_ms(&mut self) -> Vec<f64> {
         let mut out = Vec::with_capacity(self.pending_new_intervals_ns.len());
         for dt_ns in self.pending_new_intervals_ns.drain(..) {
             let dt_ms = dt_ns as f64 / 1_000_000.0;
-            if dt_ms > 0.1 && dt_ms <= idle_gap_threshold_ms {
+            if dt_ms > 0.1 {
+                out.push(dt_ms);
+            }
+        }
+        out
+    }
+
+    /// Drains newly observed deduplicated inter-frame intervals filtered by `idle_gap_threshold_ms`
+    /// and advances the monotonic frame sequence counter.
+    pub fn drain_new_intervals_ms(&mut self, idle_gap_threshold_ms: f64) -> (Vec<f64>, u64) {
+        let raw = self.drain_raw_intervals_ms();
+        let mut out = Vec::with_capacity(raw.len());
+        for dt_ms in raw {
+            if dt_ms <= idle_gap_threshold_ms {
                 out.push(dt_ms);
                 self.total_valid_intervals += 1;
             }

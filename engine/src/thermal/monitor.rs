@@ -1,5 +1,8 @@
 use crate::config::{FasConfig, ThermalConfig};
-use crate::types::{BatteryPowerDirection, MetricConfidence, ThermalStage, ThermalTelemetry};
+use crate::thermal::supervisor::{SupervisorInput, ThermalSupervisor};
+use crate::types::{
+    BatteryPowerDirection, MetricConfidence, SensorFreshnessState, ThermalStage, ThermalTelemetry,
+};
 use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
@@ -98,52 +101,46 @@ struct ThermalSlopeTracker {
     battery: DomainSlope,
 }
 
-/// Computes battery-side power magnitude (`V * |I|`) and status-aware direction using
+/// Computes battery-side power magnitude (`V * |I|`) and sign-derived current direction using
 /// `garnet`'s verified Linux `power_supply` sysfs ABI units (`current_now` in `µA`,
 /// `voltage_now` in `µV`).
 ///
-/// Rules:
-/// - Missing or invalid `current_now` / `voltage_now` (or non-positive voltage / out-of-range
-///   power) -> `(0.0, Unavailable)`. Never fabricates `0.0 W` for missing telemetry.
-/// - Valid `|current_ua| <= BATTERY_ZERO_CURRENT_DEADBAND_UA` -> `(0.0, Zero)`.
-/// - `Charging` above deadband -> `(watts, Charging)` regardless of current sign (on `garnet`,
-///   charging current is observed negative, e.g. `-5.66 A`).
-/// - `Discharging` above deadband -> `(watts, Discharging)`.
-/// - `Not charging` / `Full` above deadband -> `(watts, Unavailable)` (honest: never blindly
-///   forces `0.0 W` when significant current is present and direction cannot be established).
+/// Polarity rules (never inferred from `battery_status` string):
+/// - `None` -> `(0.0, Unavailable)`.
+/// - `Some(ua) > BATTERY_ZERO_CURRENT_DEADBAND_UA` -> `Discharging`.
+/// - `Some(ua) < -BATTERY_ZERO_CURRENT_DEADBAND_UA` -> `Charging`.
+/// - `|ua| <= BATTERY_ZERO_CURRENT_DEADBAND_UA` -> `(0.0, Zero)`.
 ///
+/// Power magnitude `V * |I|` is computed only when `voltage_uv > 0` and within range.
 /// Battery-side `V * I` measures battery pack inflow/outflow only — never charger input power
 /// or isolated SoC TDP.
 pub fn compute_battery_power(
-    status: &str,
+    _status: &str,
     current_ua: Option<i64>,
     voltage_uv: Option<i64>,
 ) -> (f32, BatteryPowerDirection) {
-    let (Some(curr_ua), Some(volt_uv)) = (current_ua, voltage_uv) else {
+    let Some(curr_ua) = current_ua else {
         return (0.0, BatteryPowerDirection::Unavailable);
     };
-    if volt_uv <= 0 {
-        return (0.0, BatteryPowerDirection::Unavailable);
-    }
-    let abs_ua = curr_ua.unsigned_abs();
-    if abs_ua <= BATTERY_ZERO_CURRENT_DEADBAND_UA as u64 {
-        return (0.0, BatteryPowerDirection::Zero);
-    }
-    let volts = volt_uv as f64 / 1_000_000.0;
-    let amps = abs_ua as f64 / 1_000_000.0;
-    let watts = (volts * amps) as f32;
-    if !watts.is_finite() || watts > BATTERY_MAX_VALID_WATTS {
-        return (0.0, BatteryPowerDirection::Unavailable);
-    }
-    let status_lower = status.trim().to_ascii_lowercase();
-    let dir = if status_lower.contains("discharging") {
+    let dir = if curr_ua > BATTERY_ZERO_CURRENT_DEADBAND_UA {
         BatteryPowerDirection::Discharging
-    } else if status_lower.contains("not charging") || status_lower.contains("full") {
-        BatteryPowerDirection::Unavailable
-    } else if status_lower.contains("charging") {
+    } else if curr_ua < -BATTERY_ZERO_CURRENT_DEADBAND_UA {
         BatteryPowerDirection::Charging
     } else {
-        BatteryPowerDirection::Unavailable
+        return (0.0, BatteryPowerDirection::Zero);
+    };
+    let watts = match voltage_uv {
+        Some(volt_uv) if volt_uv > 0 => {
+            let volts = volt_uv as f64 / 1_000_000.0;
+            let amps = curr_ua.unsigned_abs() as f64 / 1_000_000.0;
+            let w = (volts * amps) as f32;
+            if w.is_finite() && w <= BATTERY_MAX_VALID_WATTS {
+                w
+            } else {
+                0.0
+            }
+        }
+        _ => 0.0,
     };
     (watts, dir)
 }
@@ -186,30 +183,41 @@ pub fn should_include_thermal_zone(kind: &str, mode: Option<&str>) -> bool {
         || kind == "batt_therm"
 }
 
+/// Strict compute cooling-device allowlist for `thermal_throttling_active`.
+///
+/// Exact names: `thermal-cpufreq-0`, `thermal-cpufreq-1`, `thermal-devfreq-0`, `gpu`,
+/// `cpu-cluster0`, `cpu-cluster1`.
+/// Exact patterns: `pause-cpu<0-7>`, `cpu-hotplug<0-7>`, `thermal-pause-<1-2 uppercase HEX>`.
+/// All non-compute, unlisted, or malformed names (including DDR, display, backlight, battery,
+/// UFS, CX, CDSP, modem, SDR, PA, mmw, WLAN) are excluded.
 pub fn should_include_cooling_device(kind: &str) -> bool {
-    matches!(
-        kind,
+    match kind {
         "thermal-cpufreq-0"
-            | "thermal-cpufreq-1"
-            | "thermal-devfreq-0"
-            | "gpu"
-            | "ddr-cdev"
-            | "display-fps"
-            | "cpu-cluster0"
-            | "cpu-cluster1"
-            | "pause-cpu5"
-            | "pause-cpu6"
-            | "pause-cpu7"
-            | "cpu-hotplug5"
-            | "cpu-hotplug6"
-            | "cpu-hotplug7"
-    )
+        | "thermal-cpufreq-1"
+        | "thermal-devfreq-0"
+        | "gpu"
+        | "cpu-cluster0"
+        | "cpu-cluster1" => true,
+        _ => {
+            if let Some(rest) = kind.strip_prefix("pause-cpu") {
+                rest.len() == 1 && matches!(rest.as_bytes()[0], b'0'..=b'7')
+            } else if let Some(rest) = kind.strip_prefix("cpu-hotplug") {
+                rest.len() == 1 && matches!(rest.as_bytes()[0], b'0'..=b'7')
+            } else if let Some(rest) = kind.strip_prefix("thermal-pause-") {
+                (rest.len() == 1 || rest.len() == 2)
+                    && rest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'A'..=b'F'))
+            } else {
+                false
+            }
+        }
+    }
 }
 
 pub struct ThermalMonitor {
     zones: Vec<(String, String)>,           // filtered (temp_path, type)
     cooling_devices: Vec<(String, String)>, // filtered (cur_state_path, type)
     slopes: Mutex<ThermalSlopeTracker>,
+    supervisor: Mutex<ThermalSupervisor>,
 }
 
 impl Default for ThermalMonitor {
@@ -257,6 +265,7 @@ impl ThermalMonitor {
             zones,
             cooling_devices,
             slopes: Mutex::new(ThermalSlopeTracker::default()),
+            supervisor: Mutex::new(ThermalSupervisor::new()),
         }
     }
 
@@ -466,68 +475,14 @@ impl ThermalMonitor {
             } else {
                 (0.0, 0.0, 0.0, 0.0, 0)
             };
-        let sensor_confidence = if !cpu_valid && !gpu_valid {
-            MetricConfidence::Unavailable
-        } else if !missing_critical_domains.is_empty()
-            || invalid_sensor_count > 0
-            || stale_sensor_count > 0
-        {
-            MetricConfidence::Estimated
-        } else {
-            MetricConfidence::Measured
-        };
         let max_heating_rate_c_per_s = [cpu_rate, gpu_rate, skin_rate, batt_rate]
             .into_iter()
             .fold(0.0_f32, f32::max);
 
-        let lookahead_s = thermal_cfg.thermal_lookahead_s.clamp(0.0, 15.0) as f64;
-        let margin = thermal_cfg.taper_margin_c.max(0.5);
-        let mut max_p_actual = 0.0_f64;
-        let mut max_p_pred = 0.0_f64;
-        // Decoupled Zone 0 predictive-taper references preserve the exact v3.2.2 taper curve
-        // independently of tightened Zone 1 ThermalGuard warning thresholds.
-        for (valid, temp, rate, taper_ref) in [
-            (
-                cpu_valid,
-                cpu_max_c,
-                cpu_rate,
-                thermal_cfg.cpu_taper_ref_temp_c,
-            ),
-            (
-                gpu_valid,
-                gpu_max_c,
-                gpu_rate,
-                thermal_cfg.gpu_taper_ref_temp_c,
-            ),
-            (
-                skin_valid,
-                skin_c,
-                skin_rate,
-                thermal_cfg.skin_taper_ref_temp_c,
-            ),
-            (
-                battery_valid,
-                battery_c,
-                batt_rate,
-                thermal_cfg.battery_taper_ref_temp_c,
-            ),
-        ] {
-            if valid {
-                let p_actual = ((temp - (taper_ref - margin)) / margin).clamp(0.0, 1.0);
-                let t_pred = temp + lookahead_s * (rate.max(0.0) as f64);
-                let p_pred = ((t_pred - (taper_ref - margin)) / margin).clamp(0.0, 1.0);
-                max_p_actual = max_p_actual.max(p_actual);
-                max_p_pred = max_p_pred.max(p_pred);
-            }
-        }
-        let predictive_taper_active = max_p_pred > max_p_actual + 0.01 && max_p_pred > 0.0;
-        let mut thermal_taper_scale = (1.0 - (0.65 * max_p_pred)).clamp(0.35, 1.0);
-        // Conservative policy for missing/invalid sensors: never treat missing as cool
-        match sensor_confidence {
-            MetricConfidence::Unavailable => thermal_taper_scale = 0.35,
-            MetricConfidence::Estimated => thermal_taper_scale = thermal_taper_scale.min(0.75),
-            MetricConfidence::Measured => {}
-        }
+        // Stage 2A: Predictive 35% per-tick thermal taper is removed.
+        // Thermal safety is governed solely by the independent ThermalSupervisor.
+        let predictive_taper_active = false;
+        let thermal_taper_scale = 1.0_f64;
 
         let mut cooling_reasons = Vec::new();
         for (cdev, label) in &self.cooling_devices {
@@ -539,13 +494,14 @@ impl ThermalMonitor {
                 }
             }
         }
+        let compute_cooling_active = !cooling_reasons.is_empty();
 
         if gpu_thermal_pwrlevel > 0 {
             cooling_reasons.push(format!("kgsl_thermal_pwrlevel={}", gpu_thermal_pwrlevel));
         }
 
         // Informational check: record when policy0/policy4 scaling_max_freq sits below hardware max
-        // (e.g. userspace mi_thermald throttling). Never triggers ThermalLimited alone.
+        // (e.g. userspace mi_thermald throttling). Diagnostic only; never triggers Emergency Brake.
         let mut vendor_cap_reasons = Vec::new();
         for (policy, label) in [("policy0", "little"), ("policy4", "big")] {
             let info_p = format!(
@@ -579,32 +535,93 @@ impl ThermalMonitor {
             .and_then(|s| s.trim().parse::<u8>().ok())
             .map(|v| v == 1);
 
-        // HardThermalLimited aligns strictly with Zone 2 critical/hardware protection thresholds.
-        let hard_thermal_warn = !cooling_reasons.is_empty()
-            || gpu_thermal_pwrlevel > 0
-            || (cpu_valid && cpu_max_c >= thermal_cfg.cpu_critical_temp_c)
-            || (gpu_valid && gpu_max_c >= thermal_cfg.gpu_critical_temp_c)
-            || (skin_valid && skin_c >= thermal_cfg.skin_critical_temp_c)
-            || (battery_valid && battery_c >= thermal_cfg.battery_critical_temp_c);
-        let thermal_stage = if hard_thermal_warn {
+        let sup_decision = if let Ok(mut sup) = self.supervisor.lock() {
+            sup.evaluate(
+                SupervisorInput {
+                    now_ms,
+                    cpu_valid,
+                    cpu_c: cpu_max_c,
+                    gpu_valid,
+                    gpu_c: gpu_max_c,
+                    skin_valid,
+                    skin_c,
+                    battery_valid,
+                    battery_c,
+                    compute_cooling_active,
+                    gpu_thermal_pwrlevel,
+                },
+                thermal_cfg,
+            )
+        } else {
+            Default::default()
+        };
+
+        // Preserve last known reading when a domain is temporarily unreadable (Estimated/Stale)
+        // while keeping freshness metadata honest in `domain_freshness`.
+        let (eff_cpu_c, eff_gpu_c, eff_skin_c, eff_batt_c) = if let Ok(sup) = self.supervisor.lock()
+        {
+            (
+                if cpu_valid {
+                    cpu_max_c
+                } else {
+                    sup.cpu.last_value_c.unwrap_or(0.0)
+                },
+                if gpu_valid {
+                    gpu_max_c
+                } else {
+                    sup.gpu.last_value_c.unwrap_or(0.0)
+                },
+                if skin_valid {
+                    skin_c
+                } else {
+                    sup.skin.last_value_c.unwrap_or(0.0)
+                },
+                if battery_valid {
+                    battery_c
+                } else {
+                    sup.battery.last_value_c.unwrap_or(0.0)
+                },
+            )
+        } else {
+            (cpu_max_c, gpu_max_c, skin_c, battery_c)
+        };
+
+        // Derive confidence from mandatory-domain freshness bands.
+        // 120s unchanged heuristic is diagnostic `Estimated` only — never `Stale` or Emergency.
+        let sensor_confidence = if !sup_decision.unavailable_domains.is_empty() {
+            MetricConfidence::Unavailable
+        } else if sup_decision.startup_grace_active
+            || !sup_decision.stale_domains.is_empty()
+            || invalid_sensor_count > 0
+            || stale_sensor_count > 0
+            || sup_decision.unchanged_diagnostic_count > 0
+            || sup_decision
+                .domain_freshness
+                .iter()
+                .any(|f| f.state != SensorFreshnessState::Fresh)
+        {
+            MetricConfidence::Estimated
+        } else {
+            MetricConfidence::Measured
+        };
+
+        let thermal_stage = if sup_decision.emergency_brake_active {
             ThermalStage::HardThermalLimited
-        } else if predictive_taper_active || thermal_taper_scale < 0.99 {
-            ThermalStage::PredictiveSoftTaper
         } else {
             ThermalStage::Nominal
         };
 
         ThermalTelemetry {
-            cpu_max_c,
+            cpu_max_c: eff_cpu_c,
             cpu_max_sensor,
-            gpu_max_c,
-            skin_c,
-            battery_c,
+            gpu_max_c: eff_gpu_c,
+            skin_c: eff_skin_c,
+            battery_c: eff_batt_c,
             battery_level_pct,
             battery_status,
             battery_current_ua,
             usb_online,
-            thermal_throttling_active: !cooling_reasons.is_empty(),
+            thermal_throttling_active: compute_cooling_active,
             active_cooling_reasons: cooling_reasons,
             vendor_cap_reasons,
             sensor_confidence,
@@ -618,7 +635,18 @@ impl ThermalMonitor {
             battery_power_dir,
             thermal_stage,
             stage2_supported: false,
-            stale_sensor_count,
+            stale_sensor_count: stale_sensor_count.max(sup_decision.unchanged_diagnostic_count),
+            supervisor_state: sup_decision.supervisor_state,
+            startup_grace_active: sup_decision.startup_grace_active,
+            emergency_brake_active: sup_decision.emergency_brake_active,
+            emergency_reasons: sup_decision.emergency_reasons,
+            warning_domains: sup_decision.warning_domains,
+            stale_domains: sup_decision.stale_domains,
+            unavailable_domains: sup_decision.unavailable_domains,
+            release_blockers: sup_decision.release_blockers,
+            domain_freshness: sup_decision.domain_freshness,
+            optional_dplus_blocked: sup_decision.optional_dplus_blocked,
+            boost_escalation_frozen: sup_decision.boost_escalation_frozen,
         }
     }
 }

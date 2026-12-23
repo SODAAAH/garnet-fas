@@ -815,12 +815,14 @@ impl HardwareArbiter {
                 | ControllerState::Stable
         );
 
-        // Hard safety gate: never write anything in MonitoringOnly, Disabled, Idle,
-        // Observing, ThermalLimited, ErrorSafeMode, or when observer is unhealthy.
+        // Hard safety gate (Stage 4 centralized owner): never write anything in MonitoringOnly,
+        // Disabled, Idle, Observing, ThermalLimited, ErrorSafeMode, Emergency Brake, or when
+        // observer is unhealthy.
         if mode != OperatingMode::Adaptive
             || game_monitoring_only
             || !observer_healthy
             || !allow_state
+            || plan.emergency_brake_active
             || game_pid.is_none()
         {
             if backend.has_active_overrides() {
@@ -927,7 +929,9 @@ impl HardwareArbiter {
             }
         }
 
+        // Optional D+ actuator: core_ctl min_cpus (disabled by default; hard-blocked on thermal warning/stale/emergency).
         if hw_cfg.allow_core_ctl_min_cpus
+            && !plan.optional_dplus_blocked
             && (topology.core_ctl_available || topology.topology_confidence == "fallback_default")
         {
             let res = if let Some(ref mut j) = journal {
@@ -940,7 +944,8 @@ impl HardwareArbiter {
             }
         }
 
-        if hw_cfg.allow_gpu_min_freq {
+        // Optional D+ actuator: GPU min_freq (disabled by default; hard-blocked on thermal warning/stale/emergency).
+        if hw_cfg.allow_gpu_min_freq && !plan.optional_dplus_blocked {
             if let Some(gpu_floor) = plan.gpu_min_freq_hz {
                 let res = if let Some(ref mut j) = journal {
                     backend.apply_gpu_min_freq_journaled(

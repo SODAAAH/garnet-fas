@@ -376,6 +376,7 @@ pub fn compute_frame_metrics(
         static_screen: false,
         observer_backend: String::new(),
         ebpf_fallback_reason: None,
+        ..Default::default()
     }
 }
 
@@ -399,5 +400,194 @@ fn tail_low_fps(sorted_asc: &[f64], fraction: f64) -> f64 {
         1000.0 / tail_avg_ms
     } else {
         0.0
+    }
+}
+
+/// Cross-batch unified frame-gap accountant.
+///
+/// Tracks accepted intervals separately from excluded/idle gaps across batch boundaries without
+/// silently interpolating missing events. Handles empty batches, ringbuf drop spikes, delayed
+/// consumption, PID changes, scene transitions, observer restarts, and timestamp discontinuities.
+#[derive(Debug, Clone, Default)]
+pub struct CrossBatchGapAccountant {
+    pub last_ts_ns: Option<u64>,
+    pub accepted_count: u64,
+    pub accepted_total_ms: f64,
+    pub excluded_gap_count: u64,
+    pub excluded_gap_total_ms: f64,
+    pub discontinuity_count: u64,
+    pub empty_batch_count: u64,
+    pub dropped_cumulative: u64,
+    pub dropped_interval_delta: u64,
+    pub batch_incomplete: bool,
+}
+
+impl CrossBatchGapAccountant {
+    pub fn on_pid_change(&mut self) {
+        self.last_ts_ns = None;
+    }
+
+    pub fn on_scene_transition(&mut self) {
+        self.last_ts_ns = None;
+    }
+
+    pub fn on_observer_restart(&mut self) {
+        self.last_ts_ns = None;
+        self.batch_incomplete = true;
+    }
+
+    /// Processes a batch of raw monotonic nanosecond timestamps and returns accepted intervals (ms)
+    /// while accounting every gap above `idle_gap_threshold_ms` explicitly.
+    pub fn ingest_batch(
+        &mut self,
+        timestamps_ns: &[u64],
+        idle_gap_threshold_ms: f64,
+        latest_dropped_cumulative: u64,
+    ) -> Vec<f64> {
+        let delta_drop = latest_dropped_cumulative.saturating_sub(self.dropped_cumulative);
+        self.dropped_cumulative = latest_dropped_cumulative.max(self.dropped_cumulative);
+        self.dropped_interval_delta = delta_drop;
+        self.batch_incomplete = delta_drop > 0;
+
+        if timestamps_ns.is_empty() {
+            self.empty_batch_count = self.empty_batch_count.saturating_add(1);
+            return Vec::new();
+        }
+
+        let max_gap = idle_gap_threshold_ms.max(1.0);
+        let mut accepted = Vec::with_capacity(timestamps_ns.len());
+        for &ts in timestamps_ns {
+            if ts == 0 {
+                continue;
+            }
+            if let Some(prev) = self.last_ts_ns {
+                if ts < prev {
+                    self.discontinuity_count = self.discontinuity_count.saturating_add(1);
+                    self.last_ts_ns = Some(ts);
+                    continue;
+                }
+                if ts == prev {
+                    continue;
+                }
+                let dt_ms = (ts - prev) as f64 / 1_000_000.0;
+                if dt_ms > 0.1 {
+                    if dt_ms <= max_gap {
+                        accepted.push(dt_ms);
+                        self.accepted_count = self.accepted_count.saturating_add(1);
+                        self.accepted_total_ms += dt_ms;
+                    } else {
+                        self.excluded_gap_count = self.excluded_gap_count.saturating_add(1);
+                        self.excluded_gap_total_ms += dt_ms;
+                    }
+                }
+            }
+            self.last_ts_ns = Some(ts);
+        }
+        accepted
+    }
+}
+
+/// 3-state scene classification requiring stable corroborated activity before `ActiveGameplay`.
+/// Irregular `queueBuffer` intervals alone never establish `ActiveGameplay`.
+#[derive(Debug, Clone)]
+pub struct SceneStateTracker {
+    state: crate::types::SceneState,
+    active_corroborated_streak: u32,
+    required_streak: u32,
+}
+
+impl Default for SceneStateTracker {
+    fn default() -> Self {
+        Self::new(3)
+    }
+}
+
+impl SceneStateTracker {
+    pub fn new(required_streak: u32) -> Self {
+        Self {
+            state: crate::types::SceneState::Unknown,
+            active_corroborated_streak: 0,
+            required_streak: required_streak.max(2),
+        }
+    }
+
+    pub fn state(&self) -> crate::types::SceneState {
+        self.state
+    }
+
+    pub fn reset(&mut self) {
+        self.state = crate::types::SceneState::Unknown;
+        self.active_corroborated_streak = 0;
+    }
+
+    pub fn update(
+        &mut self,
+        game_foreground: bool,
+        observer_measured: bool,
+        static_session: bool,
+        sample_count: usize,
+        has_game_thread_activity: bool,
+        batch_incomplete: bool,
+    ) -> crate::types::SceneState {
+        use crate::types::SceneState;
+        if !game_foreground || !observer_measured || batch_incomplete {
+            self.active_corroborated_streak = 0;
+            self.state = SceneState::Unknown;
+            return self.state;
+        }
+        if static_session || sample_count < 8 || !has_game_thread_activity {
+            self.active_corroborated_streak = 0;
+            self.state = SceneState::Transitioning;
+            return self.state;
+        }
+        self.active_corroborated_streak = self.active_corroborated_streak.saturating_add(1);
+        if self.active_corroborated_streak >= self.required_streak {
+            self.state = SceneState::ActiveGameplay;
+        } else {
+            self.state = SceneState::Transitioning;
+        }
+        self.state
+    }
+}
+
+/// Rate limiter for SurfaceFlinger `dumpsys --latency` validation anchor queries.
+/// Healthy eBPF anchor: `5_000..=10_000 ms`; on-demand verification cooldown: `>= 5_000 ms`
+/// (prevents tight-loop `dumpsys` forks on observer failure).
+#[derive(Debug, Clone)]
+pub struct SfAnchorRateLimiter {
+    pub healthy_interval_ms: u64,
+    pub failure_cooldown_ms: u64,
+    last_query_ms: Option<u64>,
+}
+
+impl Default for SfAnchorRateLimiter {
+    fn default() -> Self {
+        Self {
+            healthy_interval_ms: 7_500,
+            failure_cooldown_ms: 5_000,
+            last_query_ms: None,
+        }
+    }
+}
+
+impl SfAnchorRateLimiter {
+    pub fn should_query(&self, now_ms: u64, ebpf_healthy: bool) -> bool {
+        let interval = if ebpf_healthy {
+            self.healthy_interval_ms.clamp(5_000, 10_000)
+        } else {
+            self.failure_cooldown_ms.max(5_000)
+        };
+        match self.last_query_ms {
+            None => true,
+            Some(prev) => now_ms.saturating_sub(prev) >= interval,
+        }
+    }
+
+    pub fn record_query(&mut self, now_ms: u64) {
+        self.last_query_ms = Some(now_ms);
+    }
+
+    pub fn reset(&mut self) {
+        self.last_query_ms = None;
     }
 }

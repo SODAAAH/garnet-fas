@@ -3,7 +3,7 @@
 
 SKIPUNZIP=0
 
-ui_print "- Installing Garnet FAS v3.2.0"
+ui_print "- Installing Garnet FAS v4.1.0"
 
 ARCH="$(getprop ro.product.cpu.abi)"
 case "$ARCH" in
@@ -37,15 +37,11 @@ set_perm "$MODPATH/action.sh" 0 0 0755
 
 CFG_FILE="$DATA_DIR/config/garnet-fas.toml"
 GAMES_FILE="$DATA_DIR/config/games.toml"
+# Never migrate or overwrite an existing configuration during install while an older daemon
+# may still be running. Migration executes atomically in service.sh after reboot and prior
+# to launching the v4.1.0 daemon.
 if [ -f "$CFG_FILE" ] || [ -f "$GAMES_FILE" ]; then
-    ui_print "- Migrating existing Garnet FAS configuration..."
-    if ! "$MODPATH/bin/garnet-fasd" --merge-config \
-        --config "$CFG_FILE" \
-        --games "$GAMES_FILE" \
-        --defaults-config "$MODPATH/config/garnet-fas.toml" \
-        --defaults-games "$MODPATH/config/games.toml"; then
-        ui_print "! Warning: Config merge failed; preserving existing configuration."
-    fi
+    ui_print "- Existing configuration preserved; migration will run on reboot before daemon startup."
 fi
 [ ! -f "$CFG_FILE" ] && cp "$MODPATH/config/garnet-fas.toml" "$CFG_FILE"
 [ ! -f "$GAMES_FILE" ] && cp "$MODPATH/config/games.toml" "$GAMES_FILE"

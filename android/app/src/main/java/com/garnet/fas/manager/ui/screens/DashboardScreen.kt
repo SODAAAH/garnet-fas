@@ -208,12 +208,7 @@ fun DashboardScreen(
                         ActivationTier.CONTROLLED -> "Manual (Fixed)"
                         ActivationTier.AUTONOMOUS -> "Autonomous"
                     }
-                    val thermLabel = when {
-                        thermalZone == ThermalZone.THERMAL_LIMITED || displayedThermal == ThermalStage.HARD_THERMAL_LIMITED -> "Thermal Limited"
-                        thermalZone == ThermalZone.THERMAL_GUARD -> "Thermal Guard"
-                        displayedThermal == ThermalStage.PREDICTIVE_SOFT_TAPER -> "Soft thermal taper"
-                        else -> "Normal"
-                    }
+                    val thermLabel = MetricFormatter.resolveThermalDisplayLabel(snap, displayedThermal)
                     val thermFg = when {
                         thermalZone == ThermalZone.THERMAL_LIMITED || displayedThermal == ThermalStage.HARD_THERMAL_LIMITED -> c.accentText
                         thermalZone == ThermalZone.THERMAL_GUARD || displayedThermal == ThermalStage.PREDICTIVE_SOFT_TAPER -> c.statusWarnText

@@ -502,14 +502,150 @@ pub fn read_proc_stat_result(stat_path: &str) -> Result<Option<ProcStatSnapshot>
     read_proc_stat_with_reader(stat_path, |p| fs::read_to_string(p))
 }
 
-/// Finds the primary PID plus any child/multiprocess sub-processes sharing the same
-/// Android package prefix (e.g., `com.mobile.legends:UnityKillsMe` alongside `com.mobile.legends`).
-/// Fast-paths through `/dev/cpuset/top-app/cgroup.procs` on garnet Android 16 before falling back to `/proc`.
+/// Authoritative verified game process family shared identically across eBPF filtering,
+/// `find_related_game_pids()`, thread discovery, `HotTidTracker`, and `CpuPressureCollector`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VerifiedGameFamily {
+    pub package: String,
+    pub app_uid: Option<u32>,
+    pub primary_pid: u32,
+    /// Verified `pid -> start_ticks` map (capped at `MAX_EBPF_TARGET_PIDS`).
+    pub verified_pids: HashMap<u32, u64>,
+    /// Supplementary `top-app` cgroup membership (never used as sole inventory).
+    pub top_app_pids: HashSet<u32>,
+}
+
+impl VerifiedGameFamily {
+    pub fn pid_set(&self) -> HashSet<u32> {
+        self.verified_pids.keys().copied().collect()
+    }
+
+    pub fn pid_vec(&self) -> Vec<u32> {
+        let mut out: Vec<u32> = self.verified_pids.keys().copied().collect();
+        out.sort_unstable_by_key(|&pid| (pid != self.primary_pid, pid));
+        out
+    }
+}
+
+/// Authoritative unified verified game-process-family discovery.
+///
+/// Combines exact `/proc/<pid>/cmdline` matching, authoritative app UID verification (fails closed
+/// when `authoritative_uid` is `None` or mismatches `/proc/<pid>/status`), live `/proc/<pid>/stat`
+/// `start_ticks` verification, excluded-suffix filtering, and supplementary `top-app` tags.
+/// Never treats `top-app` cgroup membership or cmdline matching alone as sufficient.
+pub fn discover_verified_game_family_in_proc(
+    proc_root: &Path,
+    base_pkg: &str,
+    primary_pid: u32,
+    authoritative_uid: Option<u32>,
+    top_app_pids: &HashSet<u32>,
+) -> VerifiedGameFamily {
+    let normalized = base_pkg.split(':').next().unwrap_or("").trim();
+    let mut family = VerifiedGameFamily {
+        package: normalized.to_string(),
+        app_uid: authoritative_uid,
+        primary_pid,
+        verified_pids: HashMap::new(),
+        top_app_pids: HashSet::new(),
+    };
+    let Some(expected_uid) = authoritative_uid else {
+        // Fail closed when authoritative UID cannot be resolved.
+        return family;
+    };
+    if normalized.is_empty() {
+        return family;
+    }
+
+    let mut ranked: Vec<(u8, u32, u64)> = Vec::new();
+    let mut seen: HashSet<u32> = HashSet::new();
+    let Ok(entries) = fs::read_dir(proc_root) else {
+        return family;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let Ok(pid) = name.parse::<u32>() else {
+            continue;
+        };
+        if pid == 0 || seen.contains(&pid) {
+            continue;
+        }
+        let pdir = entry.path();
+        let Ok(cmd_bytes) = fs::read(pdir.join("cmdline")) else {
+            continue;
+        };
+        let cmd = String::from_utf8_lossy(&cmd_bytes);
+        let argv0 = cmd.split('\0').next().unwrap_or("").trim();
+        let Some(rank) = pid_priority_rank(argv0, normalized, pid, primary_pid) else {
+            continue;
+        };
+        // Verify authoritative application UID (reject spoofed cmdline under another UID).
+        let Ok(status_raw) = fs::read_to_string(pdir.join("status")) else {
+            continue;
+        };
+        let Some(proc_uid) = crate::cpu::pressure::parse_proc_status_uid(&status_raw) else {
+            continue;
+        };
+        if proc_uid != expected_uid {
+            continue;
+        }
+        // Verify process existence and capture start_ticks identity.
+        let Ok(stat_raw) = fs::read_to_string(pdir.join("stat")) else {
+            continue;
+        };
+        let Ok(stat) = crate::cpu::pressure::parse_proc_stat_pressure(&stat_raw) else {
+            continue;
+        };
+        if stat.start_ticks == 0 {
+            continue;
+        }
+        seen.insert(pid);
+        ranked.push((rank, pid, stat.start_ticks));
+    }
+
+    ranked.sort_unstable_by_key(|&(rank, pid, _)| (rank, pid));
+    for (_, pid, start_ticks) in ranked.into_iter().take(MAX_EBPF_TARGET_PIDS) {
+        family.verified_pids.insert(pid, start_ticks);
+        if top_app_pids.contains(&pid) {
+            family.top_app_pids.insert(pid);
+        }
+    }
+    family
+}
+
+/// Reads supplementary `top-app` cgroup PIDs (never used as sole family inventory).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn read_top_app_pids() -> HashSet<u32> {
+    fs::read_to_string("/dev/cpuset/top-app/cgroup.procs")
+        .map(|s| s.lines().filter_map(|l| l.trim().parse::<u32>().ok()).collect())
+        .unwrap_or_default()
+}
+
+/// Resolves the authoritative application UID for `package` from Android's read-only
+/// `/data/system/packages.list`. Returns `None` (fail closed) if unavailable.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn resolve_authoritative_app_uid(package: &str) -> Option<u32> {
+    let raw = fs::read_to_string("/data/system/packages.list").ok()?;
+    crate::cpu::pressure::resolve_app_uid_from_packages_list(&raw, package)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn discover_verified_game_family(package: &str, primary_pid: u32) -> VerifiedGameFamily {
+    let auth_uid = resolve_authoritative_app_uid(package);
+    let top_app = read_top_app_pids();
+    discover_verified_game_family_in_proc(
+        Path::new("/proc"),
+        package,
+        primary_pid,
+        auth_uid,
+        &top_app,
+    )
+}
+
+/// Unified thread-tracking PID enumeration backed by `discover_verified_game_family()`.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn find_related_game_pids(primary_pid: u32) -> Vec<u32> {
-    let mut pids = vec![primary_pid];
     let Ok(raw_cmd) = fs::read(format!("/proc/{}/cmdline", primary_pid)) else {
-        return pids;
+        return Vec::new();
     };
     let primary_cmd = String::from_utf8_lossy(&raw_cmd);
     let base_pkg = primary_cmd
@@ -521,43 +657,9 @@ pub fn find_related_game_pids(primary_pid: u32) -> Vec<u32> {
         .unwrap_or("")
         .trim();
     if base_pkg.is_empty() {
-        return pids;
+        return Vec::new();
     }
-
-    let colon_prefix = format!("{}:", base_pkg);
-    let mut scanned_top_app = false;
-    if let Ok(top_procs) = fs::read_to_string("/dev/cpuset/top-app/cgroup.procs") {
-        scanned_top_app = true;
-        for line in top_procs.lines() {
-            let Ok(pid) = line.trim().parse::<u32>() else {
-                continue;
-            };
-            if pid == primary_pid || pids.contains(&pid) {
-                continue;
-            }
-            if matches_proc_package(pid, base_pkg, &colon_prefix) {
-                pids.push(pid);
-            }
-        }
-    }
-
-    if !scanned_top_app {
-        if let Ok(proc_entries) = fs::read_dir("/proc") {
-            for entry in proc_entries.flatten() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                let Ok(pid) = name.parse::<u32>() else {
-                    continue;
-                };
-                if pid == primary_pid || pids.contains(&pid) {
-                    continue;
-                }
-                if matches_proc_package(pid, base_pkg, &colon_prefix) {
-                    pids.push(pid);
-                }
-            }
-        }
-    }
-    pids
+    discover_verified_game_family(base_pkg, primary_pid).pid_vec()
 }
 
 /// Matches `/proc/<pid>/cmdline` argv0 against exact `<package>` or `<package>:*`.
@@ -652,20 +754,10 @@ pub fn discover_package_pids_in_proc(
         .collect()
 }
 
-/// Discovers all active PIDs belonging to the foreground package (`<pkg>` and `<pkg>:*`).
-/// Scans `/proc` directly so subprocesses outside `top-app` (e.g., main activity, `:UnityKillsMe`,
-/// `:player`) are never missed.
+/// Unified eBPF PID-set enumeration backed by `discover_verified_game_family()`.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn find_all_package_pids(package: &str, primary_pid: u32) -> HashSet<u32> {
-    discover_package_pids_in_proc(Path::new("/proc"), package, primary_pid)
-}
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn matches_proc_package(pid: u32, base_pkg: &str, _colon_prefix: &str) -> bool {
-    let Ok(cmd_bytes) = fs::read(format!("/proc/{}/cmdline", pid)) else {
-        return false;
-    };
-    matches_package_argv0(&cmd_bytes, base_pkg)
+    discover_verified_game_family(package, primary_pid).pid_set()
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -748,6 +840,20 @@ fn is_rt_policy(sched_policy: u32) -> bool {
     const SCHED_RR: u32 = 2;
     let base = sched_policy & !0x4000_0000; // mask SCHED_RESET_ON_FORK
     base == SCHED_FIFO || base == SCHED_RR
+}
+
+/// Expected Linux 5.10 `struct sched_attr` ABI size (`0x38` = 56 bytes).
+pub const EXPECTED_SCHED_ATTR_SIZE: usize = 0x38;
+
+/// Returns the compiled size of `SchedAttr` on Linux/Android targets (`0x38` = 56 bytes).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub const fn sched_attr_abi_size() -> usize {
+    std::mem::size_of::<SchedAttr>()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub const fn sched_attr_abi_size() -> usize {
+    EXPECTED_SCHED_ATTR_SIZE
 }
 
 /// Hardened `sched_setattr` modifying ONLY `sched_util_min` (`SCHED_FLAG_UTIL_CLAMP_MIN`),
@@ -853,12 +959,141 @@ where
 pub struct CachedGameTids {
     pub primary_pid: u32,
     pub primary_start_ticks: u64,
+    /// Verified game process family mapping (`pid -> start_ticks`).
+    /// Separated from the currently selected render / BufferQueue producer `primary_pid`.
+    pub verified_pids: HashMap<u32, u64>,
     pub pids: Vec<u32>,
     pub last_scan_ms: u64,
     pub verify_counter: u32,
     pub hot_tracker: HotTidTracker,
     pub last_applied_uclamp: HashMap<i32, u32>,
     pub eperm_backoff_until_ms: HashMap<i32, u64>,
+}
+
+/// Evaluates whether a `primary_pid` change represents a real process exit or simply a
+/// render-producer flip inside an already-verified multi-PID game family (e.g.
+/// `com.mobile.legends` <-> `:UnityKillsMe`).
+///
+/// Returns `true` when the previous `primary_pid` is still alive with matching `start_ticks`
+/// in `cache.verified_pids` (so `tracked_tids`, `hot_tracker`, `last_applied_uclamp`, and
+/// `eperm_backoff_until_ms` MUST be preserved).
+pub fn preserve_cache_on_primary_pid_change(
+    cache: &CachedGameTids,
+    new_primary_pid: u32,
+    new_primary_start_ticks: u64,
+    prev_pid_alive_start: Option<u64>,
+) -> bool {
+    if cache.primary_pid == 0 {
+        return false;
+    }
+    if cache.primary_pid == new_primary_pid {
+        return cache.primary_start_ticks == new_primary_start_ticks;
+    }
+    if let (Some(&recorded_start), Some(live_start)) = (
+        cache.verified_pids.get(&cache.primary_pid),
+        prev_pid_alive_start,
+    ) {
+        if recorded_start > 0 && recorded_start == live_start {
+            return true;
+        }
+    }
+    // Also preserve if the new primary PID is already a verified sibling in the same family
+    // and the old PID wasn't confirmed exited with a different start_ticks.
+    cache.verified_pids.contains_key(&new_primary_pid)
+        && prev_pid_alive_start
+            .map(|ls| cache.primary_start_ticks == 0 || ls == cache.primary_start_ticks)
+            .unwrap_or(false)
+}
+
+/// Reconciles `cache` and `tracked_tids` on a primary PID flip using injectable process-stat
+/// and restore seams. Preserves live verified sibling TIDs, `verified_pids`, `hot_tracker`, and
+/// `last_applied_uclamp`; prunes and restores only exited/reused PIDs.
+pub fn reconcile_primary_pid_transition_with_ops<FReadProcStart, FRestoreSubset>(
+    cache: &mut CachedGameTids,
+    tracked_tids: &mut TrackedTidMap,
+    new_primary_pid: u32,
+    new_primary_start_ticks: u64,
+    new_verified_family: &HashMap<u32, u64>,
+    mut read_proc_start: FReadProcStart,
+    mut restore_subset: FRestoreSubset,
+) where
+    FReadProcStart: FnMut(u32) -> Option<u64>,
+    FRestoreSubset: FnMut(&mut TrackedTidMap) -> TaskRestoreSummary,
+{
+    let primary_changed =
+        cache.primary_pid != new_primary_pid || cache.primary_start_ticks != new_primary_start_ticks;
+    if primary_changed {
+        let prev_live_start = if cache.primary_pid != 0 && cache.primary_pid != new_primary_pid {
+            read_proc_start(cache.primary_pid)
+        } else {
+            None
+        };
+        let keep_family_cache = preserve_cache_on_primary_pid_change(
+            cache,
+            new_primary_pid,
+            new_primary_start_ticks,
+            prev_live_start,
+        );
+        if !keep_family_cache {
+            // Only prune TIDs whose PID exited, changed start_ticks, or left the verified family.
+            let should_prune = |pid: u32| -> bool {
+                let recorded = cache.verified_pids.get(&pid).copied();
+                let live_in_new = new_verified_family.get(&pid).copied();
+                match (recorded, live_in_new) {
+                    (Some(r), Some(n)) if r > 0 && r == n => false,
+                    _ => true,
+                }
+            };
+            let mut exited_tids: TrackedTidMap = tracked_tids
+                .iter()
+                .filter(|(_, st)| should_prune(st.pid))
+                .map(|(&tid, st)| (tid, st.clone()))
+                .collect();
+            if !exited_tids.is_empty() {
+                let _ = restore_subset(&mut exited_tids);
+                tracked_tids.retain(|tid, st| {
+                    if should_prune(st.pid) {
+                        if exited_tids.contains_key(tid) {
+                            // Unresolved transient restore failure: keep ownership for retry.
+                            true
+                        } else {
+                            cache.last_applied_uclamp.remove(tid);
+                            cache.eperm_backoff_until_ms.remove(tid);
+                            false
+                        }
+                    } else {
+                        true
+                    }
+                });
+            }
+            if tracked_tids.is_empty() {
+                cache.hot_tracker.reset();
+                cache.last_applied_uclamp.clear();
+                cache.eperm_backoff_until_ms.clear();
+            }
+        }
+        cache.primary_pid = new_primary_pid;
+        cache.primary_start_ticks = new_primary_start_ticks;
+    }
+
+    // Merge verified family records while retaining live siblings still matching start_ticks.
+    for (&pid, &start) in new_verified_family {
+        if start > 0 {
+            cache.verified_pids.insert(pid, start);
+        }
+    }
+    cache.verified_pids.retain(|pid, start| {
+        new_verified_family
+            .get(pid)
+            .map(|&n| n == *start)
+            .unwrap_or(false)
+            || tracked_tids.values().any(|st| st.pid == *pid)
+    });
+    cache.pids = {
+        let mut v: Vec<u32> = cache.verified_pids.keys().copied().collect();
+        v.sort_unstable_by_key(|&pid| (pid != new_primary_pid, pid));
+        v
+    };
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -920,31 +1155,45 @@ pub fn apply_task_uclamp_cached_with_caps(
         alive
     });
 
-    if cache.primary_pid != primary_pid || cache.primary_start_ticks != cur_proc_start {
-        if !tracked_tids.is_empty() {
-            let _ = restore_task_uclamp_tracked(tracked_tids);
-        }
-        cache.hot_tracker.reset();
-        cache.last_applied_uclamp.clear();
-        cache.eperm_backoff_until_ms.clear();
-    }
-
-    let has_tier1 = tracked_tids.values().any(|s| s.tier == 1);
+    let mut verified_family_map: HashMap<u32, u64> = cache.verified_pids.clone();
     let need_rediscover = cache.primary_pid != primary_pid
         || cache.primary_start_ticks != cur_proc_start
         || cache.pids.is_empty()
         || tracked_tids.is_empty()
-        || !has_tier1
+        || !tracked_tids.values().any(|s| s.tier == 1)
         || now_ms.saturating_sub(cache.last_scan_ms) >= 10_000;
+    if need_rediscover {
+        let discovered_pids = find_related_game_pids(primary_pid);
+        let mut next_map = HashMap::new();
+        for vp in discovered_pids {
+            if let Ok(Some(vs)) = read_proc_stat_result(&format!("/proc/{}/stat", vp)) {
+                if vs.start_ticks > 0 {
+                    next_map.insert(vp, vs.start_ticks);
+                }
+            }
+        }
+        verified_family_map = next_map;
+    }
+    reconcile_primary_pid_transition_with_ops(
+        cache,
+        tracked_tids,
+        primary_pid,
+        cur_proc_start,
+        &verified_family_map,
+        |pid| {
+            read_proc_stat_result(&format!("/proc/{}/stat", pid))
+                .ok()
+                .flatten()
+                .map(|s| s.start_ticks)
+        },
+        restore_task_uclamp_tracked,
+    );
 
     let need_hot_sample = rules.auto_discover_hot_tids && cache.hot_tracker.should_sample(now_ms);
     if need_rediscover || need_hot_sample {
         let mut hot_samples: Vec<(i32, String, u64)> = Vec::new();
         let mut meta_by_tid: HashMap<i32, (u32, u64, u64, u64)> = HashMap::new();
         if need_rediscover {
-            cache.primary_pid = primary_pid;
-            cache.primary_start_ticks = cur_proc_start;
-            cache.pids = find_related_game_pids(primary_pid);
             cache.last_scan_ms = now_ms;
         }
 
@@ -1422,17 +1671,24 @@ pub fn apply_task_uclamp(
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
-pub fn find_related_game_pids(primary_pid: u32) -> Vec<u32> {
-    vec![primary_pid]
+pub fn discover_verified_game_family(package: &str, primary_pid: u32) -> VerifiedGameFamily {
+    VerifiedGameFamily {
+        package: package.to_string(),
+        app_uid: None,
+        primary_pid,
+        verified_pids: HashMap::new(),
+        top_app_pids: HashSet::new(),
+    }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
-pub fn find_all_package_pids(_package: &str, primary_pid: u32) -> HashSet<u32> {
-    let mut set = HashSet::new();
-    if primary_pid > 0 {
-        set.insert(primary_pid);
-    }
-    set
+pub fn find_related_game_pids(_primary_pid: u32) -> Vec<u32> {
+    Vec::new()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub fn find_all_package_pids(_package: &str, _primary_pid: u32) -> HashSet<u32> {
+    HashSet::new()
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]

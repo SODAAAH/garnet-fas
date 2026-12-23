@@ -1,9 +1,9 @@
 use crate::config::{FasConfig, GameProfileEntry, MacroConfig, ProfileTuning};
 use crate::diagnostics::hardware_audit::HardwareCapabilitiesReport;
-use crate::diagnostics::recorder::{SessionScorecard, SessionSummary};
+use crate::diagnostics::recorder::{RecordingStorageStatus, SessionScorecard, SessionSummary};
 use crate::types::{
     ActivationTier, ControlLawMode, DaemonSnapshot, FasProfile, JournalSummary, MacroCapabilities,
-    OperatingMode, SystemProfileMode,
+    OperatingMode, SessionRecordingMode, SystemProfileMode,
 };
 use serde::{Deserialize, Serialize};
 
@@ -64,6 +64,81 @@ pub enum IpcRequest {
     GetHardwareReport,
     ExportDiagnosticReport,
     SafeDisable,
+    // Additive v4.1.0 authenticated session history, recording control & bounded export APIs.
+    ListSessionsPaged {
+        #[serde(default)]
+        offset: usize,
+        limit: usize,
+        #[serde(default)]
+        before_started_ms: Option<u64>,
+        #[serde(default)]
+        before_session_id: Option<String>,
+        #[serde(default)]
+        snapshot_max_started_ms: Option<u64>,
+        #[serde(default)]
+        snapshot_max_session_id: Option<String>,
+    },
+    GetActiveSession,
+    StartManualSession {
+        package: String,
+    },
+    StopManualSession {
+        #[serde(default)]
+        session_id: Option<String>,
+    },
+    SetSessionRecordingMode {
+        record_sessions: bool,
+        mode: SessionRecordingMode,
+    },
+    GetSessionDetail {
+        session_id: String,
+    },
+    ReadSessionChunk {
+        session_id: String,
+        file_kind: String,
+        offset: u64,
+        max_bytes: usize,
+    },
+    ReadLogChunk {
+        offset: u64,
+        max_bytes: usize,
+    },
+    GetRecordingStorageStatus,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ActiveSessionStatus {
+    pub state: String,
+    pub recording_mode: SessionRecordingMode,
+    pub record_sessions: bool,
+    pub qualification_source: Option<String>,
+    pub session_id: Option<String>,
+    pub package: Option<String>,
+    pub display_name: Option<String>,
+    pub started_ms: u64,
+    pub active_duration_s: f64,
+    pub inactive_duration_s: f64,
+    pub samples: usize,
+    pub dropped_rows: u64,
+    pub paused: bool,
+    pub last_discard_reason: Option<String>,
+    pub last_recording_error: Option<String>,
+    pub focused_pkg: Option<String>,
+    pub wakefulness_awake: Option<bool>,
+    pub keyguard_showing: Option<bool>,
+    pub ua_advance_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionChunkPayload {
+    pub session_id: String,
+    pub file_kind: String,
+    pub offset: u64,
+    pub total_bytes: u64,
+    pub eof: bool,
+    pub data_base64: String,
+    #[serde(default)]
+    pub csv_schema: Option<String>,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -96,6 +171,22 @@ pub enum IpcResponse {
         exported_path: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         exported_json: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        total_sessions: Option<usize>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        session_detail: Option<SessionSummary>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        active_session: Option<ActiveSessionStatus>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        chunk: Option<SessionChunkPayload>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        storage_status: Option<RecordingStorageStatus>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        has_more: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        snapshot_max_started_ms: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        snapshot_max_session_id: Option<String>,
     },
     Err {
         code: String,
@@ -119,6 +210,14 @@ impl IpcResponse {
             macro_caps: None,
             exported_path: None,
             exported_json: None,
+            total_sessions: None,
+            session_detail: None,
+            active_session: None,
+            chunk: None,
+            storage_status: None,
+            has_more: None,
+            snapshot_max_started_ms: None,
+            snapshot_max_session_id: None,
         }
     }
 

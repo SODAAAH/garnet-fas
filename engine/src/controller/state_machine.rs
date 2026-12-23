@@ -58,8 +58,19 @@ pub fn evaluate_thermal_recovery_blockers(
     if gpu.thermal_pwrlevel != 0 {
         blockers.push("gpu_thermal_pwrlevel");
     }
-    if thermal.sensor_confidence == MetricConfidence::Unavailable {
+    if thermal.sensor_confidence == MetricConfidence::Unavailable
+        || !thermal.unavailable_domains.is_empty()
+    {
         blockers.push("sensor_confidence_unavailable");
+    }
+    if !thermal.stale_domains.is_empty() {
+        blockers.push("mandatory_sensor_stale");
+    }
+    for b in &thermal.release_blockers {
+        if b.starts_with("release_dwell:") {
+            blockers.push("release_dwell");
+            break;
+        }
     }
     if thermal.cpu_max_c
         > (thermal_cfg.cpu_critical_temp_c - thermal_cfg.silicon_critical_hysteresis_c)
@@ -303,6 +314,11 @@ pub struct FasController {
     coupled_gpu_eligible: bool,
     kgsl_floor_available: bool,
     discovered_gpu_opps_hz: Vec<u64>,
+    /// Stage 3 producer-gated observation integrity: prevents duplicate/out-of-order integration.
+    last_obs_seq: Option<u64>,
+    last_obs_ts_ms: Option<u64>,
+    pub duplicate_obs_rejected_count: u64,
+    pub out_of_order_obs_rejected_count: u64,
 }
 
 impl Default for FasController {
@@ -331,6 +347,10 @@ impl Default for FasController {
             coupled_gpu_eligible: false,
             kgsl_floor_available: false,
             discovered_gpu_opps_hz: Vec::new(),
+            last_obs_seq: None,
+            last_obs_ts_ms: None,
+            duplicate_obs_rejected_count: 0,
+            out_of_order_obs_rejected_count: 0,
         }
     }
 }
@@ -401,6 +421,8 @@ impl FasController {
         self.good_streak = 0;
         self.anti_bounce_until_ms = 0;
         self.thermal_zone = ThermalZone::Normal;
+        self.last_obs_seq = None;
+        self.last_obs_ts_ms = None;
         self.state = ControllerState::Idle;
     }
 
@@ -477,14 +499,18 @@ impl FasController {
             };
         }
 
-        // Honor Dynamic Target Ladder's effective_target_fps when populated, never exceeding target_fps.
-        let effective_target = if frame.effective_target_fps > 0 && frame.target_fps > 0 {
+        // Stage 3 — 8.33 ms 120 Hz reference only when actual target/display refresh supports 120 Hz.
+        let mut effective_target = if frame.effective_target_fps > 0 && frame.target_fps > 0 {
             frame.effective_target_fps.min(frame.target_fps)
         } else if frame.effective_target_fps > 0 {
             frame.effective_target_fps
         } else {
             frame.target_fps.max(1)
         };
+        if frame.display_refresh_valid && frame.display_refresh_hz > 0.0 {
+            let hz_cap = frame.display_refresh_hz.round().max(1.0) as u32;
+            effective_target = effective_target.min(hz_cap);
+        }
         let mut frame_for_ctrl = frame.clone();
         frame_for_ctrl.target_fps = effective_target;
 
@@ -565,12 +591,22 @@ impl FasController {
             };
         }
 
-        // Zone 2 (ThermalLimited): unconditional critical/HW/sensor protection strictly overrides target FPS
-        if bottleneck == BottleneckClass::ThermalLimited {
-            let blockers = evaluate_thermal_recovery_blockers(thermal, gpu, thermal_cfg)
-                .into_iter()
-                .map(str::to_string)
-                .collect();
+        // Zone 2 (ThermalLimited / Emergency Brake): unconditional safety override.
+        if bottleneck == BottleneckClass::ThermalLimited || thermal.emergency_brake_active {
+            let mut blockers: Vec<String> = if !thermal.release_blockers.is_empty() {
+                thermal.release_blockers.clone()
+            } else {
+                evaluate_thermal_recovery_blockers(thermal, gpu, thermal_cfg)
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect()
+            };
+            if blockers.is_empty() {
+                blockers = evaluate_thermal_recovery_blockers(thermal, gpu, thermal_cfg)
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect();
+            }
             self.reset_actuation();
             self.bad_streak = 0;
             self.good_streak = 0;
@@ -579,21 +615,53 @@ impl FasController {
             self.state = ControllerState::ThermalLimited;
             return ControllerDecision {
                 state: self.state,
-                bottleneck,
+                bottleneck: BottleneckClass::ThermalLimited,
                 bottleneck_signals,
                 actuation: ActuationPlan {
                     reason: "thermal_limited_release".to_string(),
                     explanation: if thermal.sensor_confidence == MetricConfidence::Unavailable {
                         "Thermal sensors unavailable; safety release active".to_string()
                     } else {
-                        "Critical thermal protection is active".to_string()
+                        "Emergency Thermal Brake active; owned controls released".to_string()
                     },
                     effective_mode,
                     effective_profile: self.effective_profile,
                     per_game_override_active: self.per_game_override_active,
-                    thermal_taper_scale: thermal.thermal_taper_scale,
+                    thermal_taper_scale: 1.0,
                     thermal_zone: ThermalZone::ThermalLimited,
                     thermal_recovery_blockers: blockers,
+                    thermal_supervisor_state: thermal.supervisor_state,
+                    emergency_brake_active: true,
+                    optional_dplus_blocked: true,
+                    boost_escalation_frozen: true,
+                    ..Default::default()
+                },
+            };
+        }
+
+        // Startup grace: remain Observing with zero actuation and no boost escalation.
+        if thermal.startup_grace_active {
+            self.reset_actuation();
+            self.bad_streak = 0;
+            self.anti_bounce_until_ms = 0;
+            self.state = ControllerState::Observing;
+            return ControllerDecision {
+                state: self.state,
+                bottleneck: BottleneckClass::Unknown,
+                bottleneck_signals,
+                actuation: ActuationPlan {
+                    reason: "thermal_startup_grace".to_string(),
+                    explanation: "Thermal supervisor startup grace (Observing; zero actuation)"
+                        .to_string(),
+                    effective_mode,
+                    effective_profile: self.effective_profile,
+                    per_game_override_active: self.per_game_override_active,
+                    thermal_taper_scale: 1.0,
+                    thermal_zone: self.thermal_zone,
+                    thermal_supervisor_state: thermal.supervisor_state,
+                    emergency_brake_active: false,
+                    optional_dplus_blocked: true,
+                    boost_escalation_frozen: true,
                     ..Default::default()
                 },
             };
@@ -656,11 +724,111 @@ impl FasController {
         } else {
             Vec::new()
         };
-        let guard_cap_opt: Option<u32> = if self.thermal_zone == ThermalZone::ThermalGuard {
-            Some(compute_thermal_guard_cap(thermal, thermal_cfg))
-        } else {
-            None
-        };
+        // Warning thresholds (Zone 1 / ThermalGuard) are diagnostic telemetry and block optional
+        // D+ escalation only — they never cap or reduce Condition C `uclamp.min`.
+        let guard_cap_opt: Option<u32> = None;
+        let optional_dplus_blocked = thermal.optional_dplus_blocked
+            || self.thermal_zone == ThermalZone::ThermalGuard
+            || !active_guard_blockers.is_empty();
+        let boost_escalation_frozen = thermal.boost_escalation_frozen
+            || !thermal.stale_domains.is_empty();
+
+        // Stage 3 — Producer-gated observation integrity (`obs.seq` and `obs.ts_ms`).
+        // Reject duplicate or out-of-order frames so PID never integrates the same observation twice.
+        let obs_seq = frame.recent_frame_seq_end;
+        let obs_ts_ms = frame.timestamp_ms;
+        let is_duplicate_seq =
+            obs_seq > 0 && self.last_obs_seq.map(|prev| obs_seq <= prev).unwrap_or(false);
+        let is_out_of_order_ts =
+            obs_ts_ms > 0 && self.last_obs_ts_ms.map(|prev| obs_ts_ms < prev).unwrap_or(false);
+        if is_duplicate_seq || is_out_of_order_ts {
+            if is_duplicate_seq {
+                self.duplicate_obs_rejected_count =
+                    self.duplicate_obs_rejected_count.saturating_add(1);
+            }
+            if is_out_of_order_ts {
+                self.out_of_order_obs_rejected_count =
+                    self.out_of_order_obs_rejected_count.saturating_add(1);
+            }
+            let held_uclamp = self.pid.last_snapped_uclamp;
+            return ControllerDecision {
+                state: self.state,
+                bottleneck: BottleneckClass::Unknown,
+                bottleneck_signals,
+                actuation: ActuationPlan {
+                    target_uclamp_min: held_uclamp,
+                    requested_uclamp_min: held_uclamp,
+                    applied_uclamp_min: held_uclamp,
+                    big_min_cpus: self.big_min_cpus.clamp(2, 4),
+                    reason: if is_duplicate_seq {
+                        "stale_duplicate_obs_seq".to_string()
+                    } else {
+                        "out_of_order_obs_ts".to_string()
+                    },
+                    explanation: "Duplicate or out-of-order observation rejected; PID state held"
+                        .to_string(),
+                    effective_mode,
+                    effective_profile: self.effective_profile,
+                    per_game_override_active: self.per_game_override_active,
+                    thermal_taper_scale: 1.0,
+                    thermal_zone: self.thermal_zone,
+                    thermal_guard_blockers: active_guard_blockers,
+                    thermal_supervisor_state: thermal.supervisor_state,
+                    emergency_brake_active: thermal.emergency_brake_active,
+                    optional_dplus_blocked,
+                    boost_escalation_frozen: true,
+                    control_mode: self.control_mode,
+                    ..Default::default()
+                },
+            };
+        }
+        if obs_seq > 0 {
+            self.last_obs_seq = Some(obs_seq);
+        }
+        if obs_ts_ms > 0 {
+            self.last_obs_ts_ms = Some(obs_ts_ms);
+        }
+
+        // Stage 3 — Explicit arbitration priority #4: scene validity gate.
+        // Unknown and Transitioning MUST NEVER initiate CPU boost escalation.
+        if matches!(
+            frame.scene_state,
+            crate::types::SceneState::Transitioning | crate::types::SceneState::Unknown
+        ) {
+            let is_transitioning = frame.scene_state == crate::types::SceneState::Transitioning;
+            self.reset_actuation();
+            self.bad_streak = 0;
+            self.anti_bounce_until_ms = 0;
+            self.state = ControllerState::Observing;
+            return ControllerDecision {
+                state: self.state,
+                bottleneck: BottleneckClass::Unknown,
+                bottleneck_signals,
+                actuation: ActuationPlan {
+                    reason: if is_transitioning {
+                        "scene_transitioning".to_string()
+                    } else {
+                        "scene_unknown".to_string()
+                    },
+                    explanation: if is_transitioning {
+                        "Scene transitioning; boost escalation blocked".to_string()
+                    } else {
+                        "Scene state unknown; boost escalation blocked".to_string()
+                    },
+                    effective_mode,
+                    effective_profile: self.effective_profile,
+                    per_game_override_active: self.per_game_override_active,
+                    thermal_taper_scale: 1.0,
+                    thermal_zone: self.thermal_zone,
+                    thermal_guard_blockers: active_guard_blockers,
+                    thermal_supervisor_state: thermal.supervisor_state,
+                    optional_dplus_blocked: true,
+                    boost_escalation_frozen: true,
+                    control_mode: self.control_mode,
+                    ..Default::default()
+                },
+            };
+        }
 
         // Stale-frame / static session decay (Part 9.3)
         if frame.static_session || frame.static_screen {
@@ -714,15 +882,16 @@ impl FasController {
             };
         }
 
-        // Compute Cross-Domain SM7435 TDP routing flags
+        // Compute SM7435 workload routing flags (GPU TDP CPU-slash limiter removed in v4.0.0).
         let single_core_stall = cpu.single_core_saturated
             && cpu.big_util_pct < 70.0
             && !bottleneck_signals.gpu_saturated;
         let multi_core_stall = cpu.big_util_pct >= 72.0
             || cpu.total_util_pct >= 75.0
             || bottleneck == BottleneckClass::CombinedCpuGpu;
-        let gpu_tdp_conserve =
-            bottleneck == BottleneckClass::GpuBound && !cpu.single_core_saturated;
+        let gpu_tdp_conserve = false;
+        let gpu_bound_no_cpu_boost = bottleneck == BottleneckClass::GpuBound
+            || bottleneck == BottleneckClass::MemoryOrBandwidthLimited;
 
         if frame.cap_locked {
             self.anti_bounce_until_ms = 0;
@@ -737,14 +906,11 @@ impl FasController {
         };
         let max_uclamp =
             ((tuning.max_uclamp_min.min(cadence_cap) as f64) * lite_cap_factor).round() as u32;
-        let taper = thermal.thermal_taper_scale.clamp(0.35, 1.0);
-        let base_effective_max_uclamp =
-            ((max_uclamp as f64) * taper).round().clamp(0.0, 1024.0) as u32;
-        // In Zone 1 (ThermalGuard), cap PID's effective ceiling with min(tapered_max, guard_cap)
-        // so the integral cannot wind up above guard_cap and zero requests remain zero.
-        let effective_max_uclamp = match guard_cap_opt {
-            Some(gc) => base_effective_max_uclamp.min(gc),
-            None => base_effective_max_uclamp,
+        // Stage 2A: Predictive 35% per-tick thermal taper removed; Condition C ceiling is untapered.
+        let effective_max_uclamp = if boost_escalation_frozen {
+            self.pid.last_snapped_uclamp.min(max_uclamp)
+        } else {
+            max_uclamp
         };
 
         let mut pid_snapped_uclamp: Option<u32> = None;
@@ -781,7 +947,8 @@ impl FasController {
                 frame.p99_frame_time_ms
             };
 
-            let (snapped, raw, derived_tier) = self.pid.step(
+            let prev_uclamp = self.pid.last_snapped_uclamp;
+            let (snapped_raw, raw_val, derived_tier_raw) = self.pid.step(
                 now_ms,
                 frame_ms,
                 budget_ms,
@@ -793,9 +960,34 @@ impl FasController {
                 max_uclamp,
                 self.good_streak,
                 tuning.recover_windows,
-                gpu_tdp_conserve,
+                gpu_bound_no_cpu_boost,
                 &self.opp_calibration,
             );
+            // Only CpuBound / CombinedCpuGpu may escalate CPU uclamp.min.
+            // GpuBound, MemoryOrBandwidthLimited, Unknown, and StaleHold never increase CPU boost.
+            let allow_cpu_escalation = !boost_escalation_frozen
+                && matches!(
+                    bottleneck,
+                    BottleneckClass::CpuBound | BottleneckClass::CombinedCpuGpu
+                );
+            let snapped = if !allow_cpu_escalation && snapped_raw > prev_uclamp {
+                self.pid.last_snapped_uclamp = prev_uclamp;
+                prev_uclamp
+            } else {
+                snapped_raw
+            };
+            let derived_tier = if snapped == 0 {
+                0
+            } else if snapped == snapped_raw {
+                derived_tier_raw
+            } else {
+                (((snapped as f32 / max_uclamp.max(1) as f32) * 4.0).ceil() as u32).clamp(1, 4)
+            };
+            let raw = if allow_cpu_escalation {
+                raw_val
+            } else {
+                raw_val.min(prev_uclamp)
+            };
             let prev_had_boost = self.had_active_boost;
             self.uclamp_tier = derived_tier;
             pid_snapped_uclamp = Some(snapped);
@@ -820,9 +1012,7 @@ impl FasController {
             } else {
                 tuning.max_big_min_cpus.clamp(2, 4)
             };
-            if self.thermal_zone == ThermalZone::ThermalGuard {
-                self.big_min_cpus = thermal_cfg.thermal_guard_big_min_cpus.clamp(2, 4);
-            } else if gpu_tdp_conserve || single_core_stall {
+            if single_core_stall {
                 self.big_min_cpus = 2;
             } else if multi_core_stall && snapped > 0 {
                 let ratio = snapped as f32 / max_uclamp.max(1) as f32;
@@ -869,7 +1059,10 @@ impl FasController {
                     }
                     ControllerState::BalancedRequest
                 }
-                _ => ControllerState::CpuRequest,
+                BottleneckClass::CpuBound => ControllerState::CpuRequest,
+                BottleneckClass::MemoryOrBandwidthLimited
+                | BottleneckClass::Unknown
+                | BottleneckClass::ThermalLimited => ControllerState::Observing,
             };
         } else {
             // Legacy DiscreteTiers control law
@@ -940,12 +1133,12 @@ impl FasController {
                     let severe_drop =
                         fast_missed >= (miss_threshold * 2.5) || fast_p99 >= (budget_ms * 1.6);
                     let allow_two_tier = severe_drop
-                        && thermal.thermal_taper_scale >= 0.70
+                        && !boost_escalation_frozen
                         && frame.confidence == MetricConfidence::Measured;
                     let tier_step = if allow_two_tier { 2 } else { 1 };
 
                     match bottleneck {
-                        BottleneckClass::CpuBound | BottleneckClass::MemoryOrBandwidthLimited => {
+                        BottleneckClass::CpuBound if !boost_escalation_frozen => {
                             self.uclamp_tier = (self.uclamp_tier + tier_step).min(4);
                             if single_core_stall {
                                 self.big_min_cpus = 2;
@@ -957,18 +1150,13 @@ impl FasController {
                             self.state = ControllerState::CpuRequest;
                         }
                         BottleneckClass::GpuBound => {
-                            if self.gpu_opp_boost_steps < 4 {
+                            if !boost_escalation_frozen && self.gpu_opp_boost_steps < 4 {
                                 self.gpu_opp_boost_steps += 1;
                             }
-                            if self.uclamp_tier == 0 {
-                                self.uclamp_tier = 1;
-                            }
-                            if gpu_tdp_conserve {
-                                self.big_min_cpus = 2;
-                            }
+                            // Never escalate CPU uclamp.min merely because GPU saturation exists.
                             self.state = ControllerState::GpuRequest;
                         }
-                        BottleneckClass::CombinedCpuGpu => {
+                        BottleneckClass::CombinedCpuGpu if !boost_escalation_frozen => {
                             self.uclamp_tier = (self.uclamp_tier + tier_step).min(4);
                             if self.gpu_opp_boost_steps < 4 {
                                 self.gpu_opp_boost_steps += 1;
@@ -979,9 +1167,12 @@ impl FasController {
                             self.big_min_cpus = self.big_min_cpus.max(target_floor);
                             self.state = ControllerState::BalancedRequest;
                         }
-                        BottleneckClass::Stable
+                        BottleneckClass::MemoryOrBandwidthLimited
+                        | BottleneckClass::Stable
                         | BottleneckClass::ThermalLimited
-                        | BottleneckClass::Unknown => {}
+                        | BottleneckClass::Unknown
+                        | BottleneckClass::CpuBound
+                        | BottleneckClass::CombinedCpuGpu => {}
                     }
                 }
             }
@@ -1008,6 +1199,8 @@ impl FasController {
             gpu_tdp_conserve,
             guard_cap_opt,
             active_guard_blockers,
+            optional_dplus_blocked,
+            boost_escalation_frozen,
         );
         ControllerDecision {
             state: self.state,
@@ -1023,7 +1216,7 @@ impl FasController {
         now_ms: u64,
         tuning: &ProfileTuning,
         effective_target: u32,
-        thermal_cfg: &ThermalConfig,
+        _thermal_cfg: &ThermalConfig,
         hw_cfg: &HardwareConfig,
         thermal: &ThermalTelemetry,
         effective_mode: OperatingMode,
@@ -1036,6 +1229,8 @@ impl FasController {
         gpu_tdp_conserve: bool,
         guard_cap_opt: Option<u32>,
         thermal_guard_blockers: Vec<String>,
+        optional_dplus_blocked: bool,
+        boost_escalation_frozen: bool,
     ) -> ActuationPlan {
         if cap_locked {
             self.anti_bounce_until_ms = 0;
@@ -1049,14 +1244,11 @@ impl FasController {
         };
         let max_uclamp =
             ((tuning.max_uclamp_min.min(cadence_cap) as f64) * lite_cap_factor).round() as u32;
-        let taper = thermal.thermal_taper_scale.clamp(0.35, 1.0);
-        let base_effective_max_uclamp =
-            ((max_uclamp as f64) * taper).round().clamp(0.0, 1024.0) as u32;
-        // In Zone 1 (ThermalGuard), cap PID's effective ceiling with min(tapered_max, guard_cap)
-        // so the integral cannot wind up above guard_cap and zero requests remain zero.
+        // Stage 2A: Predictive 35% per-tick thermal taper removed.
+        let taper = 1.0_f64;
         let effective_max_uclamp = match guard_cap_opt {
-            Some(gc) => base_effective_max_uclamp.min(gc),
-            None => base_effective_max_uclamp,
+            Some(gc) => max_uclamp.min(gc),
+            None => max_uclamp,
         };
         let migration_floor = self
             .opp_calibration
@@ -1099,19 +1291,12 @@ impl FasController {
 
         let mut tier2_uclamp_cap: Option<u32> = None;
         let mut tier3_uclamp_cap: Option<u32> = None;
-        let mut tdp_conservation_active = false;
+        let tdp_conservation_active = false;
         let mut anti_bounce_hold_active = false;
 
-        // Cross-Domain SM7435 TDP routing
-        if allow_uclamp && gpu_tdp_conserve && applied_uclamp_min > 0 {
-            // Pure GPU stall: cap Tier 1 to submission-only migration floor, silence Tier 2/3, keep big_min_cpus=2
-            applied_uclamp_min = applied_uclamp_min.min(migration_floor);
-            requested_uclamp_min = requested_uclamp_min.min(migration_floor);
-            tier2_uclamp_cap = Some(0);
-            tier3_uclamp_cap = Some(0);
-            tdp_conservation_active = true;
-        } else if allow_uclamp && single_core_stall && applied_uclamp_min > 0 {
-            // Single-core stall: concentrate power on active A78 cores, keep Tier 3 workers on A55
+        // Stage 2A: GPU TDP Conservation CPU-slash behavior removed.
+        // Only concentrate Tier 3 on A55 for single-core stalls when CPU boost is actually active.
+        if allow_uclamp && !gpu_tdp_conserve && single_core_stall && applied_uclamp_min > 0 {
             tier3_uclamp_cap = Some(self.opp_calibration.big_migration_floor.saturating_sub(16));
         }
 
@@ -1147,11 +1332,10 @@ impl FasController {
         } else {
             tuning.max_big_min_cpus
         };
-        let big_min_cpus = if self.thermal_zone == ThermalZone::ThermalGuard {
-            thermal_cfg.thermal_guard_big_min_cpus.clamp(2, 4)
+        let big_min_cpus = if optional_dplus_blocked || self.thermal_zone == ThermalZone::ThermalGuard {
+            2
         } else if hw_cfg.allow_core_ctl_min_cpus
             && !self.lite_mode
-            && !gpu_tdp_conserve
             && !anti_bounce_hold_active
         {
             self.big_min_cpus.clamp(2, cadence_big_cap.max(2))
@@ -1159,9 +1343,9 @@ impl FasController {
             2
         };
 
-        // Coupled GPU Floor Lifting: strictly gated on Autonomous + discovered OPPs
-        // + ThermalZone::Normal + ThermalStage::Nominal + healthy sensors + gpu_max_c < 70.0 + !lite_mode
+        // Coupled GPU Floor Lifting (optional D+): strictly blocked on warning/stale/emergency/grace
         let gpu_min_freq_hz = if hw_cfg.allow_gpu_min_freq
+            && !optional_dplus_blocked
             && self.coupled_gpu_eligible
             && self.kgsl_floor_available
             && !self.discovered_gpu_opps_hz.is_empty()
@@ -1244,6 +1428,10 @@ impl FasController {
             tier3_uclamp_cap,
             thermal_zone: self.thermal_zone,
             thermal_guard_blockers,
+            thermal_supervisor_state: thermal.supervisor_state,
+            emergency_brake_active: thermal.emergency_brake_active,
+            optional_dplus_blocked,
+            boost_escalation_frozen,
             ..Default::default()
         }
     }

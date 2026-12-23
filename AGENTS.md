@@ -24,3 +24,9 @@ The trigger is authorization for the complete release workflow, subject to repos
 Do not merely explain how to release or ask the user to repeat the same instructions.
 
 Never claim a successful release until the remote repository is verified.
+
+## Updating Project Rules
+- Whenever the user says **"update the project rule"** (or asks to change the rules), write the update in **plain, everyday English**.
+- Avoid heavy technical jargon, code terms, and complicated wording so the rules are easy to read and understand.
+- Keep each rule short and direct—just say what to do clearly.
+- When confirming the change, summarize what was updated in simple, non-technical words.

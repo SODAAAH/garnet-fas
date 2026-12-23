@@ -1,50 +1,48 @@
-# Garnet FAS — System Architecture (`v3.2.0`)
+# Garnet FAS — System Architecture (`v4.1.0`)
 
 ## 1. Design Philosophy
 
-`v3.2.0` runs the closed-loop Universal ADPF micro-scheduler with a real eBPF fast-plane submission window, cadence-invariant `AdpfPidController`, time-constant thermal EMA (`tau = 1.2 s`), live `JournalManager` (`recovery_journal.json`) for slow-changing sysfs baselines (`core_ctl`, `kgsl`, `top-app`) and all standalone `macro_orch/` engines, and hardened single-supervisor lifecycle. Per-tick `uclamp.min` adjustments stay in RAM (`tracked_tids`) to avoid flash wear; `overrides_backup.json` is retired for new writes (read-only cleanup only inside `--restore-backup`).
+`v4.1.0` runs the **100% standalone** closed-loop ADPF micro-scheduler with a dual-plane eBPF fast-plane submission window, runtime CPU-pressure gating (`/proc/<pid>/task/<tid>/schedstat` + `/proc/pressure/cpu`), multi-PID game-family tracking, decoupled `ThermalSupervisor` + undebounced Emergency Brake, live `JournalManager` (`recovery_journal.json` v4), fail-closed GameManager restoration, and full **Session History, Identification & Export** inside the 5-tab Android Manager.
 
 ## 2. System Diagram
 
-```
+```text
 +-------------------------------------------------------------------------+
-|         Garnet FAS Manager (4-Tab Swiss UI) + Non-Active QS Tile        |
-|        Monitor  /  Tune  /  Games  /  System  |  FasQuickTileService    |
+|        Garnet FAS Manager (5-Tab Compose UI) + Fail-Closed QS Tile      |
+|   Monitor / Tune / Games / History / System  |  FasQuickTileService     |
 +------------------------------------+------------------------------------+
-                                     | Foreground-Only Auth IPC (TCP/Unix)
+                                     | Authenticated IPC (Unix / Loopback TCP)
 +------------------------------------v------------------------------------+
-|                    garnet-fasd v3.2.0 (Rust Daemon)                     |
-|           Supervised by service.sh (2->5->15->30s, ErrorSafeMode)       |
+|                    garnet-fasd v4.1.0 (Rust Daemon)                     |
+|      Supervised by service.sh (fail-closed migration + ErrorSafeMode)   |
 |                                                                         |
 |  +-----------------+  +--------------------+  +----------------------+  |
-|  | Discovery       |  | Two-Axis Control   |  | 3-Tier Frame Sense   |  |
-|  | - mountinfo CG  |  | - ActivationTier   |  | - dual_plane_ebpf    |  |
+|  | Discovery       |  | Control & Safety   |  | 3-Tier Frame Sense   |  |
+|  | - multi-PID fam |  | - ActivationTier   |  | - dual_plane_ebpf    |  |
 |  | - policy*/KGSL  |  | - SystemProfileMode|  | - sf --latency       |  |
-|  | - ScreenState   |  | - AutoProfileFsm   |  | - sf --timestats     |  |
-|  | - OwnershipMode |  | - ADPF PID + OPP   |  | - 30..120 Ladder     |  |
+|  | - schedstat/PSI |  | - ThermalSupervisor|  | - sf --timestats     |  |
+|  | - Screen/UA obs |  | - Emergency Brake  |  | - Producer Lock      |  |
 |  +--------+--------+  +---------+----------+  +----------+-----------+  |
 |           |                     |                        |              |
 |           +---------------------+------------------------+              |
 |                                 |                                       |
 |  +------------------------------v------------------------------------+  |
-|  |      Two-Phase Write-Ahead Recovery Journal (7-Step Protocol)     |  |
-|  |  read -> verify -> pending_write -> fsync dir -> write ->         |  |
-|  |  readback -> confirm  |  PairedAndroidSetting  |  Cross-boot      |  |
+|  |  Session Recorder & History (53-col CSV, Cursor Pagination,       |  |
+|  |  1-byte Header Schema Probe, Chunked Export & Log Redaction)      |  |
 |  +------------------------------+------------------------------------+  |
 |                                 |                                       |
 |  +------------------------------v------------------------------------+  |
-|  |  Thermal Stage 0/1/3 (Zero scaling_max_freq Writes) + Macro Orch  |  |
-|  |  ANGLE | Global HWUI | GameManager | Saturation(lock) | WALT/UFS  |  |
-|  |  ChargeGuard(lock) | Preload(advisory) | BG Contention | Priority |  |
+|  |  Two-Phase Recovery Journal (v4) + Durable GameManager Tx         |  |
+|  |  Thermal Zones (zero scaling_max_freq) + Opt-In Macro Orch (off)  |  |
 |  +-------------------------------------------------------------------+  |
 +-------------------------------------------------------------------------+
 ```
 
 ## 3. Non-Negotiable Boundaries
-- **Zero `scaling_max_freq` writes** anywhere (neither thermal Stage 2 nor Lite Mode).
-- **Thermal protection permanently enforced** (`Stage 0 Nominal`, `Stage 1 PredictiveSoftTaper`, `Stage 3 HardThermalLimited`; `stage2_supported = false`).
-- **Two-axis independence**: `SystemProfileMode::Auto` never promotes `ActivationTier`.
-- **Fail-closed ownership**: `OwnershipMode::UnknownOwnership` blocks conflicting KGSL writes inside `HardwareArbiter::apply_v3` identically to `Coexistence`.
-- **Hardened scheduling**: `sched_setattr 0x38` only; `allow_cgroup_uclamp = false` on `top-app`.
-- **Fresh-install safety & error handling**: defaults to `ActivationTier::MonitorOnly` with `disable_all_tweaks = false`; malformed/failed journal recovery preserves diagnostic evidence on disk and enters `ErrorSafeMode`.
-- **Non-active Quick Settings Tile**: `FasQuickTileService` (no `ACTIVE_TILE` meta-data) cycles `SystemProfileMode` without promoting `ActivationTier`.
+- **100% Standalone:** Zero AZenith runtime integration, `OwnershipMode`, adapters, or UI cards.
+- **Zero `scaling_max_freq` writes** anywhere (`stage2_supported = false`).
+- **Fail-closed CPU-bound gate:** No `CpuBound` escalation when verified pressure evidence is missing, stale, or incomplete.
+- **Distinct Emergency Brake:** Immediate undebounced brake on verified cooling throttling, `gpu.thermal_pwrlevel > 0`, critical temps, or unavailable mandatory sensors.
+- **Bounded interaction observer:** Private Unix process-group cleanup on timeout/normal exit, checked `fcntl` nonblocking stdout, `2 s` timeout / `256 KiB` cap / `3 s` join limit, Bionic AArch64 `SigInfo` `#[repr(C, align(8))]`.
+- **Fail-closed Quick Settings Tile:** Never reports `STATE_ACTIVE` when disabled, monitoring-only, paused, Emergency Brake, `ErrorSafeMode`, or snapshot unavailable.
+- **Safety-neutral recording modes:** Changing between `Off`, `Manual`, and `Auto (Opt-in)` never alters `operating_mode` or `activation_tier`.

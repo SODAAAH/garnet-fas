@@ -1,6 +1,6 @@
 use crate::types::{
     ActivationTier, ControlLawMode, FasProfile, GlDriverMode, HwuiRendererMode, OperatingMode,
-    SystemProfileMode,
+    SessionRecordingMode, SystemProfileMode,
 };
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
@@ -8,8 +8,13 @@ use std::io::Write;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub const CURRENT_CONFIG_SCHEMA_VERSION: u32 = 5;
+pub const LEGACY_V4_CONFIG_SCHEMA_VERSION: u32 = 4;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FasConfig {
+    #[serde(default)]
+    pub config_schema_version: u32,
     pub general: GeneralConfig,
     pub observer: ObserverConfig,
     pub thermal: ThermalConfig,
@@ -174,6 +179,8 @@ pub struct GeneralConfig {
     pub ipc_token_path: String,
     pub diagnostics_dir: String,
     pub record_sessions: bool,
+    #[serde(default)]
+    pub session_recording_mode: SessionRecordingMode,
     #[serde(default)]
     pub daemon_little_affinity: bool,
     #[serde(default)]
@@ -601,6 +608,7 @@ pub struct GamesConfig {
 impl Default for FasConfig {
     fn default() -> Self {
         Self {
+            config_schema_version: CURRENT_CONFIG_SCHEMA_VERSION,
             general: GeneralConfig {
                 operating_mode: OperatingMode::MonitoringOnly,
                 profile: FasProfile::Gaming,
@@ -611,6 +619,7 @@ impl Default for FasConfig {
                 ipc_token_path: "/data/adb/garnet-fas/run/ipc.token".to_string(),
                 diagnostics_dir: "/data/adb/garnet-fas/diagnostics".to_string(),
                 record_sessions: true,
+                session_recording_mode: SessionRecordingMode::ManualMatch,
                 daemon_little_affinity: false,
                 daemon_nice_10: false,
                 control_mode: ControlLawMode::AdpfPid,
@@ -814,6 +823,12 @@ pub fn merge_config_file(
 
     let mut merged_val = toml::Value::try_from(&default_cfg)
         .map_err(|e| format!("Failed encoding default config: {}", e))?;
+    let user_schema_version = user_val
+        .get("config_schema_version")
+        .and_then(|v| v.as_integer())
+        .unwrap_or(0)
+        .max(0) as u32;
+    let had_azenith_section = user_val.get("azenith").is_some();
     let legacy_missing_skin_crit = user_val
         .get("thermal")
         .and_then(|t| t.get("skin_critical_temp_c"))
@@ -822,6 +837,14 @@ pub fn merge_config_file(
         .get("thermal")
         .and_then(|t| t.get("battery_critical_temp_c"))
         .is_none();
+    let user_has_recording_mode = user_val
+        .get("general")
+        .and_then(|g| g.get("session_recording_mode"))
+        .is_some();
+    let user_record_sessions = user_val
+        .get("general")
+        .and_then(|g| g.get("record_sessions"))
+        .and_then(|v| v.as_bool());
     merge_toml_values(&mut merged_val, user_val);
 
     // Migrate ONLY known shipped pre-v3.2.3 chassis warning defaults (46.5 / 44.5) when the
@@ -852,6 +875,117 @@ pub fn merge_config_file(
     // Strip legacy [azenith] section if present in older on-device configs.
     if let Some(root_tbl) = merged_val.as_table_mut() {
         root_tbl.remove("azenith");
+        root_tbl.insert(
+            "config_schema_version".to_string(),
+            toml::Value::Integer(CURRENT_CONFIG_SCHEMA_VERSION as i64),
+        );
+    }
+    let is_legacy_pre_v4 = user_schema_version < LEGACY_V4_CONFIG_SCHEMA_VERSION
+        || had_azenith_section
+        || legacy_missing_skin_crit
+        || legacy_missing_batt_crit;
+    let is_legacy_pre_v5 = user_schema_version < CURRENT_CONFIG_SCHEMA_VERSION;
+    if is_legacy_pre_v5 {
+        if let Some(gen_tbl) = merged_val.get_mut("general").and_then(|v| v.as_table_mut()) {
+            // Never silently enable AutoActiveGameUse during migration; preserve explicit disable.
+            let target_mode = if user_record_sessions == Some(false) {
+                "disabled"
+            } else {
+                "manual_match"
+            };
+            if is_legacy_pre_v4 || !user_has_recording_mode || user_record_sessions == Some(false) {
+                gen_tbl.insert(
+                    "session_recording_mode".to_string(),
+                    toml::Value::String(target_mode.to_string()),
+                );
+            } else if gen_tbl
+                .get("session_recording_mode")
+                .and_then(|v| v.as_str())
+                == Some("auto_active_game_use")
+            {
+                // Pre-v5 configs cannot silently carry auto-qualification without explicit v5 opt-in.
+                gen_tbl.insert(
+                    "session_recording_mode".to_string(),
+                    toml::Value::String(target_mode.to_string()),
+                );
+            }
+        }
+    }
+    if is_legacy_pre_v4 {
+        if let Some(gen_tbl) = merged_val.get_mut("general").and_then(|v| v.as_table_mut()) {
+            gen_tbl.insert(
+                "operating_mode".to_string(),
+                toml::Value::String("monitoring_only".to_string()),
+            );
+            gen_tbl.insert(
+                "activation_tier".to_string(),
+                toml::Value::String("monitor_only".to_string()),
+            );
+            gen_tbl.insert(
+                "daemon_little_affinity".to_string(),
+                toml::Value::Boolean(false),
+            );
+            gen_tbl.insert("daemon_nice_10".to_string(), toml::Value::Boolean(false));
+        }
+        if let Some(hw_tbl) = merged_val.get_mut("hardware").and_then(|v| v.as_table_mut()) {
+            hw_tbl.insert(
+                "allow_cgroup_uclamp".to_string(),
+                toml::Value::Boolean(false),
+            );
+            hw_tbl.insert(
+                "allow_core_ctl_min_cpus".to_string(),
+                toml::Value::Boolean(false),
+            );
+            hw_tbl.insert(
+                "allow_gpu_min_freq".to_string(),
+                toml::Value::Boolean(false),
+            );
+        }
+        if let Some(th_tbl) = merged_val.get_mut("threads").and_then(|v| v.as_table_mut()) {
+            th_tbl.insert(
+                "enable_experimental_engines".to_string(),
+                toml::Value::Boolean(false),
+            );
+        }
+        if let Some(m_tbl) = merged_val.get_mut("macro_orch").and_then(|v| v.as_table_mut()) {
+            m_tbl.insert(
+                "enable_walt_tuning".to_string(),
+                toml::Value::Boolean(false),
+            );
+            m_tbl.insert(
+                "enable_ufs_tuning".to_string(),
+                toml::Value::Boolean(false),
+            );
+            m_tbl.insert(
+                "enable_game_preload".to_string(),
+                toml::Value::Boolean(false),
+            );
+            m_tbl.insert(
+                "enable_thread_priority".to_string(),
+                toml::Value::Boolean(false),
+            );
+            m_tbl.insert(
+                "enable_bg_contention_mgmt".to_string(),
+                toml::Value::Boolean(false),
+            );
+            m_tbl.insert(
+                "enable_hwui_renderer_override".to_string(),
+                toml::Value::Boolean(false),
+            );
+            m_tbl.insert(
+                "hwui_renderer".to_string(),
+                toml::Value::String("default".to_string()),
+            );
+            m_tbl.insert(
+                "enable_saturation_override".to_string(),
+                toml::Value::Boolean(false),
+            );
+            m_tbl.insert("saturation_multiplier".to_string(), toml::Value::Float(1.0));
+            m_tbl.insert(
+                "charge_hold_enabled".to_string(),
+                toml::Value::Boolean(false),
+            );
+        }
     }
 
     let merged_cfg: FasConfig = merged_val
@@ -859,9 +993,15 @@ pub fn merge_config_file(
         .map_err(|e| format!("Merged config failed schema validation: {}", e))?;
     merged_cfg.thermal.validate()?;
 
+    let serialized = toml::to_string_pretty(&merged_cfg)
+        .map_err(|e| format!("Failed serializing config: {}", e))?;
+    if serialized == raw_user {
+        return Ok(merged_cfg);
+    }
+
     let backup_path = backup_path_for(user_cfg_path);
     write_atomic(&backup_path, raw_user.as_bytes())?;
-    save_config_atomic(user_cfg_path, &merged_cfg)?;
+    write_atomic(user_cfg_path, serialized.as_bytes())?;
     Ok(merged_cfg)
 }
 
